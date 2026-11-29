@@ -1,0 +1,1 @@
+<Solution><Project Path="src/Fieri.Core/Fieri.Core.csproj"/><Project Path="src/Fieri.Compiler/Fieri.Compiler.csproj"/><Project Path="src/Fieri.Cli/Fieri.Cli.csproj"/><Project Path="tests/Fieri.Tests/Fieri.Tests.csproj"/></Solution>

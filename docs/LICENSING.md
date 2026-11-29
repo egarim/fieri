@@ -1,0 +1,3 @@
+# Licensing and contribution policy
+
+The public repository uses AGPL-3.0-only. Separate commercial licenses are intended for material whose rights are controlled by the licensor. AGPL-compliant commercial use does not require a paid license. Existing grants remain governed by their terms. The intended IP owner is the founder's Delaware LLC; exact entity name and chain of title require confirmation. No external code contributions may be merged until counsel approves an appropriate contributor agreement granting commercial relicensing rights. Third-party dependencies retain their own licenses. Founder and architect: Jose Manuel Ojeda (Joche Ojeda). Preserve accurate contributor and AI-assistance attribution.

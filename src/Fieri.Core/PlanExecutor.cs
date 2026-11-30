@@ -1,6 +1,6 @@
 using System.Text;
 using System.Text.Json;
-namespace Fieri.Core;
+namespace Fieri.Core.Safety;
 
 // T-FIE-04 (REQ-5): strict plan validation with structured errors, applied to the
 // whole plan before any capability is invoked or any input file is read.

@@ -1,5 +1,7 @@
 using Xunit;
 using Fieri.Core;
+using Fieri.Core.Safety;
+using PlanExecutor = Fieri.Core.Safety.PlanExecutor;
 using System.Text.Json;
 public sealed class SafetyTests
 {

@@ -6,8 +6,8 @@ Which platform and architecture combinations have really run restore, build and 
 | --- | --- | --- | --- | --- | --- | --- |
 | Windows | x64 | Unverified | | | | Not yet run. |
 | Windows | ARM64 | Unverified | | | | Not yet run. |
-| Linux | x64 | Verified natively | 10.0.115 | `5c90f0ff19913ea439e68e66b0eb20465e801baa` | 18 passed, 0 failed, 0 skipped | `bash scripts/verify.sh` exited 0; reported `OS: Linux`, `Architecture: x86_64`. T-FIE-05, 2026-11-30. |
-| Linux | ARM64 | Unverified | | | | Not yet run with the verify scripts. T-FIE-06 recorded a manual restore/build/test on WSL2 arm64 (see IMPLEMENTATION-STATUS.md). |
+| Linux | x64 | Unverified | | | | Not yet run. |
+| Linux | ARM64 | Verified natively | 10.0.115 | `3c509ecfd8aa66407eb706e0ce9deb5d9f4e1da0` | 18 passed, 0 failed, 0 skipped | `bash scripts/verify.sh` exited 0 on WSL2; reported `OS: Linux`, `Architecture: aarch64`. T-FIE-05, 2026-11-30. `scripts/verify.ps1` not run here (no `pwsh`). |
 | macOS | x64 | Unverified | | | | Not yet run. |
 | macOS | ARM64 | Unverified | | | | Not yet run. |
 
@@ -26,4 +26,3 @@ Each script runs, in order and stopping at the first failure:
 
 and then prints `SDK:`, `OS:`, `Architecture:` and `Commit:` lines. Copy those values and the test summary into the row.
 
-`bash scripts/check-verification.sh` checks this table and the README link, exercises both scripts against a stub `dotnet` (order of the three commands, exit 0 on success, nonzero when restore, build or test fails; `verify.ps1` only when `pwsh` is installed), and finally runs `scripts/verify.sh` for real and compares its report with this machine.

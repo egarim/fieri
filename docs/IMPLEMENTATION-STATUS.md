@@ -13,6 +13,15 @@ Verified from a clean clone (`git clone` of the commit below into an empty direc
 - Release test result (Fieri.Tests.dll, net10.0): Passed: 15, Failed: 0, Skipped: 0, Total: 15
 - After the build, `git status` in the clone listed `bin/` and `obj/` as ignored, not as untracked. No test is disabled, skipped or ignored. No compile fixes were needed: the existing source already compiled. This task added a root `.gitignore` (excludes `bin/` and `obj/`; `git ls-files` lists no tracked files under them) and `RepositoryHygieneTests` (6 test cases) checking the `.gitignore` and this record. A clean clone of base 639c8a4 (before those tests) gave Passed: 9, Failed: 0, Skipped: 0, Total: 9 with the same three commands.
 
+## CLI run and analyze (T-FIE-02, REQ-2)
+
+State: tested. `Program.Main` delegates to `Program.RunAsync(args, stdout, stderr, workingDirectory)`, which `CliTests` (3 tests) call directly.
+
+- `fieri run examples/echo.json`: exit 0, empty stderr, stdout is the evidence array, e.g. `[{"stepId":"one","succeeded":true,"result":{"message":"From intention to actuality"},"error":null}]`.
+- `fieri analyze examples/invalid.csx`: exit 1, stdout is `{"diagnostics":[{"code":"CS1525","message":"Invalid expression term ';'","line":1,"column":13,"severity":"Error"}]}` (message JSON-escaped in actual output). Exit 1 when any diagnostic has severity `Error`, else 0. Roslyn compilation only; the script is never executed.
+- Usage errors exit 2. JSON output uses camelCase property names.
+- Run on .NET SDK 10.0.115, Linux: `dotnet build Fieri.slnx -c Release` (0 warnings, 0 errors) and `dotnet test Fieri.slnx -c Release` gave Passed: 18, Failed: 0, Skipped: 0, Total: 18. Both `dotnet run --project src/Fieri.Cli` commands above were also run by hand with the exit codes shown.
+
 ## Safety tests (T-FIE-04, REQ-5)
 
 State: implemented and tested (unit tests only; not independently verified, no security claim).
@@ -26,6 +35,11 @@ Results on Linux (WSL2), .NET SDK 10.0.115, net10.0, commit ebd92dd8f9170eb1b194
 - `dotnet build Fieri.slnx -c Release`: 0 errors, 0 warnings
 - `dotnet test Fieri.slnx -c Release`: Passed: 38, Failed: 0, Skipped: 0, Total: 38
 - `dotnet test tests/Fieri.Tests/Fieri.Tests.csproj -c Release --filter "FullyQualifiedName~SafetyTests"`: Passed: 26, Failed: 0, Skipped: 0, Total: 26 (3 pre-existing `SafetyTests` plus 23 new `PlanExecutorSafetyTests` cases)
+
+After merging main (T-FIE-02's `CliTests`) into task/t-fie-04, same environment, each command exited with code 0:
+- `dotnet build Fieri.slnx -c Release`: 0 errors, 0 warnings
+- `dotnet test Fieri.slnx -c Release`: Passed: 41, Failed: 0, Skipped: 0, Total: 41
+- `dotnet test tests/Fieri.Tests/Fieri.Tests.csproj -c Release --filter "FullyQualifiedName~SafetyTests"`: Passed: 26, Failed: 0, Skipped: 0, Total: 26
 
 Gaps found and fixed: there was no structured error type, plan `id`, plan size limit, input path validation or `PlanExecutor.Execute` entry point; the old `PlanCodec` threw a generic `ArgumentException` and ignored duplicate JSON properties and unknown fields.
 

@@ -1,13 +1,13 @@
 # Verification matrix
 
-Which platform and architecture combinations have really run restore, build and test of `Fieri.slnx`. A row moves to **Verified natively** only when `scripts/verify.sh` or `scripts/verify.ps1` exited 0 on that platform and architecture, with the SDK, commit and test count it reported. A row that has not been run is **Unverified**; cross-compiling for a target does not verify it.
+Which platform and architecture combinations have really run restore, build and test of `Fieri.slnx`. A row's status moves to **Native** only when `scripts/verify.sh` or `scripts/verify.ps1` exited 0 on that platform and architecture, with the SDK, commit and test count it reported. A row that has not been run, or whose run has not been confirmed, is **Unverified**; cross-compiling for a target does not verify it.
 
-| Platform | Architecture | Status | SDK | Commit | Tests | Notes |
+| Platform | Architecture | Status (`Native` or `Unverified`) | SDK | Commit | Tests | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | Windows | x64 | Unverified | | | | Not yet run. |
 | Windows | ARM64 | Unverified | | | | Not yet run. |
 | Linux | x64 | Unverified | | | | Not yet run. |
-| Linux | ARM64 | Verified natively | 10.0.115 | `7ff493835dcee848c0e71eea64bbe9334dae2f97` | 18 passed, 0 failed, 0 skipped | `bash scripts/verify.sh` exited 0 on WSL2; reported `OS: Linux`, `Architecture: aarch64`. T-FIE-05, 2026-11-30. `scripts/verify.ps1` not run here (no `pwsh`). |
+| Linux | ARM64 | Unverified | | | | Not confirmed. A run on this platform was reported during T-FIE-05 but has not been confirmed, so no native result is claimed. |
 | macOS | x64 | Unverified | | | | Not yet run. |
 | macOS | ARM64 | Unverified | | | | Not yet run. |
 

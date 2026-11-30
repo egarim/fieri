@@ -22,6 +22,16 @@ State: tested. `Program.Main` delegates to `Program.RunAsync(args, stdout, stder
 - Usage errors exit 2. JSON output uses camelCase property names.
 - Run on .NET SDK 10.0.115, Linux: `dotnet build Fieri.slnx -c Release` (0 warnings, 0 errors) and `dotnet test Fieri.slnx -c Release` gave Passed: 18, Failed: 0, Skipped: 0, Total: 18. Both `dotnet run --project src/Fieri.Cli` commands above were also run by hand with the exit codes shown.
 
+## Typed capability registry and plan executor (T-FIE-03, REQ-3)
+
+State: tested. Code in `src/Fieri.Core/Capabilities.cs`, tests in `CapabilityRegistryTests` (14 tests).
+
+- `CapabilityRegistry` stores per capability a closed `ObjectSchema` for input and output (fields typed string, number, boolean, object, array or any; missing or extra properties are violations), a `CapabilityEffect` (none, read, write, network, process) and a `RequiresAuthorization` flag. Duplicate names are rejected.
+- `PlanExecutor.ExecuteAsync(plan, grants, token)` returns `ExecutionEvidence(PlanFingerprint, Steps, Status, Error)`. Preflight over the whole plan (valid unique IDs, known capability, authorization grant, input schema) runs before any step; a rejection yields `InvalidPlan`, `UnknownCapability`, `UnauthorizedCapability` or `InvalidInput` with an empty step list. A token already cancelled yields `Cancelled` with no steps; cancellation between steps stops the rest. Steps run sequentially in plan order; a thrown handler or schema-violating output yields `StepFailed` (generic error text, exception detail not leaked) and stops the plan. Otherwise `Completed`, with each step's input and output.
+- `PlanFingerprint.Compute` hashes (SHA-256) a canonical JSON form with ordinally sorted object keys, so plans differing only in property order or whitespace share a fingerprint. `PlanCodec.Fingerprint` (used by memory candidates) is unchanged.
+- Capabilities are trusted host delegates; no plan content is compiled or executed as C#. The CLI still uses the older `Executor`; switching it over is not part of this task.
+- Run on .NET SDK 10.0.115, Linux: `dotnet build Fieri.slnx -c Release` (0 warnings, 0 errors) and `dotnet test Fieri.slnx -c Release` gave Passed: 32, Failed: 0, Skipped: 0, Total: 32 (base commit 885ef82). Re-run after merging main (62ca965) into the branch: build 0 warnings, 0 errors; tests Passed: 32, Failed: 0, Skipped: 0, Total: 32.
+
 ## Previous handover notes
 
 (Superseded for build/test state by the baseline above.) Initial solution contains Core, Compiler, CLI and Tests. JSON plans execute trusted echo capability; whole-plan authorization and duplicate IDs checked. Roslyn compilation diagnostics only; no C# execution or custom semantic analyzers. Postcondition interface and report exist but are not bound to CLI execution or authenticated independent reviewers. In-memory candidate storage checks fingerprint but does not approve or persist skills. Optimizer is identity only. Worker deliberately refuses execution. Nine xUnit tests authored originally; see the baseline above for executed results.

@@ -1,0 +1,26 @@
+{
+  "evidence": "docs/self-check.evidence.json",
+  "steps": [
+    {
+      "id": "restore",
+      "capability": "dotnet.restore",
+      "inputs": { "solution": "string" },
+      "outputs": { "result": "string", "exitCode": "number" },
+      "arguments": { "solution": "Fieri.slnx" }
+    },
+    {
+      "id": "build",
+      "capability": "dotnet.build",
+      "inputs": { "solution": "string", "configuration": "string" },
+      "outputs": { "result": "string", "exitCode": "number" },
+      "arguments": { "solution": "Fieri.slnx", "configuration": "Release" }
+    },
+    {
+      "id": "test",
+      "capability": "dotnet.test",
+      "inputs": { "solution": "string", "configuration": "string" },
+      "outputs": { "result": "string", "exitCode": "number", "testCounts": "object" },
+      "arguments": { "solution": "Fieri.slnx", "configuration": "Release" }
+    }
+  ]
+}

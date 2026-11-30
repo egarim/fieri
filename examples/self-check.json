@@ -1,26 +1,20 @@
 {
-  "evidence": "docs/self-check.evidence.json",
+  "evidence": "docs/self-check-evidence.json",
   "steps": [
     {
       "id": "restore",
-      "capability": "dotnet.restore",
-      "inputs": { "solution": "string" },
-      "outputs": { "result": "string", "exitCode": "number" },
-      "arguments": { "solution": "Fieri.slnx" }
+      "capability": "Fieri.Process.Run",
+      "arguments": { "command": "dotnet", "argv": ["restore", "Fieri.slnx"] }
     },
     {
       "id": "build",
-      "capability": "dotnet.build",
-      "inputs": { "solution": "string", "configuration": "string" },
-      "outputs": { "result": "string", "exitCode": "number" },
-      "arguments": { "solution": "Fieri.slnx", "configuration": "Release" }
+      "capability": "Fieri.Process.Run",
+      "arguments": { "command": "dotnet", "argv": ["build", "Fieri.slnx", "-c", "Release"] }
     },
     {
       "id": "test",
-      "capability": "dotnet.test",
-      "inputs": { "solution": "string", "configuration": "string" },
-      "outputs": { "result": "string", "exitCode": "number", "testCounts": "object" },
-      "arguments": { "solution": "Fieri.slnx", "configuration": "Release" }
+      "capability": "Fieri.Process.Run",
+      "arguments": { "command": "dotnet", "argv": ["test", "Fieri.slnx", "-c", "Release"] }
     }
   ]
 }

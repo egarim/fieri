@@ -7,110 +7,143 @@ using System.Xml.Linq;
 namespace Fieri.Core;
 
 // REQ-3 / REQ-6 / T-FIE-07: Fieri runs its own restore, build and test as a Fieri plan.
-// The dotnet.* capabilities are trusted host capabilities with fixed verbs and fixed argument lists.
-// A plan supplies only a solution path inside the working directory and a configuration name; it can
-// never choose the executable, the verb or extra arguments. There is no general shell/process capability.
+// Fieri.Process.Run is a typed process capability: a plan gives a command name and an argv array.
+// The trusted host checks both against a fixed allow-list (ProcessPolicy) before anything starts:
+// only "dotnet" with the restore, build or test verb, a relative project/solution path inside the
+// working directory, and a short list of plain options. The argv items are passed one by one to the
+// process (no shell, no command-line string is ever parsed), and no plan content runs as C#.
 
 public sealed record TestCounts(int Total, int Passed, int Failed, int Skipped);
 
-/// <summary>One fixed dotnet invocation. Verb is "restore", "build" or "test".</summary>
-public sealed record DotnetInvocation(string Verb, string Solution, string? Configuration, string WorkingDirectory);
-
-public sealed record DotnetToolResult(int ExitCode, TestCounts? TestCounts = null);
-
-/// <summary>Runs one fixed dotnet invocation. Tests substitute a fake; the CLI uses <see cref="ProcessDotnetToolRunner"/>.</summary>
-public interface IDotnetToolRunner
+/// <summary>One allowed process invocation, after <see cref="ProcessPolicy"/> accepted it.</summary>
+public sealed record ProcessInvocation(string Command, IReadOnlyList<string> Argv, string WorkingDirectory)
 {
-    Task<DotnetToolResult> RunAsync(DotnetInvocation invocation, CancellationToken cancellationToken);
+    public bool IsTest => Argv.Count > 0 && Argv[0] == "test";
 }
 
-public static class DotnetCapabilities
+public sealed record ProcessRunResult(int ExitCode, TestCounts? TestCounts = null);
+
+/// <summary>Starts one allowed invocation. Tests may substitute a fake; the CLI uses <see cref="ProcessToolRunner"/>.</summary>
+public interface IProcessRunner
 {
-    public const string Restore = "dotnet.restore";
-    public const string Build = "dotnet.build";
-    public const string Test = "dotnet.test";
-    /// <summary>Version of the dotnet.* capability contract (schemas and argument lists).</summary>
-    public const string Version = "1.0.0";
+    Task<ProcessRunResult> RunAsync(ProcessInvocation invocation, CancellationToken cancellationToken);
+}
 
-    public static readonly ObjectSchema RestoreInput = new(new SchemaField("solution", SchemaType.String));
-    public static readonly ObjectSchema BuildInput = new(new SchemaField("solution", SchemaType.String), new SchemaField("configuration", SchemaType.String));
-    public static readonly ObjectSchema TestInput = BuildInput;
-    public static readonly ObjectSchema StepOutput = new(new SchemaField("result", SchemaType.String), new SchemaField("exitCode", SchemaType.Number));
-    public static readonly ObjectSchema TestOutput = new(
-        new SchemaField("result", SchemaType.String), new SchemaField("exitCode", SchemaType.Number), new SchemaField("testCounts", SchemaType.Object));
-
+/// <summary>The allow-list for <c>Fieri.Process.Run</c>.</summary>
+public static class ProcessPolicy
+{
+    public static readonly IReadOnlySet<string> Commands = new HashSet<string>(StringComparer.Ordinal) { "dotnet" };
+    public static readonly IReadOnlySet<string> Verbs = new HashSet<string>(StringComparer.Ordinal) { "restore", "build", "test" };
+    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "--no-restore", "--no-build", "--nologo", "-nologo", "--disable-build-servers" };
+    static readonly HashSet<string> ConfigurationOptions = new(StringComparer.Ordinal) { "-c", "--configuration" };
+    static readonly HashSet<string> VerbosityOptions = new(StringComparer.Ordinal) { "-v", "--verbosity" };
+    static readonly HashSet<string> Verbosities = new(StringComparer.Ordinal) { "q", "quiet", "m", "minimal", "n", "normal" };
     static readonly Regex ConfigurationName = new("^[A-Za-z][A-Za-z0-9_]{0,63}$", RegexOptions.CultureInvariant);
-    static readonly Regex SolutionPath = new(@"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,255}\.slnx?$", RegexOptions.CultureInvariant);
+    static readonly Regex ProjectPath = new(@"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,255}\.(slnx|sln|csproj)$", RegexOptions.CultureInvariant);
 
-    public static void Register(CapabilityRegistry registry, IDotnetToolRunner runner, string workingDirectory)
+    /// <summary>Returns the accepted invocation, or throws <see cref="ArgumentException"/> naming the first violation.</summary>
+    public static ProcessInvocation Check(JsonElement input, string workingDirectory)
+    {
+        var root = Path.GetFullPath(workingDirectory);
+        if (input.ValueKind != JsonValueKind.Object) throw new ArgumentException("Process input must be an object.");
+        if (!input.TryGetProperty("command", out var commandElement) || commandElement.ValueKind != JsonValueKind.String)
+            throw new ArgumentException("'command' must be a string.");
+        var command = commandElement.GetString()!;
+        if (!Commands.Contains(command)) throw new ArgumentException($"Command '{command}' is not allowed; only a bare allowed command name such as 'dotnet' is accepted.");
+        if (!input.TryGetProperty("argv", out var argvElement) || argvElement.ValueKind != JsonValueKind.Array)
+            throw new ArgumentException("'argv' must be an array of strings.");
+        var argv = new List<string>();
+        foreach (var item in argvElement.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String) throw new ArgumentException("'argv' must contain only strings.");
+            argv.Add(item.GetString()!);
+        }
+        if (argv.Count < 2) throw new ArgumentException("'argv' must start with a verb and a project or solution path.");
+        if (!Verbs.Contains(argv[0])) throw new ArgumentException($"Verb '{argv[0]}' is not allowed; allowed: {string.Join(", ", Verbs)}.");
+        CheckProject(root, argv[1]);
+        for (var i = 2; i < argv.Count; i++)
+        {
+            var arg = argv[i];
+            if (Flags.Contains(arg)) continue;
+            if (ConfigurationOptions.Contains(arg) && i + 1 < argv.Count && ConfigurationName.IsMatch(argv[i + 1])) { i++; continue; }
+            if (VerbosityOptions.Contains(arg) && i + 1 < argv.Count && Verbosities.Contains(argv[i + 1])) { i++; continue; }
+            throw new ArgumentException($"Argument '{arg}' is not allowed.");
+        }
+        return new ProcessInvocation(command, argv.ToArray(), root);
+    }
+
+    static void CheckProject(string root, string path)
+    {
+        if (!ProjectPath.IsMatch(path) || path.Split('/').Any(part => part is "" or "." or ".."))
+            throw new ArgumentException("The project must be a relative .slnx, .sln or .csproj path inside the working directory.");
+        var full = Path.GetFullPath(Path.Combine(root, path));
+        if (!full.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal) || !File.Exists(full))
+            throw new ArgumentException($"Project '{path}' was not found inside the working directory.");
+    }
+}
+
+public static class ProcessCapability
+{
+    public const string Name = "Fieri.Process.Run";
+    /// <summary>Version of the capability contract (schemas and allow-list).</summary>
+    public const string Version = "1.0.0";
+    public const string Passed = "passed";
+    public const string Failed = "failed";
+
+    public static readonly ObjectSchema InputSchema = new(new SchemaField("command", SchemaType.String), new SchemaField("argv", SchemaType.Array));
+    // testCount is a number for test runs and null otherwise; tests is {total, passed, failed, skipped} or null.
+    public static readonly ObjectSchema OutputSchema = new(
+        new SchemaField("result", SchemaType.String), new SchemaField("exitCode", SchemaType.Number),
+        new SchemaField("testCount", SchemaType.Any), new SchemaField("tests", SchemaType.Any));
+
+    /// <summary>
+    /// Checks every Fieri.Process.Run step of a plan against <see cref="ProcessPolicy"/> before any step runs.
+    /// Returns null when all are allowed, otherwise an error naming the first rejected step.
+    /// </summary>
+    public static string? Preflight(Plan plan, string workingDirectory)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        foreach (var step in plan.Steps)
+        {
+            if (step.Capability != Name) continue;
+            try { ProcessPolicy.Check(step.Arguments, workingDirectory); }
+            catch (ArgumentException ex) { return $"Step '{step.Id}' ({Name}) is not allowed: {ex.Message}"; }
+        }
+        return null;
+    }
+
+    public static void Register(CapabilityRegistry registry, IProcessRunner runner, string workingDirectory)
     {
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(runner);
         var root = Path.GetFullPath(workingDirectory);
-
-        registry.Register(Restore, RestoreInput, StepOutput, CapabilityEffect.Process, async (input, token) =>
+        registry.Register(Name, InputSchema, OutputSchema, CapabilityEffect.Process, async (input, token) =>
         {
-            var result = await runner.RunAsync(new DotnetInvocation("restore", CheckSolution(root, input), null, root), token);
-            return Finish(Restore, result.ExitCode, null, null);
+            var invocation = ProcessPolicy.Check(input, root);
+            var run = await runner.RunAsync(invocation, token);
+            var counts = run.TestCounts;
+            string? failure = invocation.IsTest && counts is { Failed: > 0 } ? $"{counts.Failed} of {counts.Total} tests failed" : null;
+            if (run.ExitCode != 0)
+                failure = (failure is null ? "" : failure + "; ") + $"'{invocation.Command} {invocation.Argv[0]}' exited with code {run.ExitCode}";
+            if (invocation.IsTest)
+            {
+                failure ??= counts is null ? "no test results were reported" : counts.Total == 0 ? "no tests ran" : null;
+                counts ??= new TestCounts(0, 0, 0, 0);
+            }
+            var output = new JsonObject
+            {
+                ["result"] = failure is null ? Passed : Failed,
+                ["exitCode"] = run.ExitCode,
+                ["testCount"] = invocation.IsTest ? counts!.Total : null,
+                ["tests"] = invocation.IsTest
+                    ? new JsonObject { ["total"] = counts!.Total, ["passed"] = counts.Passed, ["failed"] = counts.Failed, ["skipped"] = counts.Skipped }
+                    : null,
+            };
+            var element = JsonSerializer.SerializeToElement(output);
+            if (failure is not null) throw new CapabilityFailureException(element, failure);
+            return element;
         }, version: Version);
-
-        registry.Register(Build, BuildInput, StepOutput, CapabilityEffect.Process, async (input, token) =>
-        {
-            var result = await runner.RunAsync(new DotnetInvocation("build", CheckSolution(root, input), CheckConfiguration(input), root), token);
-            return Finish(Build, result.ExitCode, null, null);
-        }, version: Version);
-
-        registry.Register(Test, TestInput, TestOutput, CapabilityEffect.Process, async (input, token) =>
-        {
-            var result = await runner.RunAsync(new DotnetInvocation("test", CheckSolution(root, input), CheckConfiguration(input), root), token);
-            var counts = result.TestCounts;
-            string? failure =
-                counts is null ? "no test results were reported" :
-                counts.Failed > 0 ? $"{counts.Failed} of {counts.Total} tests failed" :
-                counts.Total == 0 ? "no tests ran" :
-                null;
-            return Finish(Test, result.ExitCode, counts ?? new TestCounts(0, 0, 0, 0), failure);
-        }, version: Version);
     }
-
-    static JsonElement Finish(string capability, int exitCode, TestCounts? counts, string? failure)
-    {
-        if (failure is null && exitCode != 0) failure = $"{capability} exited with code {exitCode}";
-        var output = new JsonObject { ["result"] = failure is null ? "success" : "failure", ["exitCode"] = exitCode };
-        if (counts is not null)
-            output["testCounts"] = new JsonObject { ["total"] = counts.Total, ["passed"] = counts.Passed, ["failed"] = counts.Failed, ["skipped"] = counts.Skipped };
-        var element = JsonSerializer.SerializeToElement(output);
-        if (failure is not null) throw new CapabilityFailureException(element, failure);
-        return element;
-    }
-
-    static string CheckSolution(string root, JsonElement input)
-    {
-        var solution = input.GetProperty("solution").GetString() ?? "";
-        if (!SolutionPath.IsMatch(solution) || solution.Split('/').Any(part => part is "" or "." or ".."))
-            throw new ArgumentException("Solution must be a relative .sln or .slnx path inside the working directory.");
-        var full = Path.GetFullPath(Path.Combine(root, solution));
-        if (!full.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal) || !File.Exists(full))
-            throw new ArgumentException("Solution file not found inside the working directory.");
-        return solution;
-    }
-
-    static string CheckConfiguration(JsonElement input)
-    {
-        var configuration = input.GetProperty("configuration").GetString() ?? "";
-        if (!ConfigurationName.IsMatch(configuration)) throw new ArgumentException("Configuration must be a plain name such as Release.");
-        return configuration;
-    }
-
-    /// <summary>The fixed argument list for an invocation. Only the solution path and configuration vary.</summary>
-    public static IReadOnlyList<string> Arguments(DotnetInvocation invocation, string? resultsDirectory = null) => invocation.Verb switch
-    {
-        "restore" => ["restore", invocation.Solution, "--disable-build-servers"],
-        "build" => ["build", invocation.Solution, "-c", invocation.Configuration!, "--no-restore", "--disable-build-servers", "-nologo"],
-        "test" => ["test", invocation.Solution, "-c", invocation.Configuration!, "--no-build", "--logger", "trx",
-            "--results-directory", resultsDirectory ?? throw new ArgumentNullException(nameof(resultsDirectory))],
-        _ => throw new ArgumentException($"Unsupported dotnet verb '{invocation.Verb}'."),
-    };
 }
 
 /// <summary>Reads the Counters of a VSTest TRX file.</summary>
@@ -132,12 +165,17 @@ public static class TrxCounts
         counts.Aggregate(new TestCounts(0, 0, 0, 0), (a, b) => new(a.Total + b.Total, a.Passed + b.Passed, a.Failed + b.Failed, a.Skipped + b.Skipped));
 }
 
-/// <summary>Runs the real dotnet host with a fixed argument list. Child output is forwarded to <c>log</c>.</summary>
-public sealed class ProcessDotnetToolRunner(TextWriter log) : IDotnetToolRunner
+/// <summary>
+/// Starts an invocation accepted by <see cref="ProcessPolicy"/> with <see cref="ProcessStartInfo.ArgumentList"/>
+/// (no shell). For <c>dotnet test</c> the host adds a TRX logger in a temporary directory to read test counts.
+/// Child output is forwarded to <c>log</c>.
+/// </summary>
+public sealed class ProcessToolRunner(TextWriter log) : IProcessRunner
 {
-    public async Task<DotnetToolResult> RunAsync(DotnetInvocation invocation, CancellationToken cancellationToken)
+    public async Task<ProcessRunResult> RunAsync(ProcessInvocation invocation, CancellationToken cancellationToken)
     {
-        string? results = invocation.Verb == "test" ? Directory.CreateTempSubdirectory("fieri-self-check-").FullName : null;
+        if (!ProcessPolicy.Commands.Contains(invocation.Command)) throw new ArgumentException($"Command '{invocation.Command}' is not allowed.");
+        string? results = invocation.IsTest ? Directory.CreateTempSubdirectory("fieri-self-check-").FullName : null;
         try
         {
             var start = new ProcessStartInfo(DotnetHost())
@@ -147,12 +185,14 @@ public sealed class ProcessDotnetToolRunner(TextWriter log) : IDotnetToolRunner
                 RedirectStandardError = true,
                 UseShellExecute = false,
             };
-            foreach (var argument in DotnetCapabilities.Arguments(invocation, results)) start.ArgumentList.Add(argument);
+            foreach (var argument in invocation.Argv) start.ArgumentList.Add(argument);
+            if (results is not null)
+                foreach (var argument in new[] { "--logger", "trx", "--results-directory", results }) start.ArgumentList.Add(argument);
             // No lingering MSBuild nodes or compiler servers that would hold the output pipes open.
             start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
             start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
             start.Environment["DOTNET_NOLOGO"] = "1";
-            await log.WriteLineAsync($"fieri: dotnet {string.Join(' ', start.ArgumentList)}");
+            await log.WriteLineAsync($"fieri: {invocation.Command} {string.Join(' ', start.ArgumentList)}");
             using var process = new Process { StartInfo = start };
             var gate = new object();
             void Forward(object _, DataReceivedEventArgs e) { if (e.Data is not null) lock (gate) log.WriteLine(e.Data); }
@@ -173,7 +213,7 @@ public sealed class ProcessDotnetToolRunner(TextWriter log) : IDotnetToolRunner
                 var files = Directory.GetFiles(results, "*.trx", SearchOption.AllDirectories);
                 if (files.Length > 0) counts = TrxCounts.Sum(files.Select(f => TrxCounts.Parse(File.ReadAllText(f))));
             }
-            return new DotnetToolResult(process.ExitCode, counts);
+            return new ProcessRunResult(process.ExitCode, counts);
         }
         finally
         {
@@ -243,6 +283,8 @@ public static class GitCommit
 /// <summary>Builds the structured evidence manifest of a typed plan run.</summary>
 public static class EvidenceManifest
 {
+    public const string NotRun = "not-run";
+
     public static JsonObject Build(string planPath, string? commit, ExecutionEvidence evidence, CapabilityRegistry registry, Plan plan)
     {
         var used = plan.Steps.Select(s => s.Capability).Distinct(StringComparer.Ordinal).OrderBy(n => n, StringComparer.Ordinal);
@@ -258,23 +300,32 @@ public static class EvidenceManifest
                     ["outputSchema"] = Schema(d.OutputSchema),
                 });
         var steps = new JsonArray();
-        foreach (var step in evidence.Steps)
+        foreach (var planStep in plan.Steps)
         {
+            var ran = evidence.Steps.FirstOrDefault(r => r.StepId == planStep.Id);
+            var output = ran?.Output;
             var entry = new JsonObject
             {
-                ["id"] = step.StepId,
-                ["capability"] = step.Capability,
-                ["inputs"] = JsonNode.Parse(step.Input.GetRawText()),
-                ["result"] = step.Output is { } o && o.TryGetProperty("result", out var r) ? r.GetString() : "failure",
-                ["exitCode"] = step.Output is { } o2 && o2.TryGetProperty("exitCode", out var e) ? e.GetInt32() : null,
+                ["name"] = planStep.Id,
+                ["capability"] = planStep.Capability,
+                ["command"] = Text(planStep.Arguments, "command"),
+                ["argv"] = planStep.Arguments.ValueKind == JsonValueKind.Object && planStep.Arguments.TryGetProperty("argv", out var argv)
+                    ? JsonNode.Parse(argv.GetRawText()) : null,
+                ["result"] = ran is null ? NotRun : ran.Succeeded ? ProcessCapability.Passed : ProcessCapability.Failed,
+                ["exitCode"] = output is { } o && o.TryGetProperty("exitCode", out var e) && e.ValueKind == JsonValueKind.Number ? e.GetInt32() : null,
             };
-            if (step.Output is { } o3 && o3.TryGetProperty("testCounts", out var counts)) entry["testCounts"] = JsonNode.Parse(counts.GetRawText());
-            entry["error"] = step.Error;
+            if (IsTest(planStep))
+            {
+                entry["testCount"] = output is { } t && t.TryGetProperty("testCount", out var c) && c.ValueKind == JsonValueKind.Number ? c.GetInt32() : null;
+                entry["tests"] = output is { } t2 && t2.TryGetProperty("tests", out var tests) && tests.ValueKind == JsonValueKind.Object
+                    ? JsonNode.Parse(tests.GetRawText()) : null;
+            }
+            entry["error"] = ran?.Error;
             steps.Add(entry);
         }
         return new JsonObject
         {
-            ["schemaVersion"] = 1,
+            ["schemaVersion"] = 2,
             ["plan"] = planPath.Replace('\\', '/'),
             ["commit"] = commit,
             ["planHash"] = evidence.PlanFingerprint.ToLowerInvariant(),
@@ -285,6 +336,13 @@ public static class EvidenceManifest
             ["steps"] = steps,
         };
     }
+
+    static bool IsTest(Step step) =>
+        step.Arguments.ValueKind == JsonValueKind.Object && step.Arguments.TryGetProperty("argv", out var argv) &&
+        argv.ValueKind == JsonValueKind.Array && argv.GetArrayLength() > 0 && argv[0].ValueKind == JsonValueKind.String && argv[0].GetString() == "test";
+
+    static string? Text(JsonElement value, string name) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
 
     static JsonObject Schema(ObjectSchema schema)
     {

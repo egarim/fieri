@@ -19,10 +19,10 @@ public static class Program
 
     // Entry point used by Main and by tests. Relative paths resolve against workingDirectory.
     public static Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token = default) =>
-        RunAsync(args, stdout, stderr, workingDirectory, new ProcessDotnetToolRunner(stderr), token);
+        RunAsync(args, stdout, stderr, workingDirectory, new ProcessToolRunner(stderr), token);
 
-    // Same as above with an injectable dotnet runner for the dotnet.* capabilities (tests use a fake).
-    public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, IDotnetToolRunner dotnet, CancellationToken token = default)
+    // Same as above with an injectable process runner for Fieri.Process.Run (tests may use a fake).
+    public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token = default)
     {
         if (args.Length != 2 || args[0] is not ("run" or "analyze"))
         {
@@ -44,7 +44,7 @@ public static class Program
             var blocking = new AnalysisPipeline([new DuplicateIdAnalyzer()]).Analyze(plan);
             if (blocking.Any(f => f.Blocking)) { await stdout.WriteLineAsync(JsonSerializer.Serialize(blocking, Json)); return 1; }
             if (plan.Evidence is not null || plan.Steps.Any(s => s.Capability != "echo"))
-                return await RunTypedAsync(args[1], plan, stdout, stderr, workingDirectory, dotnet, token);
+                return await RunTypedAsync(args[1], plan, stdout, stderr, workingDirectory, processes, token);
             // Echo-only plans keep the T-FIE-02 output format.
             var executor = new Executor([new Capability("echo", (value, _) => ValueTask.FromResult(value.Clone()))]);
             var results = await executor.ExecuteAsync(plan.Steps, new HashSet<string>(StringComparer.Ordinal) { "echo" }, token);
@@ -55,9 +55,9 @@ public static class Program
         catch (Exception ex) { await stderr.WriteLineAsync(ex.Message); return 1; }
     }
 
-    // T-FIE-07: typed plans run on the PlanExecutor with the dotnet.* capabilities only, and produce an
-    // evidence manifest (stdout, and the plan's "evidence" path when it declares one).
-    static async Task<int> RunTypedAsync(string planPath, Plan plan, TextWriter stdout, TextWriter stderr, string workingDirectory, IDotnetToolRunner dotnet, CancellationToken token)
+    // T-FIE-07: typed plans run on the PlanExecutor with only the typed Fieri.Process.Run capability, and
+    // produce an evidence manifest (stdout, and the plan's "evidence" path when it declares one).
+    static async Task<int> RunTypedAsync(string planPath, Plan plan, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token)
     {
         var root = Path.GetFullPath(workingDirectory);
         string? evidencePath = null;
@@ -72,8 +72,11 @@ public static class Program
             }
         }
         var registry = new CapabilityRegistry();
-        DotnetCapabilities.Register(registry, dotnet, root);
-        var evidence = await new PlanExecutor(registry).ExecuteAsync(plan, null, token);
+        ProcessCapability.Register(registry, processes, root);
+        // The process allow-list is checked for the whole plan before any step starts.
+        var evidence = ProcessCapability.Preflight(plan, root) is { } rejected
+            ? new ExecutionEvidence(PlanFingerprint.Compute(plan), [], ExecutionStatus.InvalidInput, rejected)
+            : await new PlanExecutor(registry).ExecuteAsync(plan, null, token);
         var commit = GitCommit.TryRead(root);
         if (commit is null) await stderr.WriteLineAsync("fieri: warning: the current git commit could not be read; evidence commit is null.");
         var manifest = EvidenceManifest.Build(planPath, commit, evidence, registry, plan)

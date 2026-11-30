@@ -7,7 +7,7 @@ Which platform and architecture combinations have really run restore, build and 
 | Windows | x64 | Unverified | | | | Not yet run. |
 | Windows | ARM64 | Unverified | | | | Not yet run. |
 | Linux | x64 | Unverified | | | | Not yet run. |
-| Linux | ARM64 | Verified natively | 10.0.115 | `3c509ecfd8aa66407eb706e0ce9deb5d9f4e1da0` | 18 passed, 0 failed, 0 skipped | `bash scripts/verify.sh` exited 0 on WSL2; reported `OS: Linux`, `Architecture: aarch64`. T-FIE-05, 2026-11-30. `scripts/verify.ps1` not run here (no `pwsh`). |
+| Linux | ARM64 | Verified natively | 10.0.115 | `7ff493835dcee848c0e71eea64bbe9334dae2f97` | 18 passed, 0 failed, 0 skipped | `bash scripts/verify.sh` exited 0 on WSL2; reported `OS: Linux`, `Architecture: aarch64`. T-FIE-05, 2026-11-30. `scripts/verify.ps1` not run here (no `pwsh`). |
 | macOS | x64 | Unverified | | | | Not yet run. |
 | macOS | ARM64 | Unverified | | | | Not yet run. |
 

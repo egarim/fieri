@@ -1,0 +1,266 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+namespace Fieri.Core;
+
+// REQ-3 / T-FIE-03: typed capability registry and deterministic plan executor.
+// Capabilities are trusted, host-registered delegates. Nothing here compiles or runs C# from a plan.
+
+/// <summary>JSON value kinds a schema field may require.</summary>
+public enum SchemaType { String, Number, Boolean, Object, Array, Any }
+
+public sealed record SchemaField(string Name, SchemaType Type);
+
+/// <summary>
+/// A closed object schema: the value must be a JSON object that has every listed field with the
+/// listed type and no other properties. Equality is structural and ignores field declaration order.
+/// </summary>
+public sealed class ObjectSchema : IEquatable<ObjectSchema>
+{
+    private readonly SortedDictionary<string, SchemaType> fields;
+
+    public ObjectSchema(params SchemaField[] fields)
+    {
+        ArgumentNullException.ThrowIfNull(fields);
+        this.fields = new SortedDictionary<string, SchemaType>(StringComparer.Ordinal);
+        foreach (var field in fields)
+        {
+            ArgumentNullException.ThrowIfNull(field);
+            if (string.IsNullOrWhiteSpace(field.Name))
+                throw new ArgumentException("Schema field name must not be empty.", nameof(fields));
+            if (!Enum.IsDefined(field.Type))
+                throw new ArgumentException($"Unknown schema type for field '{field.Name}'.", nameof(fields));
+            if (!this.fields.TryAdd(field.Name, field.Type))
+                throw new ArgumentException($"Duplicate schema field '{field.Name}'.", nameof(fields));
+        }
+    }
+
+    public static ObjectSchema Empty { get; } = new();
+
+    /// <summary>Fields in ordinal name order.</summary>
+    public IReadOnlyList<SchemaField> Fields => fields.Select(f => new SchemaField(f.Key, f.Value)).ToArray();
+
+    /// <summary>Returns null when <paramref name="value"/> conforms, otherwise a description of the first violation.</summary>
+    public string? Validate(JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.Object) return "Expected a JSON object.";
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var property in value.EnumerateObject())
+        {
+            if (!seen.Add(property.Name)) return $"Duplicate property '{property.Name}'.";
+            if (!fields.TryGetValue(property.Name, out var type)) return $"Unexpected property '{property.Name}'.";
+            if (!Matches(type, property.Value.ValueKind)) return $"Property '{property.Name}' must be {type}.";
+        }
+        foreach (var name in fields.Keys)
+            if (!seen.Contains(name)) return $"Missing property '{name}'.";
+        return null;
+    }
+
+    private static bool Matches(SchemaType type, JsonValueKind kind) => type switch
+    {
+        SchemaType.String => kind == JsonValueKind.String,
+        SchemaType.Number => kind == JsonValueKind.Number,
+        SchemaType.Boolean => kind is JsonValueKind.True or JsonValueKind.False,
+        SchemaType.Object => kind == JsonValueKind.Object,
+        SchemaType.Array => kind == JsonValueKind.Array,
+        SchemaType.Any => kind != JsonValueKind.Undefined,
+        _ => false,
+    };
+
+    public bool Equals(ObjectSchema? other) =>
+        other is not null && fields.Count == other.fields.Count &&
+        fields.All(f => other.fields.TryGetValue(f.Key, out var t) && t == f.Value);
+    public override bool Equals(object? obj) => Equals(obj as ObjectSchema);
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        foreach (var f in fields) { hash.Add(f.Key, StringComparer.Ordinal); hash.Add(f.Value); }
+        return hash.ToHashCode();
+    }
+    public override string ToString() => "{" + string.Join(", ", fields.Select(f => $"{f.Key}: {f.Value.ToString().ToLowerInvariant()}")) + "}";
+}
+
+/// <summary>The side effect a capability may have on the outside world.</summary>
+public enum CapabilityEffect { None, Read, Write, Network, Process }
+
+public sealed record CapabilityDescriptor(
+    string Name, ObjectSchema InputSchema, ObjectSchema OutputSchema, CapabilityEffect Effect, bool RequiresAuthorization);
+
+public delegate ValueTask<JsonElement> CapabilityHandler(JsonElement input, CancellationToken cancellationToken);
+
+public sealed record RegisteredCapability(CapabilityDescriptor Descriptor, CapabilityHandler Handler);
+
+public sealed class CapabilityRegistry
+{
+    private readonly Dictionary<string, RegisteredCapability> entries = new(StringComparer.Ordinal);
+
+    public int Count => entries.Count;
+
+    public CapabilityDescriptor Register(
+        string name, ObjectSchema inputSchema, ObjectSchema outputSchema, CapabilityEffect effect,
+        CapabilityHandler handler, bool requiresAuthorization = false)
+    {
+        if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Capability name must not be empty.", nameof(name));
+        ArgumentNullException.ThrowIfNull(inputSchema);
+        ArgumentNullException.ThrowIfNull(outputSchema);
+        ArgumentNullException.ThrowIfNull(handler);
+        if (!Enum.IsDefined(effect)) throw new ArgumentException("Unknown capability effect.", nameof(effect));
+        var descriptor = new CapabilityDescriptor(name, inputSchema, outputSchema, effect, requiresAuthorization);
+        if (!entries.TryAdd(name, new RegisteredCapability(descriptor, handler)))
+            throw new ArgumentException($"Capability '{name}' is already registered.", nameof(name));
+        return descriptor;
+    }
+
+    public bool TryGet(string name, out RegisteredCapability capability)
+    {
+        if (name is not null && entries.TryGetValue(name, out var found)) { capability = found; return true; }
+        capability = null!;
+        return false;
+    }
+
+    public CapabilityDescriptor? Describe(string name) => TryGet(name, out var c) ? c.Descriptor : null;
+
+    public IReadOnlyList<CapabilityDescriptor> Descriptors =>
+        entries.Values.Select(e => e.Descriptor).OrderBy(d => d.Name, StringComparer.Ordinal).ToArray();
+}
+
+public enum ExecutionStatus { Completed, UnknownCapability, UnauthorizedCapability, InvalidPlan, InvalidInput, StepFailed, Cancelled }
+
+public sealed record StepResult(string StepId, string Capability, JsonElement Input, JsonElement? Output, string? Error)
+{
+    public bool Succeeded => Error is null;
+}
+
+public sealed record ExecutionEvidence(string PlanFingerprint, IReadOnlyList<StepResult> Steps, ExecutionStatus Status, string? Error)
+{
+    public bool Succeeded => Status == ExecutionStatus.Completed;
+}
+
+/// <summary>
+/// Canonical plan fingerprint: SHA-256 over a canonical JSON form (object keys sorted ordinally, no
+/// insignificant whitespace, numbers in their literal form). Plans that differ only in argument
+/// property order or formatting get the same fingerprint.
+/// </summary>
+public static class PlanFingerprint
+{
+    public static string Compute(Plan plan)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        using var buffer = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            writer.WriteStartArray("steps");
+            foreach (var step in plan.Steps ?? [])
+            {
+                writer.WriteStartObject();
+                if (step is not null)
+                {
+                    writer.WritePropertyName("arguments");
+                    WriteCanonical(writer, step.Arguments);
+                    writer.WriteString("capability", step.Capability);
+                    writer.WriteString("id", step.Id);
+                }
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+        return Convert.ToHexString(SHA256.HashData(buffer.ToArray()));
+    }
+
+    private static void WriteCanonical(Utf8JsonWriter writer, JsonElement value)
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (var p in value.EnumerateObject().OrderBy(p => p.Name, StringComparer.Ordinal))
+                {
+                    writer.WritePropertyName(p.Name);
+                    WriteCanonical(writer, p.Value);
+                }
+                writer.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (var item in value.EnumerateArray()) WriteCanonical(writer, item);
+                writer.WriteEndArray();
+                break;
+            case JsonValueKind.Undefined:
+                writer.WriteNullValue();
+                break;
+            default:
+                value.WriteTo(writer);
+                break;
+        }
+    }
+}
+
+/// <summary>
+/// Executes plans against a <see cref="CapabilityRegistry"/>. Every step is preflighted (valid ID,
+/// known capability, authorization, input schema) before the first step runs; any rejection returns
+/// failed evidence with no step executed. Steps then run sequentially in plan order; output is
+/// checked against the output schema and the first failure stops the plan.
+/// </summary>
+public sealed class PlanExecutor(CapabilityRegistry registry)
+{
+    private readonly CapabilityRegistry registry = registry ?? throw new ArgumentNullException(nameof(registry));
+
+    public async Task<ExecutionEvidence> ExecuteAsync(
+        Plan plan, IReadOnlySet<string>? authorizationGrants = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        var fingerprint = PlanFingerprint.Compute(plan);
+        var steps = (plan.Steps ?? []).ToArray();
+        var grants = new HashSet<string>(authorizationGrants ?? new HashSet<string>(), StringComparer.Ordinal);
+        var results = new List<StepResult>();
+        ExecutionEvidence Done(ExecutionStatus status, string? error) => new(fingerprint, results.ToArray(), status, error);
+
+        if (cancellationToken.IsCancellationRequested) return Done(ExecutionStatus.Cancelled, "Execution was cancelled before it started.");
+
+        // Preflight: nothing runs unless the whole plan is acceptable.
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var resolved = new RegisteredCapability[steps.Length];
+        for (var i = 0; i < steps.Length; i++)
+        {
+            var step = steps[i];
+            if (step is null || string.IsNullOrWhiteSpace(step.Id) || !ids.Add(step.Id))
+                return Done(ExecutionStatus.InvalidPlan, $"Step {i} has a missing or duplicate ID.");
+            if (!registry.TryGet(step.Capability, out var capability))
+                return Done(ExecutionStatus.UnknownCapability, $"Step '{step.Id}' uses unknown capability '{step.Capability}'.");
+            if (capability.Descriptor.RequiresAuthorization && !grants.Contains(step.Capability))
+                return Done(ExecutionStatus.UnauthorizedCapability, $"Step '{step.Id}' uses capability '{step.Capability}' without an authorization grant.");
+            if (capability.Descriptor.InputSchema.Validate(step.Arguments) is { } inputError)
+                return Done(ExecutionStatus.InvalidInput, $"Step '{step.Id}' input does not match the schema of '{step.Capability}': {inputError}");
+            resolved[i] = capability;
+        }
+
+        for (var i = 0; i < steps.Length; i++)
+        {
+            if (cancellationToken.IsCancellationRequested) return Done(ExecutionStatus.Cancelled, "Execution was cancelled.");
+            var step = steps[i];
+            var input = step.Arguments.Clone();
+            JsonElement output;
+            try
+            {
+                output = (await resolved[i].Handler(input, cancellationToken)).Clone();
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return Done(ExecutionStatus.Cancelled, $"Execution was cancelled during step '{step.Id}'.");
+            }
+            catch (Exception)
+            {
+                results.Add(new(step.Id, step.Capability, input, null, "Capability execution failed."));
+                return Done(ExecutionStatus.StepFailed, $"Step '{step.Id}' failed.");
+            }
+            if (resolved[i].Descriptor.OutputSchema.Validate(output) is { } outputError)
+            {
+                results.Add(new(step.Id, step.Capability, input, null, $"Output does not match the schema: {outputError}"));
+                return Done(ExecutionStatus.StepFailed, $"Step '{step.Id}' returned output that does not match its schema.");
+            }
+            results.Add(new(step.Id, step.Capability, input, output, null));
+        }
+        return Done(ExecutionStatus.Completed, null);
+    }
+}

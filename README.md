@@ -14,7 +14,7 @@ C#/.NET 10; Windows, Linux and macOS, x64 and ARM64. Roslyn scripting and diagno
 
 ## Status
 
-Early research and implementation. No build, test or security certification is implied. See [factory handover](docs/FACTORY.md).
+Early research and implementation. No build, test or security certification is implied. See [factory handover](docs/FACTORY.md). Which platforms have really run restore, build and test is recorded in the [verification matrix](docs/VERIFICATION-MATRIX.md); reproduce it locally with `scripts/verify.sh` or `scripts/verify.ps1`.
 
 ## Licensing
 

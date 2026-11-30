@@ -13,6 +13,29 @@ Verified from a clean clone (`git clone` of the commit below into an empty direc
 - Release test result (Fieri.Tests.dll, net10.0): Passed: 15, Failed: 0, Skipped: 0, Total: 15
 - After the build, `git status` in the clone listed `bin/` and `obj/` as ignored, not as untracked. No test is disabled, skipped or ignored. No compile fixes were needed: the existing source already compiled. This task added a root `.gitignore` (excludes `bin/` and `obj/`; `git ls-files` lists no tracked files under them) and `RepositoryHygieneTests` (6 test cases) checking the `.gitignore` and this record. A clean clone of base 639c8a4 (before those tests) gave Passed: 9, Failed: 0, Skipped: 0, Total: 9 with the same three commands.
 
+## Safety tests (T-FIE-04, REQ-5)
+
+State: implemented and tested (unit tests only; not independently verified, no security claim).
+
+Added `Fieri.Core.PlanExecutor` (`src/Fieri.Core/PlanExecutor.cs`), a strict plan entry point that validates the whole plan before any capability is invoked or any input file is read, and returns a structured `PlanError` (`Code` of type `ErrorCode`, non-empty `Message`, optional `StepId`) instead of throwing. Plan format: `{"id": string, "steps": [{"id", "capability", "arguments"?, "inputs"?: [path]}]}`. Checks, in order: UTF-8 size against `PlanExecutorOptions.MaxPlanBytes` (default 1 MB, `PlanTooLarge`), JSON validity with max depth 32 and duplicate JSON properties disallowed, unknown properties, missing/empty plan `id` or `steps` (`MalformedPlan`), step count over `MaxSteps` (default 1000, `PlanTooLarge`), duplicate step IDs (`DuplicateId`), capability not in the registry, matched ordinally (`CapabilityDenied`), and input paths (`PathTraversal`: any `..` segment with `/` or `\`, NUL, absolute paths or resolved paths outside `AllowedRoot`; with no `AllowedRoot` every input is rejected). The cancellation token is checked before validation and before each step, is passed to capabilities and input reads, and `OperationCanceledException` is rethrown. The existing `Executor`, `PlanCodec` and CLI are unchanged.
+
+Tests in `tests/Fieri.Tests/SafetyTests.cs` (class `PlanExecutorSafetyTests`; each asserts that no capability is invoked and, where relevant, that the input reader is never called):
+`MalformedPlan_ReturnsStructuredError` (9 cases), `OversizedPlan_IsRejected`, `DuplicatePlanId_IsRejected`, `DeniedCapability_IsRejected`, `PathTraversalInPlanInput_IsRejected` (9 cases), `PathTraversalInPlanInput_AllowsPathsInsideRoot`, `Cancellation_StopsExecution` (a pre-cancelled token, and cancellation while a step is running).
+
+Results on Linux (WSL2), .NET SDK 10.0.115, net10.0, commit ebd92dd8f9170eb1b1946cfb9b0968fac94137ba (branch task/t-fie-04, base 509edcb). Each command exited with code 0:
+- `dotnet build Fieri.slnx -c Release`: 0 errors, 0 warnings
+- `dotnet test Fieri.slnx -c Release`: Passed: 38, Failed: 0, Skipped: 0, Total: 38
+- `dotnet test tests/Fieri.Tests/Fieri.Tests.csproj -c Release --filter "FullyQualifiedName~SafetyTests"`: Passed: 26, Failed: 0, Skipped: 0, Total: 26 (3 pre-existing `SafetyTests` plus 23 new `PlanExecutorSafetyTests` cases)
+
+Gaps found and fixed: there was no structured error type, plan `id`, plan size limit, input path validation or `PlanExecutor.Execute` entry point; the old `PlanCodec` threw a generic `ArgumentException` and ignored duplicate JSON properties and unknown fields.
+
+### Known Limitations
+
+- The CLI (`fieri run`) still uses `PlanCodec` and `Executor`, not `PlanExecutor`, so it does not apply the size limit, plan `id`, structured errors or the strict property checks. Moving it over would change the CLI plan format (`examples/echo.json` has no `id`) and is left to a separate task.
+- Path checks are lexical. A symbolic link or junction inside `AllowedRoot` that points outside it is not detected, and the time between the check and the read is not protected (TOCTOU). Only OS-enforced isolation can close this gap.
+- The size of input files is not limited. `FilePlanInputReader` reads the whole file.
+- Cancellation is cooperative. A capability that ignores its `CancellationToken` keeps running until it returns, but no later step starts.
+
 ## Previous handover notes
 
 (Superseded for build/test state by the baseline above.) Initial solution contains Core, Compiler, CLI and Tests. JSON plans execute trusted echo capability; whole-plan authorization and duplicate IDs checked. Roslyn compilation diagnostics only; no C# execution or custom semantic analyzers. Postcondition interface and report exist but are not bound to CLI execution or authenticated independent reviewers. In-memory candidate storage checks fingerprint but does not approve or persist skills. Optimizer is identity only. Worker deliberately refuses execution. Nine xUnit tests authored originally; see the baseline above for executed results.

@@ -1,0 +1,10 @@
+# .NET build output
+bin/
+obj/
+[Bb]in/
+[Oo]bj/
+
+# Test results and IDE state
+TestResults/
+.vs/
+*.user

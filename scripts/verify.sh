@@ -25,4 +25,4 @@ echo
 echo "SDK: $(dotnet --version)"
 echo "OS: $os_name"
 echo "Architecture: $(uname -m)"
-echo "Commit: $(git rev-parse HEAD)"
+echo "Commit: $(git rev-parse --short HEAD)"

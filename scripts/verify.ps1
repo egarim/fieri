@@ -32,5 +32,5 @@ Write-Host ''
 Write-Host "SDK: $((& dotnet --version).Trim())"
 Write-Host "OS: $osName"
 Write-Host "Architecture: $arch"
-Write-Host "Commit: $((& git rev-parse HEAD).Trim())"
+Write-Host "Commit: $((& git rev-parse --short HEAD).Trim())"
 exit 0

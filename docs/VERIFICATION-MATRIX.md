@@ -2,14 +2,14 @@
 
 Which platform and architecture combinations have really run restore, build and test of `Fieri.slnx`. A row's status moves to **Native** only when `scripts/verify.sh` or `scripts/verify.ps1` exited 0 on that platform and architecture, with the SDK, commit and test count it reported. A row that has not been run, or whose run has not been confirmed, is **Unverified**; cross-compiling for a target does not verify it.
 
-| Platform | Architecture | Status (`Native` or `Unverified`) | SDK | Commit | Tests | Notes |
-| --- | --- | --- | --- | --- | --- | --- |
-| Windows | x64 | Unverified | | | | Not yet run. |
-| Windows | ARM64 | Unverified | | | | Not yet run. |
-| Linux | x64 | Unverified | | | | Not yet run. |
-| Linux | ARM64 | Unverified | | | | Not confirmed. A run on this platform was reported during T-FIE-05 but has not been confirmed, so no native result is claimed. |
-| macOS | x64 | Unverified | | | | Not yet run. |
-| macOS | ARM64 | Unverified | | | | Not yet run. |
+| Platform | Architecture | Status (`Native` or `Unverified`) | Result | SDK | Commit | Tests | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Windows | x64 | Unverified | Not run | | | | Not yet run. |
+| Windows | ARM64 | Unverified | Not run | | | | Not yet run. |
+| Linux | x64 | Unverified | Not run | | | | Not yet run. |
+| Linux | ARM64 | Unverified | Not confirmed | | | | Not confirmed. A run on this platform was reported during T-FIE-05 but has not been confirmed, so no native result is claimed. |
+| macOS | x64 | Unverified | Not run | | | | Not yet run. |
+| macOS | ARM64 | Unverified | Not run | | | | Not yet run. |
 
 ## How to verify a row
 

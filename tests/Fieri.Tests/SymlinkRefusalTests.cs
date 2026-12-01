@@ -199,4 +199,50 @@ public sealed class SymlinkRefusalTests
         var absolutish = Path.Combine(repository.Path, "nested", "..", "linked.csproj");
         Assert.False(ProcessPolicy.CheckProject(repository.Path, absolutish).Allowed);
     }
+
+    // A chain longer than the hop limit fails closed instead of returning a half-resolved path.
+    [SymlinkFact]
+    public async Task ResolveLinks_FailsClosed_WhenLinkChainExceedsHopLimit()
+    {
+        using var repository = new TempDirectory();
+        using var outside = new TempDirectory();
+        var outsideProject = Path.Combine(outside.Path, "External.csproj");
+        File.WriteAllText(outsideProject, "<Project />");
+        // c0.csproj -> c1.csproj -> ... -> cN.csproj -> outside, all links lexically inside the repository.
+        var count = ProcessPolicy.MaxLinkHops + 5;
+        CreateLink(Path.Combine(repository.Path, $"c{count}.csproj"), outsideProject);
+        for (var i = count - 1; i >= 0; i--)
+            CreateLink(Path.Combine(repository.Path, $"c{i}.csproj"), Path.Combine(repository.Path, $"c{i + 1}.csproj"));
+
+        Assert.Throws<SymbolicLinkLoopException>(() => ProcessPolicy.ResolveLinks(Path.Combine(repository.Path, "c0.csproj")));
+        var result = ProcessPolicy.CheckProject(repository.Path, "c0.csproj");
+        Assert.False(result.Allowed);
+        Assert.Contains("Too many levels of symbolic links", result.Error);
+
+        // A link loop is refused the same way.
+        Directory.CreateSymbolicLink(Path.Combine(repository.Path, "loopA"), Path.Combine(repository.Path, "loopB"));
+        Directory.CreateSymbolicLink(Path.Combine(repository.Path, "loopB"), Path.Combine(repository.Path, "loopA"));
+        Assert.False(ProcessPolicy.CheckProject(repository.Path, "loopA/x.csproj").Allowed);
+        Assert.False(EvidencePathPolicy.Check(repository.Path, "loopA/evidence.json").Allowed);
+        var write = await EvidencePathPolicy.WriteAsync(repository.Path, "loopA/evidence.json", "{}");
+        Assert.False(write.Allowed);
+    }
+
+    // A link target that goes through another link and then ".." is resolved physically, not lexically.
+    [SymlinkFact]
+    public void CheckProject_Refuses_LinkTargetEscapingThroughParentOfLink()
+    {
+        using var repository = new TempDirectory();
+        using var outside = new TempDirectory();
+        Directory.CreateDirectory(Path.Combine(outside.Path, "deep"));
+        File.WriteAllText(Path.Combine(outside.Path, "External.csproj"), "<Project />");
+        // sub -> outside/deep ; p.csproj -> "sub/../External.csproj" (lexically repo/External.csproj, physically outside).
+        Directory.CreateSymbolicLink(Path.Combine(repository.Path, "sub"), Path.Combine(outside.Path, "deep"));
+        File.WriteAllText(Path.Combine(repository.Path, "External.csproj"), "<Project />");
+        CreateLink(Path.Combine(repository.Path, "p.csproj"), "sub" + Path.DirectorySeparatorChar + ".." + Path.DirectorySeparatorChar + "External.csproj");
+
+        var result = ProcessPolicy.CheckProject(repository.Path, "p.csproj");
+        Assert.False(result.Allowed);
+        Assert.Contains("outside the repository", result.Error);
+    }
 }

@@ -91,6 +91,12 @@ public static class ProcessPolicy
     {
         ArgumentNullException.ThrowIfNull(repositoryRoot);
         ArgumentNullException.ThrowIfNull(path);
+        try { return CheckProjectCore(repositoryRoot, path); }
+        catch (SymbolicLinkLoopException ex) { return new(false, $"Project '{path}' cannot be resolved: {ex.Message}"); }
+    }
+
+    static ProjectCheckResult CheckProjectCore(string repositoryRoot, string path)
+    {
         var root = ResolveLinks(Path.GetFullPath(repositoryRoot));
         if (!ProjectPath.IsMatch(path) || path.Split('/').Any(part => part is "" or "." or ".."))
             return new(false, "The project must be a relative .slnx, .sln or .csproj path inside the working directory.");
@@ -122,31 +128,61 @@ public static class ProcessPolicy
         catch (UnauthorizedAccessException) { return false; }
     }
 
-    /// <summary>Resolves every symbolic link in the path, component by component, to a final full path.</summary>
+    /// <summary>The most symbolic links one resolution follows; more fails closed (like ELOOP).</summary>
+    public const int MaxLinkHops = 40;
+
+    /// <summary>
+    /// Resolves every symbolic link in the path, component by component, to a final full path. A link
+    /// target is itself resolved component by component (".." is applied to the resolved parent, never
+    /// lexically). Fails closed: throws <see cref="SymbolicLinkLoopException"/> when more than
+    /// <see cref="MaxLinkHops"/> links would be followed, so a path is never returned half-resolved.
+    /// </summary>
     public static string ResolveLinks(string path)
     {
-        var full = Path.GetFullPath(path);
-        var root = Path.GetPathRoot(full);
+        var hops = 0;
+        return Path.GetFullPath(ResolveCore(Path.GetFullPath(path), ref hops));
+    }
+
+    static string ResolveCore(string path, ref int hops)
+    {
+        var root = Path.GetPathRoot(path);
         if (string.IsNullOrEmpty(root)) root = Path.DirectorySeparatorChar.ToString();
-        var parts = full[root.Length..].Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+        var parts = path[root.Length..].Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
         var current = root;
         foreach (var part in parts)
         {
-            current = Path.Combine(current, part);
-            for (var hop = 0; hop < 40; hop++)
+            if (part == ".") continue;
+            if (part == "..")
             {
-                FileSystemInfo info = Directory.Exists(current) ? new DirectoryInfo(current) : new FileInfo(current);
-                string? target;
-                try { target = info.LinkTarget; }
-                catch (IOException) { break; }
-                catch (UnauthorizedAccessException) { break; }
-                if (target is null) break;
-                var parent = Path.GetDirectoryName(current) ?? root;
-                current = Path.GetFullPath(Path.IsPathRooted(target) ? target : Path.Combine(parent, target));
+                current = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(current)) ?? root;
+                continue;
             }
+            var next = Path.Combine(current, part);
+            var target = LinkTargetOf(next);
+            if (target is null) { current = next; continue; }
+            if (++hops > MaxLinkHops)
+                throw new SymbolicLinkLoopException($"Too many levels of symbolic links (more than {MaxLinkHops}) while resolving '{path}'.");
+            var targetPath = Path.IsPathRooted(target) ? target : current + Path.DirectorySeparatorChar + target;
+            current = ResolveCore(targetPath, ref hops);
         }
-        return Path.GetFullPath(current);
+        return current;
     }
+
+    static string? LinkTargetOf(string path)
+    {
+        try
+        {
+            FileSystemInfo info = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
+            return info.LinkTarget;
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
+}
+
+/// <summary>Thrown when resolving a path would follow more than <see cref="ProcessPolicy.MaxLinkHops"/> symbolic links.</summary>
+public sealed class SymbolicLinkLoopException(string message) : IOException(message)
+{
 }
 
 /// <summary>
@@ -171,6 +207,17 @@ public static class EvidencePathPolicy
     {
         ArgumentNullException.ThrowIfNull(workingDirectory);
         ArgumentNullException.ThrowIfNull(declared);
+        target = null;
+        try { return ResolveCore(workingDirectory, declared, out target); }
+        catch (SymbolicLinkLoopException ex)
+        {
+            target = null;
+            return new(false, $"Refusing to write evidence '{declared}': {ex.Message}");
+        }
+    }
+
+    static ProjectCheckResult ResolveCore(string workingDirectory, string declared, out string? target)
+    {
         target = null;
         var root = ProcessPolicy.ResolveLinks(Path.GetFullPath(workingDirectory));
         if (Path.IsPathRooted(declared) || !declared.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
@@ -200,7 +247,9 @@ public static class EvidencePathPolicy
     {
         var check = Resolve(workingDirectory, declared, out _);
         if (!check.Allowed) return check;
-        var root = ProcessPolicy.ResolveLinks(Path.GetFullPath(workingDirectory));
+        string root;
+        try { root = ProcessPolicy.ResolveLinks(Path.GetFullPath(workingDirectory)); }
+        catch (SymbolicLinkLoopException ex) { return new(false, $"Refusing to write evidence '{declared}': {ex.Message}"); }
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(Path.Combine(root, declared)))!);
         // Re-check after creating directories: they are new, but a link may have appeared meanwhile.
         check = Resolve(workingDirectory, declared, out var target);
@@ -213,7 +262,7 @@ public static class EvidencePathPolicy
             await using (var writer = new StreamWriter(stream))
                 await writer.WriteAsync(content.AsMemory(), token);
             // Last check just before the rename: the resolved directory must still be inside the repository.
-            if (!ProcessPolicy.IsInside(root, ProcessPolicy.ResolveLinks(directory)))
+            if (!StillInside(root, directory))
                 return new(false, $"Refusing to write evidence '{declared}': its directory changed to resolve outside the repository.");
             File.Move(temporary, target!, overwrite: true);
             temporary = null;
@@ -223,6 +272,12 @@ public static class EvidencePathPolicy
         {
             if (temporary is not null) try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
+    }
+
+    static bool StillInside(string root, string directory)
+    {
+        try { return ProcessPolicy.IsInside(root, ProcessPolicy.ResolveLinks(directory)); }
+        catch (SymbolicLinkLoopException) { return false; }
     }
 }
 

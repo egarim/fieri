@@ -34,6 +34,7 @@ The final command is expected to return exit code `1`, because the example is in
 
 - [Architecture](docs/ARCHITECTURE.md) — current components, trust boundaries and target execution flow.
 - [Research charter](docs/RESEARCH.md) — hypotheses, measurement rules and non-goals.
+- [Potential cost benefits](docs/COST-BENEFITS.md) — where savings might come from and how to prove them.
 - [Audit and evidence](docs/AUDIT.md) — what was inspected, what is evidenced, and open risks.
 - [Roadmap](docs/ROADMAP.md) — staged work with release gates.
 - [Factory handover](docs/FACTORY.md) — implementation order, acceptance gates and the handover prompt.

@@ -8,6 +8,8 @@ Transform repeated reasoning into independently validated reusable programs. Sup
 ## Research hypotheses
 Measure correctness, tokens, inference calls, retries, latency, cost and unintended effects for identical tasks and models: conventional shell; analyzers; typed capabilities; compiled programs; optimization; reusable skills. Include smaller local models and held-out tasks. No claimed performance gains without measurements.
 
+See [COST-BENEFITS.md](COST-BENEFITS.md) for the cost hypotheses and the evidence required before treating any of them as an achieved benefit.
+
 ## Self-improvement
 Observe recurring failures; propose candidate analyzers or skills; evaluate on independent held-out tests, false positives and performance; require independent approval; version and roll back. Never allow a candidate to certify itself.
 

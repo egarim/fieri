@@ -29,6 +29,7 @@ dotnet run --project src/Fieri.Cli -- analyze examples/invalid.csx
 ```
 
 The final command is expected to return exit code `1`, because the example is intentionally invalid. See [implementation status](docs/IMPLEMENTATION-STATUS.md) for the recorded baseline and [architecture](docs/ARCHITECTURE.md) for the intended boundaries.
+Which platforms have really run restore, build and test is recorded in the [verification matrix](docs/VERIFICATION-MATRIX.md); reproduce it locally with `scripts/verify.sh` or `scripts/verify.ps1`.
 
 ## Documentation map
 
@@ -39,6 +40,7 @@ The final command is expected to return exit code `1`, because the example is in
 - [Roadmap](docs/ROADMAP.md) — staged work with release gates.
 - [Factory handover](docs/FACTORY.md) — implementation order, acceptance gates and the handover prompt.
 - [Implementation status](docs/IMPLEMENTATION-STATUS.md) — reproducible build, test and CLI records.
+- [Verification matrix](docs/VERIFICATION-MATRIX.md) — which platforms have run restore, build and test.
 - [Licensing](docs/LICENSING.md) — current licensing and contribution constraints.
 
 ## Licensing

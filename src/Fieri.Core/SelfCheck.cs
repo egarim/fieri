@@ -1,0 +1,443 @@
+using System.Diagnostics;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
+namespace Fieri.Core;
+
+// REQ-3 / REQ-6 / T-FIE-07: Fieri runs its own restore, build and test as a Fieri plan.
+// Fieri.Process.Run is a typed process capability: a plan gives a command name and an argv array.
+// The trusted host checks both against a fixed allow-list (ProcessPolicy) before anything starts:
+// only "dotnet" with the restore, build or test verb, a relative project/solution path inside the
+// working directory, and a short list of plain options. The argv items are passed one by one to the
+// process (no shell, no command-line string is ever parsed), and no plan content runs as C#.
+
+public sealed record TestCounts(int Total, int Passed, int Failed, int Skipped);
+
+/// <summary>One allowed process invocation, after <see cref="ProcessPolicy"/> accepted it.</summary>
+public sealed record ProcessInvocation(string Command, IReadOnlyList<string> Argv, string WorkingDirectory)
+{
+    public bool IsTest => Argv.Count > 0 && Argv[0] == "test";
+}
+
+public sealed record ProcessRunResult(int ExitCode, TestCounts? TestCounts = null);
+
+/// <summary>Starts one allowed invocation. Tests may substitute a fake; the CLI uses <see cref="ProcessToolRunner"/>.</summary>
+public interface IProcessRunner
+{
+    Task<ProcessRunResult> RunAsync(ProcessInvocation invocation, CancellationToken cancellationToken);
+}
+
+/// <summary>Result of <see cref="ProcessPolicy.CheckProject"/>. A positional record, so callers may deconstruct it.</summary>
+public sealed record ProjectCheckResult(bool Allowed, string? Error)
+{
+    public bool Succeeded => Allowed;
+    public bool Ok => Allowed;
+    public static implicit operator bool(ProjectCheckResult result) => result.Allowed;
+}
+
+/// <summary>The allow-list for <c>Fieri.Process.Run</c>.</summary>
+public static class ProcessPolicy
+{
+    public static readonly IReadOnlySet<string> Commands = new HashSet<string>(StringComparer.Ordinal) { "dotnet" };
+    public static readonly IReadOnlySet<string> Verbs = new HashSet<string>(StringComparer.Ordinal) { "restore", "build", "test" };
+    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "--no-restore", "--no-build", "--nologo", "-nologo", "--disable-build-servers" };
+    static readonly HashSet<string> ConfigurationOptions = new(StringComparer.Ordinal) { "-c", "--configuration" };
+    static readonly HashSet<string> VerbosityOptions = new(StringComparer.Ordinal) { "-v", "--verbosity" };
+    static readonly HashSet<string> Verbosities = new(StringComparer.Ordinal) { "q", "quiet", "m", "minimal", "n", "normal" };
+    static readonly Regex ConfigurationName = new("^[A-Za-z][A-Za-z0-9_]{0,63}$", RegexOptions.CultureInvariant);
+    static readonly Regex ProjectPath = new(@"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,255}\.(slnx|sln|csproj)$", RegexOptions.CultureInvariant);
+
+    /// <summary>Returns the accepted invocation, or throws <see cref="ArgumentException"/> naming the first violation.</summary>
+    public static ProcessInvocation Check(JsonElement input, string workingDirectory)
+    {
+        var root = Path.GetFullPath(workingDirectory);
+        if (input.ValueKind != JsonValueKind.Object) throw new ArgumentException("Process input must be an object.");
+        if (!input.TryGetProperty("command", out var commandElement) || commandElement.ValueKind != JsonValueKind.String)
+            throw new ArgumentException("'command' must be a string.");
+        var command = commandElement.GetString()!;
+        if (!Commands.Contains(command)) throw new ArgumentException($"Command '{command}' is not allowed; only a bare allowed command name such as 'dotnet' is accepted.");
+        if (!input.TryGetProperty("argv", out var argvElement) || argvElement.ValueKind != JsonValueKind.Array)
+            throw new ArgumentException("'argv' must be an array of strings.");
+        var argv = new List<string>();
+        foreach (var item in argvElement.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String) throw new ArgumentException("'argv' must contain only strings.");
+            argv.Add(item.GetString()!);
+        }
+        if (argv.Count < 2) throw new ArgumentException("'argv' must start with a verb and a project or solution path.");
+        if (!Verbs.Contains(argv[0])) throw new ArgumentException($"Verb '{argv[0]}' is not allowed; allowed: {string.Join(", ", Verbs)}.");
+        var project = CheckProject(root, argv[1]);
+        if (!project.Allowed) throw new ArgumentException(project.Error);
+        for (var i = 2; i < argv.Count; i++)
+        {
+            var arg = argv[i];
+            if (Flags.Contains(arg)) continue;
+            if (ConfigurationOptions.Contains(arg) && i + 1 < argv.Count && ConfigurationName.IsMatch(argv[i + 1])) { i++; continue; }
+            if (VerbosityOptions.Contains(arg) && i + 1 < argv.Count && Verbosities.Contains(argv[i + 1])) { i++; continue; }
+            throw new ArgumentException($"Argument '{arg}' is not allowed.");
+        }
+        return new ProcessInvocation(command, argv.ToArray(), root);
+    }
+
+    /// <summary>
+    /// Checks that <paramref name="path"/> is a relative solution or project path that exists inside
+    /// <paramref name="repositoryRoot"/>. Symbolic links are resolved: a path that stays inside the
+    /// repository but resolves to a target outside it is refused. Never throws for a rejected path;
+    /// the caller gets <see cref="ProjectCheckResult.Allowed"/> false and a reason.
+    /// </summary>
+    public static ProjectCheckResult CheckProject(string repositoryRoot, string path)
+    {
+        ArgumentNullException.ThrowIfNull(repositoryRoot);
+        ArgumentNullException.ThrowIfNull(path);
+        var root = ResolveLinks(Path.GetFullPath(repositoryRoot));
+        if (!ProjectPath.IsMatch(path) || path.Split('/').Any(part => part is "" or "." or ".."))
+            return new(false, "The project must be a relative .slnx, .sln or .csproj path inside the working directory.");
+        var full = Path.GetFullPath(Path.Combine(root, path));
+        if (!IsInside(root, full))
+            return new(false, $"Project '{path}' resolves outside the repository.");
+        var resolved = ResolveLinks(full);
+        if (!IsInside(root, resolved))
+            return new(false, $"Project '{path}' resolves outside the repository.");
+        if (!File.Exists(resolved))
+            return new(false, $"Project '{path}' was not found inside the working directory.");
+        return new(true, null);
+    }
+
+    /// <summary>True when <paramref name="candidate"/> is the root itself or a path below it.</summary>
+    public static bool IsInside(string root, string candidate)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var trimmed = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        var full = Path.GetFullPath(candidate);
+        return full.Equals(trimmed, comparison) || full.StartsWith(trimmed + Path.DirectorySeparatorChar, comparison);
+    }
+
+    /// <summary>True when <paramref name="path"/> itself is a symbolic link (including a dangling one).</summary>
+    public static bool IsSymbolicLink(string path)
+    {
+        try { return new FileInfo(path).LinkTarget is not null; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>Resolves every symbolic link in the path, component by component, to a final full path.</summary>
+    public static string ResolveLinks(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(full);
+        if (string.IsNullOrEmpty(root)) root = Path.DirectorySeparatorChar.ToString();
+        var parts = full[root.Length..].Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+        var current = root;
+        foreach (var part in parts)
+        {
+            current = Path.Combine(current, part);
+            for (var hop = 0; hop < 40; hop++)
+            {
+                FileSystemInfo info = Directory.Exists(current) ? new DirectoryInfo(current) : new FileInfo(current);
+                string? target;
+                try { target = info.LinkTarget; }
+                catch (IOException) { break; }
+                catch (UnauthorizedAccessException) { break; }
+                if (target is null) break;
+                var parent = Path.GetDirectoryName(current) ?? root;
+                current = Path.GetFullPath(Path.IsPathRooted(target) ? target : Path.Combine(parent, target));
+            }
+        }
+        return Path.GetFullPath(current);
+    }
+}
+
+/// <summary>
+/// T-FIE-09: decides whether a typed run may write its evidence manifest at a declared path.
+/// The path must be a relative <c>.json</c> file inside the working directory, and the file itself
+/// must not be a symbolic link: writing through a link could place evidence outside the repository.
+/// </summary>
+public static class EvidencePathPolicy
+{
+    public static ProjectCheckResult Check(string workingDirectory, string declared)
+    {
+        ArgumentNullException.ThrowIfNull(workingDirectory);
+        ArgumentNullException.ThrowIfNull(declared);
+        var root = Path.GetFullPath(workingDirectory);
+        if (Path.IsPathRooted(declared) || !declared.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            return new(false, "Plan evidence path must be a relative .json path inside the working directory.");
+        var full = Path.GetFullPath(Path.Combine(root, declared));
+        if (!ProcessPolicy.IsInside(root, full))
+            return new(false, "Plan evidence path must be a relative .json path inside the working directory.");
+        if (ProcessPolicy.IsSymbolicLink(full))
+            return new(false, $"Refusing to write evidence through the symbolic link '{declared}'.");
+        return new(true, null);
+    }
+}
+
+public static class ProcessCapability
+{
+    public const string Name = "Fieri.Process.Run";
+    /// <summary>Version of the capability contract (schemas and allow-list).</summary>
+    public const string Version = "1.0.0";
+    public const string Passed = "passed";
+    public const string Failed = "failed";
+
+    public static readonly ObjectSchema InputSchema = new(new SchemaField("command", SchemaType.String), new SchemaField("argv", SchemaType.Array));
+    // testCount is a number for test runs and null otherwise; tests is {total, passed, failed, skipped} or null.
+    public static readonly ObjectSchema OutputSchema = new(
+        new SchemaField("result", SchemaType.String), new SchemaField("exitCode", SchemaType.Number),
+        new SchemaField("testCount", SchemaType.Any), new SchemaField("tests", SchemaType.Any));
+
+    /// <summary>
+    /// Checks every Fieri.Process.Run step of a plan against <see cref="ProcessPolicy"/> before any step runs.
+    /// Returns null when all are allowed, otherwise an error naming the first rejected step.
+    /// </summary>
+    public static string? Preflight(Plan plan, string workingDirectory)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        foreach (var step in plan.Steps)
+        {
+            if (step.Capability != Name) continue;
+            try { ProcessPolicy.Check(step.Arguments, workingDirectory); }
+            catch (ArgumentException ex) { return $"Step '{step.Id}' ({Name}) is not allowed: {ex.Message}"; }
+        }
+        return null;
+    }
+
+    public static void Register(CapabilityRegistry registry, IProcessRunner runner, string workingDirectory)
+    {
+        ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(runner);
+        var root = Path.GetFullPath(workingDirectory);
+        registry.Register(Name, InputSchema, OutputSchema, CapabilityEffect.Process, async (input, token) =>
+        {
+            var invocation = ProcessPolicy.Check(input, root);
+            var run = await runner.RunAsync(invocation, token);
+            var counts = run.TestCounts;
+            string? failure = invocation.IsTest && counts is { Failed: > 0 } ? $"{counts.Failed} of {counts.Total} tests failed" : null;
+            if (run.ExitCode != 0)
+                failure = (failure is null ? "" : failure + "; ") + $"'{invocation.Command} {invocation.Argv[0]}' exited with code {run.ExitCode}";
+            if (invocation.IsTest)
+            {
+                failure ??= counts is null ? "no test results were reported" : counts.Total == 0 ? "no tests ran" : null;
+                counts ??= new TestCounts(0, 0, 0, 0);
+            }
+            var output = new JsonObject
+            {
+                ["result"] = failure is null ? Passed : Failed,
+                ["exitCode"] = run.ExitCode,
+                ["testCount"] = invocation.IsTest ? counts!.Total : null,
+                ["tests"] = invocation.IsTest
+                    ? new JsonObject { ["total"] = counts!.Total, ["passed"] = counts.Passed, ["failed"] = counts.Failed, ["skipped"] = counts.Skipped }
+                    : null,
+            };
+            var element = JsonSerializer.SerializeToElement(output);
+            if (failure is not null) throw new CapabilityFailureException(element, failure);
+            return element;
+        }, version: Version);
+    }
+}
+
+/// <summary>Reads the Counters of a VSTest TRX file.</summary>
+public static class TrxCounts
+{
+    public static TestCounts Parse(string trxXml)
+    {
+        using var reader = XmlReader.Create(new StringReader(trxXml), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+        var counters = XDocument.Load(reader).Descendants().FirstOrDefault(e => e.Name.LocalName == "Counters")
+            ?? throw new FormatException("TRX file has no Counters element.");
+        int Read(string name) => int.TryParse((string?)counters.Attribute(name), out var v) ? v : 0;
+        var total = Read("total");
+        var executed = Read("executed");
+        var failed = Read("failed") + Read("error") + Read("timeout") + Read("aborted");
+        return new TestCounts(total, Read("passed"), failed, Math.Max(0, total - executed));
+    }
+
+    public static TestCounts Sum(IEnumerable<TestCounts> counts) =>
+        counts.Aggregate(new TestCounts(0, 0, 0, 0), (a, b) => new(a.Total + b.Total, a.Passed + b.Passed, a.Failed + b.Failed, a.Skipped + b.Skipped));
+}
+
+/// <summary>
+/// Starts an invocation accepted by <see cref="ProcessPolicy"/> with <see cref="ProcessStartInfo.ArgumentList"/>
+/// (no shell). For <c>dotnet test</c> the host adds a TRX logger in a temporary directory to read test counts.
+/// Child output is forwarded to <c>log</c>.
+/// </summary>
+public sealed class ProcessToolRunner(TextWriter log) : IProcessRunner
+{
+    public async Task<ProcessRunResult> RunAsync(ProcessInvocation invocation, CancellationToken cancellationToken)
+    {
+        if (!ProcessPolicy.Commands.Contains(invocation.Command)) throw new ArgumentException($"Command '{invocation.Command}' is not allowed.");
+        string? results = invocation.IsTest ? Directory.CreateTempSubdirectory("fieri-self-check-").FullName : null;
+        try
+        {
+            var start = new ProcessStartInfo(DotnetHost())
+            {
+                WorkingDirectory = invocation.WorkingDirectory,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            };
+            foreach (var argument in invocation.Argv) start.ArgumentList.Add(argument);
+            if (results is not null)
+                foreach (var argument in new[] { "--logger", "trx", "--results-directory", results }) start.ArgumentList.Add(argument);
+            // No lingering MSBuild nodes or compiler servers that would hold the output pipes open.
+            start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+            start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+            start.Environment["DOTNET_NOLOGO"] = "1";
+            await log.WriteLineAsync($"fieri: {invocation.Command} {string.Join(' ', start.ArgumentList)}");
+            using var process = new Process { StartInfo = start };
+            var gate = new object();
+            void Forward(object _, DataReceivedEventArgs e) { if (e.Data is not null) lock (gate) log.WriteLine(e.Data); }
+            process.OutputDataReceived += Forward;
+            process.ErrorDataReceived += Forward;
+            process.Start();
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            try { await process.WaitForExitAsync(cancellationToken); }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                throw;
+            }
+            TestCounts? counts = null;
+            if (results is not null)
+            {
+                var files = Directory.GetFiles(results, "*.trx", SearchOption.AllDirectories);
+                if (files.Length > 0) counts = TrxCounts.Sum(files.Select(f => TrxCounts.Parse(File.ReadAllText(f))));
+            }
+            return new ProcessRunResult(process.ExitCode, counts);
+        }
+        finally
+        {
+            if (results is not null) try { Directory.Delete(results, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    static string DotnetHost()
+    {
+        var current = Environment.ProcessPath;
+        if (current is not null && Path.GetFileNameWithoutExtension(current).Equals("dotnet", StringComparison.OrdinalIgnoreCase)) return current;
+        var hostPath = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
+        return !string.IsNullOrEmpty(hostPath) && File.Exists(hostPath) ? hostPath : "dotnet";
+    }
+}
+
+/// <summary>Reads the checked-out commit from the .git directory without starting a process.</summary>
+public static class GitCommit
+{
+    static readonly Regex Sha = new("^[0-9a-f]{40}$", RegexOptions.CultureInvariant);
+
+    public static string? TryRead(string startDirectory)
+    {
+        try
+        {
+            for (var dir = new DirectoryInfo(Path.GetFullPath(startDirectory)); dir is not null; dir = dir.Parent)
+            {
+                var dotGit = Path.Combine(dir.FullName, ".git");
+                if (Directory.Exists(dotGit)) return FromGitDir(dotGit);
+                if (File.Exists(dotGit))
+                {
+                    var line = File.ReadAllText(dotGit).Trim();
+                    if (!line.StartsWith("gitdir:", StringComparison.Ordinal)) return null;
+                    return FromGitDir(Path.GetFullPath(Path.Combine(dir.FullName, line["gitdir:".Length..].Trim())));
+                }
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return null;
+    }
+
+    static string? FromGitDir(string gitDir)
+    {
+        var head = File.ReadAllText(Path.Combine(gitDir, "HEAD")).Trim();
+        if (!head.StartsWith("ref:", StringComparison.Ordinal)) return Sha.IsMatch(head) ? head : null;
+        var reference = head["ref:".Length..].Trim();
+        // Linked worktrees keep branch refs in the common directory.
+        var commonFile = Path.Combine(gitDir, "commondir");
+        var common = File.Exists(commonFile) ? Path.GetFullPath(Path.Combine(gitDir, File.ReadAllText(commonFile).Trim())) : gitDir;
+        foreach (var dir in new[] { gitDir, common })
+        {
+            var loose = Path.Combine(dir, reference.Replace('/', Path.DirectorySeparatorChar));
+            if (File.Exists(loose)) { var sha = File.ReadAllText(loose).Trim(); return Sha.IsMatch(sha) ? sha : null; }
+        }
+        var packed = Path.Combine(common, "packed-refs");
+        if (!File.Exists(packed)) return null;
+        foreach (var line in File.ReadLines(packed))
+        {
+            var parts = line.Split(' ', 2);
+            if (parts.Length == 2 && parts[1].Trim() == reference && Sha.IsMatch(parts[0])) return parts[0];
+        }
+        return null;
+    }
+}
+
+/// <summary>Builds the structured evidence manifest of a typed plan run.</summary>
+public static class EvidenceManifest
+{
+    public const string NotRun = "not-run";
+
+    public static JsonObject Build(string planPath, string? commit, ExecutionEvidence evidence, CapabilityRegistry registry, Plan plan)
+    {
+        var used = plan.Steps.Select(s => s.Capability).Distinct(StringComparer.Ordinal).OrderBy(n => n, StringComparer.Ordinal);
+        var capabilities = new JsonArray();
+        foreach (var name in used)
+            if (registry.Describe(name) is { } d)
+                capabilities.Add(new JsonObject
+                {
+                    ["name"] = d.Name,
+                    ["version"] = d.Version,
+                    ["effect"] = d.Effect.ToString().ToLowerInvariant(),
+                    ["inputSchema"] = Schema(d.InputSchema),
+                    ["outputSchema"] = Schema(d.OutputSchema),
+                });
+        var steps = new JsonArray();
+        foreach (var planStep in plan.Steps)
+        {
+            var ran = evidence.Steps.FirstOrDefault(r => r.StepId == planStep.Id);
+            var output = ran?.Output;
+            var entry = new JsonObject
+            {
+                ["name"] = planStep.Id,
+                ["capability"] = planStep.Capability,
+                ["command"] = Text(planStep.Arguments, "command"),
+                ["argv"] = planStep.Arguments.ValueKind == JsonValueKind.Object && planStep.Arguments.TryGetProperty("argv", out var argv)
+                    ? JsonNode.Parse(argv.GetRawText()) : null,
+                ["result"] = ran is null ? NotRun : ran.Succeeded ? ProcessCapability.Passed : ProcessCapability.Failed,
+                ["exitCode"] = output is { } o && o.TryGetProperty("exitCode", out var e) && e.ValueKind == JsonValueKind.Number ? e.GetInt32() : null,
+            };
+            if (IsTest(planStep))
+            {
+                entry["testCount"] = output is { } t && t.TryGetProperty("testCount", out var c) && c.ValueKind == JsonValueKind.Number ? c.GetInt32() : null;
+                entry["tests"] = output is { } t2 && t2.TryGetProperty("tests", out var tests) && tests.ValueKind == JsonValueKind.Object
+                    ? JsonNode.Parse(tests.GetRawText()) : null;
+            }
+            entry["error"] = ran?.Error;
+            steps.Add(entry);
+        }
+        return new JsonObject
+        {
+            ["schemaVersion"] = 2,
+            ["plan"] = planPath.Replace('\\', '/'),
+            ["commit"] = commit,
+            ["planHash"] = evidence.PlanFingerprint.ToLowerInvariant(),
+            ["status"] = evidence.Status.ToString(),
+            ["succeeded"] = evidence.Succeeded,
+            ["error"] = evidence.Error,
+            ["capabilities"] = capabilities,
+            ["steps"] = steps,
+        };
+    }
+
+    static bool IsTest(Step step) =>
+        step.Arguments.ValueKind == JsonValueKind.Object && step.Arguments.TryGetProperty("argv", out var argv) &&
+        argv.ValueKind == JsonValueKind.Array && argv.GetArrayLength() > 0 && argv[0].ValueKind == JsonValueKind.String && argv[0].GetString() == "test";
+
+    static string? Text(JsonElement value, string name) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+
+    static JsonObject Schema(ObjectSchema schema)
+    {
+        var node = new JsonObject();
+        foreach (var f in schema.Fields) node[f.Name] = f.Type.ToString().ToLowerInvariant();
+        return node;
+    }
+}

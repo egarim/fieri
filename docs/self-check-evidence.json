@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 2,
+  "plan": "self-check",
+  "commit": "12b462beac4765109b0d08fc713ebdcfc3f58803",
+  "planHash": "5ea279ee5f426e8816aafe33f2bcf8780bef01d0522a5d33ee1d91de1fe49e89",
+  "status": "Completed",
+  "succeeded": true,
+  "error": null,
+  "capabilities": [
+    {
+      "name": "Fieri.Process.Run",
+      "version": "1.0.0",
+      "effect": "process",
+      "inputSchema": {
+        "argv": "array",
+        "command": "string"
+      },
+      "outputSchema": {
+        "exitCode": "number",
+        "result": "string",
+        "testCount": "any",
+        "tests": "any"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "name": "restore",
+      "capability": "Fieri.Process.Run",
+      "command": "dotnet",
+      "argv": [
+        "restore",
+        "Fieri.slnx"
+      ],
+      "result": "passed",
+      "exitCode": 0,
+      "error": null
+    },
+    {
+      "name": "build",
+      "capability": "Fieri.Process.Run",
+      "command": "dotnet",
+      "argv": [
+        "build",
+        "Fieri.slnx",
+        "-c",
+        "Release"
+      ],
+      "result": "passed",
+      "exitCode": 0,
+      "error": null
+    },
+    {
+      "name": "test",
+      "capability": "Fieri.Process.Run",
+      "command": "dotnet",
+      "argv": [
+        "test",
+        "Fieri.slnx",
+        "-c",
+        "Release"
+      ],
+      "result": "passed",
+      "exitCode": 0,
+      "testCount": 57,
+      "tests": {
+        "total": 57,
+        "passed": 57,
+        "failed": 0,
+        "skipped": 0
+      },
+      "error": null
+    }
+  ]
+}

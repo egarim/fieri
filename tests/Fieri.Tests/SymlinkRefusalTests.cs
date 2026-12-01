@@ -1,0 +1,152 @@
+using Fieri.Cli;
+using Fieri.Core;
+using Xunit;
+
+// T-FIE-09: the CLI self-check refuses to write evidence through a symbolic link, and
+// ProcessPolicy.CheckProject refuses a project path whose resolved target leaves the repository.
+// Both tests plant a real symbolic link. On Windows, creating one needs Developer Mode or
+// administrator privileges; when the environment cannot create links the tests are skipped with
+// an explicit reason instead of failing. Linux and macOS always run them.
+public sealed class SymlinkRefusalTests
+{
+    sealed class TempDirectory : IDisposable
+    {
+        public string Path { get; } = Directory.CreateTempSubdirectory("fieri-symlink-test-").FullName;
+
+        public void Dispose()
+        {
+            try { Directory.Delete(Path, recursive: true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    static class SymlinkSupport
+    {
+        public static bool Available { get; }
+        public static string Reason { get; }
+
+        static SymlinkSupport()
+        {
+            var directory = Directory.CreateTempSubdirectory("fieri-symlink-probe-");
+            var target = System.IO.Path.Combine(directory.FullName, "target.txt");
+            var link = System.IO.Path.Combine(directory.FullName, "link.txt");
+            File.WriteAllText(target, "probe");
+            try
+            {
+                File.CreateSymbolicLink(link, target);
+                Available = new FileInfo(link).LinkTarget is not null;
+                Reason = Available ? "" : "The file system did not report the created link as a symbolic link.";
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+            {
+                Available = false;
+                Reason = ex.Message;
+            }
+            finally
+            {
+                try { directory.Delete(recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    /// <summary>Skips only when Windows cannot create symbolic links; other platforms must run the test.</summary>
+    sealed class SymlinkFactAttribute : FactAttribute
+    {
+        public SymlinkFactAttribute()
+        {
+            if (OperatingSystem.IsWindows() && !SymlinkSupport.Available)
+                Skip = "Symbolic links cannot be created in this Windows environment (Developer Mode or administrator privileges are required): " + SymlinkSupport.Reason;
+        }
+    }
+
+    sealed class RecordingRunner : IProcessRunner
+    {
+        public List<ProcessInvocation> Calls { get; } = [];
+
+        public Task<ProcessRunResult> RunAsync(ProcessInvocation invocation, CancellationToken cancellationToken)
+        {
+            Calls.Add(invocation);
+            return Task.FromResult(invocation.IsTest ? new ProcessRunResult(0, new TestCounts(1, 1, 0, 0)) : new ProcessRunResult(0));
+        }
+    }
+
+    static string CreateLink(string linkPath, string targetPath)
+    {
+        File.CreateSymbolicLink(linkPath, targetPath);
+        Assert.NotNull(new FileInfo(linkPath).LinkTarget);
+        return linkPath;
+    }
+
+    // AC1: `self-check` with docs/self-check-evidence.json replaced by a symbolic link exits nonzero,
+    // writes nothing through the link, and does not start any step.
+    [SymlinkFact]
+    public async Task SelfCheck_Refuses_EvidencePathSymlink()
+    {
+        using var work = new TempDirectory();
+        var evidenceDirectory = Directory.CreateDirectory(Path.Combine(work.Path, "docs")).FullName;
+        var target = Path.Combine(Path.GetTempPath(), "fieri-evidence-target-" + Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(target, "");
+        try
+        {
+            var evidencePath = Path.Combine(evidenceDirectory, "self-check-evidence.json");
+            CreateLink(evidencePath, target);
+
+            var runner = new RecordingRunner();
+            var stdout = new StringWriter();
+            var stderr = new StringWriter();
+            var exit = await Program.RunAsync(["self-check"], stdout, stderr, work.Path, runner);
+
+            Assert.NotEqual(0, exit);
+            Assert.Equal(0, new FileInfo(target).Length);
+            Assert.Contains("symbolic link", stderr.ToString(), StringComparison.OrdinalIgnoreCase);
+            Assert.Empty(runner.Calls);
+        }
+        finally
+        {
+            try { File.Delete(target); } catch (IOException) { }
+        }
+    }
+
+    // AC2: a project path that is inside the repository lexically but resolves through a symbolic
+    // link to a target outside it is refused with an error naming the repository boundary.
+    [SymlinkFact]
+    public void CheckProject_Refuses_ProjectPathLeavingRepository()
+    {
+        using var repository = new TempDirectory();
+        using var outside = new TempDirectory();
+        var outsideProject = Path.Combine(outside.Path, "External.csproj");
+        File.WriteAllText(outsideProject, "<Project />");
+
+        var linkedProject = Path.Combine(repository.Path, "linked.csproj");
+        CreateLink(linkedProject, outsideProject);
+
+        var result = ProcessPolicy.CheckProject(repository.Path, "linked.csproj");
+        Assert.False(result.Allowed);
+        Assert.False(result.Succeeded);
+        Assert.Contains("outside the repository", result.Error);
+
+        // The positional record deconstructs to (allowed, error) as well.
+        var (allowed, error) = ProcessPolicy.CheckProject(repository.Path, "linked.csproj");
+        Assert.False(allowed);
+        Assert.Contains("outside the repository", error);
+
+        // A link to an outside *directory* is refused too, even when the project path itself looks inside.
+        var linkedDirectory = Path.Combine(repository.Path, "externals");
+        Directory.CreateSymbolicLink(linkedDirectory, outside.Path);
+        var throughDirectory = ProcessPolicy.CheckProject(repository.Path, "externals/External.csproj");
+        Assert.False(throughDirectory.Allowed);
+        Assert.Contains("outside the repository", throughDirectory.Error);
+
+        // Control: a project that really is inside the repository is accepted.
+        var insideProject = Path.Combine(repository.Path, "Inside.csproj");
+        File.WriteAllText(insideProject, "<Project />");
+        var inside = ProcessPolicy.CheckProject(repository.Path, "Inside.csproj");
+        Assert.True(inside.Allowed);
+        Assert.Null(inside.Error);
+
+        // Control: the same link target reached from outside the repository is still refused.
+        var absolutish = Path.Combine(repository.Path, "nested", "..", "linked.csproj");
+        Assert.False(ProcessPolicy.CheckProject(repository.Path, absolutish).Allowed);
+    }
+}

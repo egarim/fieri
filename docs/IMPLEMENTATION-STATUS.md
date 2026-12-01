@@ -32,6 +32,17 @@ State: tested. Code in `src/Fieri.Core/Capabilities.cs`, tests in `CapabilityReg
 - Capabilities are trusted host delegates; no plan content is compiled or executed as C#. The CLI still uses the older `Executor`; switching it over is not part of this task.
 - Run on .NET SDK 10.0.115, Linux: `dotnet build Fieri.slnx -c Release` (0 warnings, 0 errors) and `dotnet test Fieri.slnx -c Release` gave Passed: 32, Failed: 0, Skipped: 0, Total: 32 (base commit 885ef82). Re-run after merging main (62ca965) into the branch: build 0 warnings, 0 errors; tests Passed: 32, Failed: 0, Skipped: 0, Total: 32.
 
+## Self-check symbolic link refusals (T-FIE-09)
+
+State: tested. Code in `src/Fieri.Core/SelfCheck.cs` (`ProcessPolicy.CheckProject`, `ProcessPolicy.ResolveLinks`, `EvidencePathPolicy`) and `src/Fieri.Cli/Program.cs`; tests in `SymlinkRefusalTests` (4 tests).
+
+- `fieri self-check` refuses before any step runs, with exit 1, when `docs/self-check-evidence.json` is a symbolic link, or when its directory (for example `docs` itself) resolves through a link to a place outside the repository. `SelfCheck_Refuses_EvidencePathSymlink` and `SelfCheck_Refuses_EvidenceDirectorySymlink` plant the links.
+- At write time the path is checked again. The manifest goes to a new file created exclusively in the resolved directory and is renamed over the target, so a link planted after the first check is refused (`EvidenceWrite_Refuses_LinkPlantedAfterCheck`) and a rename never writes through a link.
+- `ProcessPolicy.CheckProject` resolves every link in the project path and returns `Allowed` false with "resolves outside the repository" when the target leaves the repository (`CheckProject_Refuses_ProjectPathLeavingRepository`, file link and directory link).
+- On Windows without Developer Mode or administrator rights the four tests are skipped with an explicit reason; on other platforms they always run.
+- Known limitation: the checks still use paths, not handles. A parent directory swapped for a link between the last check and the rename is not detected; only OS-enforced isolation closes that gap.
+- Run on .NET SDK 10.0.115, Linux (WSL2, arm64), base 671d60f: `dotnet build Fieri.slnx -c Release` 0 errors; `dotnet test Fieri.slnx -c Release` Passed: 59, Failed: 0, Skipped: 0, Total: 59; `bash scripts/verify.sh` exit 0; `dotnet run --project src/Fieri.Cli -- self-check` exit 0. With `docs/self-check-evidence.json` replaced by a link to an empty temporary file, `self-check` exited 1 and the file stayed 0 bytes. `scripts/verify.ps1` was not run: PowerShell is not installed in this environment.
+
 ## Safety tests (T-FIE-04, REQ-5)
 
 State: implemented and tested (unit tests only; not independently verified, no security claim).

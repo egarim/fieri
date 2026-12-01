@@ -150,25 +150,79 @@ public static class ProcessPolicy
 }
 
 /// <summary>
-/// T-FIE-09: decides whether a typed run may write its evidence manifest at a declared path.
-/// The path must be a relative <c>.json</c> file inside the working directory, and the file itself
-/// must not be a symbolic link: writing through a link could place evidence outside the repository.
+/// T-FIE-09: decides whether a typed run may write its evidence manifest at a declared path, and writes it.
+/// The path must be a relative <c>.json</c> file inside the working directory. The file itself must not
+/// be a symbolic link, and the directory that holds it must still be inside the repository after every
+/// symbolic link in it is resolved: writing through a link (of the file or of a parent directory such as
+/// <c>docs</c>) could place evidence outside the repository.
 /// </summary>
 public static class EvidencePathPolicy
 {
-    public static ProjectCheckResult Check(string workingDirectory, string declared)
+    const string NotRelative = "Plan evidence path must be a relative .json path inside the working directory.";
+
+    public static ProjectCheckResult Check(string workingDirectory, string declared) =>
+        Resolve(workingDirectory, declared, out _);
+
+    /// <summary>
+    /// Checks the path like <see cref="Check"/>; when allowed, <paramref name="target"/> is the file path
+    /// with every parent link resolved (the directory part is canonical, the file name is the declared one).
+    /// </summary>
+    public static ProjectCheckResult Resolve(string workingDirectory, string declared, out string? target)
     {
         ArgumentNullException.ThrowIfNull(workingDirectory);
         ArgumentNullException.ThrowIfNull(declared);
-        var root = Path.GetFullPath(workingDirectory);
+        target = null;
+        var root = ProcessPolicy.ResolveLinks(Path.GetFullPath(workingDirectory));
         if (Path.IsPathRooted(declared) || !declared.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
-            return new(false, "Plan evidence path must be a relative .json path inside the working directory.");
+            return new(false, NotRelative);
         var full = Path.GetFullPath(Path.Combine(root, declared));
-        if (!ProcessPolicy.IsInside(root, full))
-            return new(false, "Plan evidence path must be a relative .json path inside the working directory.");
+        if (!ProcessPolicy.IsInside(root, full) || full.Length == Path.TrimEndingDirectorySeparator(root).Length)
+            return new(false, NotRelative);
         if (ProcessPolicy.IsSymbolicLink(full))
             return new(false, $"Refusing to write evidence through the symbolic link '{declared}'.");
+        var directory = ProcessPolicy.ResolveLinks(Path.GetDirectoryName(full)!);
+        if (!ProcessPolicy.IsInside(root, directory))
+            return new(false, $"Refusing to write evidence '{declared}': a symbolic link in its directory resolves outside the repository.");
+        target = Path.Combine(directory, Path.GetFileName(full));
+        if (ProcessPolicy.IsSymbolicLink(target))
+            return new(false, $"Refusing to write evidence through the symbolic link '{declared}'.");
         return new(true, null);
+    }
+
+    /// <summary>
+    /// Writes <paramref name="content"/> at the declared evidence path. The path is checked again right
+    /// before the write, the content goes to a new file created exclusively (it never opens an existing file
+    /// or link) in the resolved directory, and that file is then renamed over the target. A rename replaces a
+    /// link at the target instead of following it, so a link planted after the check cannot redirect the
+    /// write. Returns the refusal when the path is not allowed; nothing is written then.
+    /// </summary>
+    public static async Task<ProjectCheckResult> WriteAsync(string workingDirectory, string declared, string content, CancellationToken token = default)
+    {
+        var check = Resolve(workingDirectory, declared, out _);
+        if (!check.Allowed) return check;
+        var root = ProcessPolicy.ResolveLinks(Path.GetFullPath(workingDirectory));
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(Path.Combine(root, declared)))!);
+        // Re-check after creating directories: they are new, but a link may have appeared meanwhile.
+        check = Resolve(workingDirectory, declared, out var target);
+        if (!check.Allowed) return check;
+        var directory = Path.GetDirectoryName(target!)!;
+        var temporary = Path.Combine(directory, $".{Path.GetFileName(target)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            await using (var writer = new StreamWriter(stream))
+                await writer.WriteAsync(content.AsMemory(), token);
+            // Last check just before the rename: the resolved directory must still be inside the repository.
+            if (!ProcessPolicy.IsInside(root, ProcessPolicy.ResolveLinks(directory)))
+                return new(false, $"Refusing to write evidence '{declared}': its directory changed to resolve outside the repository.");
+            File.Move(temporary, target!, overwrite: true);
+            temporary = null;
+            return new(true, null);
+        }
+        finally
+        {
+            if (temporary is not null) try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
     }
 }
 

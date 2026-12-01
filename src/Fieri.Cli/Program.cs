@@ -83,7 +83,6 @@ public static class Program
     static async Task<int> RunTypedAsync(string planPath, Plan plan, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token)
     {
         var root = Path.GetFullPath(workingDirectory);
-        string? evidencePath = null;
         if (plan.Evidence is not null)
         {
             var check = EvidencePathPolicy.Check(root, plan.Evidence);
@@ -92,7 +91,6 @@ public static class Program
                 await stderr.WriteLineAsync($"fieri: {check.Error}");
                 return 1;
             }
-            evidencePath = Path.GetFullPath(Path.Combine(root, plan.Evidence));
         }
         var registry = new CapabilityRegistry();
         ProcessCapability.Register(registry, processes, root);
@@ -104,12 +102,17 @@ public static class Program
         if (commit is null) await stderr.WriteLineAsync("fieri: warning: the current git commit could not be read; evidence commit is null.");
         var manifest = EvidenceManifest.Build(planPath, commit, evidence, registry, plan)
             .ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-        if (evidencePath is not null)
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(evidencePath)!);
-            await File.WriteAllTextAsync(evidencePath, manifest + "\n", CancellationToken.None);
-        }
         await stdout.WriteLineAsync(manifest);
+        if (plan.Evidence is not null)
+        {
+            // The path is checked again at write time; a link planted during the run is refused.
+            var written = await EvidencePathPolicy.WriteAsync(root, plan.Evidence, manifest + "\n", CancellationToken.None);
+            if (!written.Allowed)
+            {
+                await stderr.WriteLineAsync($"fieri: {written.Error}");
+                return 1;
+            }
+        }
         if (evidence.Succeeded) return 0;
         await stderr.WriteLineAsync($"fieri: plan {evidence.Status}: {evidence.Error}");
         return evidence.Status == ExecutionStatus.Cancelled ? 130 : 1;

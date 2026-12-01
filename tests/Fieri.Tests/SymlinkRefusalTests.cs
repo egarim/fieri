@@ -108,6 +108,56 @@ public sealed class SymlinkRefusalTests
         }
     }
 
+    // AC1 (parent directory): when `docs` itself is a symbolic link to a directory outside the
+    // repository, the evidence file name is a plain path but the write would leave the repository.
+    [SymlinkFact]
+    public async Task SelfCheck_Refuses_EvidenceDirectorySymlink()
+    {
+        using var work = new TempDirectory();
+        using var outside = new TempDirectory();
+        Directory.CreateSymbolicLink(Path.Combine(work.Path, "docs"), outside.Path);
+
+        var check = EvidencePathPolicy.Check(work.Path, "docs/self-check-evidence.json");
+        Assert.False(check.Allowed);
+        Assert.Contains("outside the repository", check.Error);
+
+        var runner = new RecordingRunner();
+        var stderr = new StringWriter();
+        var exit = await Program.RunAsync(["self-check"], new StringWriter(), stderr, work.Path, runner);
+
+        Assert.NotEqual(0, exit);
+        Assert.Contains("outside the repository", stderr.ToString());
+        Assert.Empty(runner.Calls);
+        Assert.Empty(Directory.GetFileSystemEntries(outside.Path));
+    }
+
+    // Time of check to time of use: a link planted at the evidence path after the run's first check
+    // is refused by the write itself, and nothing is written through it.
+    [SymlinkFact]
+    public async Task EvidenceWrite_Refuses_LinkPlantedAfterCheck()
+    {
+        using var work = new TempDirectory();
+        using var outside = new TempDirectory();
+        Directory.CreateDirectory(Path.Combine(work.Path, "docs"));
+        Assert.True(EvidencePathPolicy.Check(work.Path, "docs/self-check-evidence.json").Allowed);
+
+        var target = Path.Combine(outside.Path, "target.json");
+        File.WriteAllText(target, "");
+        CreateLink(Path.Combine(work.Path, "docs", "self-check-evidence.json"), target);
+
+        var written = await EvidencePathPolicy.WriteAsync(work.Path, "docs/self-check-evidence.json", "{}\n");
+        Assert.False(written.Allowed);
+        Assert.Contains("symbolic link", written.Error);
+        Assert.Equal(0, new FileInfo(target).Length);
+        Assert.Single(Directory.GetFileSystemEntries(Path.Combine(work.Path, "docs")));
+
+        // Control: a plain path is written, and no temporary file is left behind.
+        var plain = await EvidencePathPolicy.WriteAsync(work.Path, "docs/other.json", "{}\n");
+        Assert.True(plain.Allowed);
+        Assert.Equal("{}\n", File.ReadAllText(Path.Combine(work.Path, "docs", "other.json")));
+        Assert.Equal(2, Directory.GetFileSystemEntries(Path.Combine(work.Path, "docs")).Length);
+    }
+
     // AC2: a project path that is inside the repository lexically but resolves through a symbolic
     // link to a target outside it is refused with an error naming the repository boundary.
     [SymlinkFact]

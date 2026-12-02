@@ -108,6 +108,60 @@ public sealed class SymlinkRefusalTests
         }
     }
 
+    static string RepoRoot()
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+            if (File.Exists(System.IO.Path.Combine(dir.FullName, "Fieri.slnx"))) return dir.FullName;
+        throw new InvalidOperationException("Fieri.slnx not found above the test output directory.");
+    }
+
+#if DEBUG
+    const string BuildConfiguration = "Debug";
+#else
+    const string BuildConfiguration = "Release";
+#endif
+
+    // AC1 through the real tool: starts `dotnet run --project src/Fieri.Cli -- self-check` as a separate
+    // process whose working directory (the repository root the CLI checks) holds a real symbolic link at
+    // docs/self-check-evidence.json. The process must exit nonzero and leave the link target untouched.
+    // --no-build reuses the Fieri.Cli build that this test project already depends on, so the test does
+    // not race the surrounding build; the command and its arguments are otherwise the documented ones.
+    [SymlinkFact]
+    public async Task DotnetRunSelfCheck_Refuses_EvidencePathSymlink()
+    {
+        using var work = new TempDirectory();
+        using var outside = new TempDirectory();
+        var target = Path.Combine(outside.Path, "target.json");
+        const string original = "{\"untouched\":true}\n";
+        File.WriteAllText(target, original);
+        var docs = Directory.CreateDirectory(Path.Combine(work.Path, "docs")).FullName;
+        CreateLink(Path.Combine(docs, "self-check-evidence.json"), target);
+
+        var start = new System.Diagnostics.ProcessStartInfo("dotnet")
+        {
+            WorkingDirectory = work.Path,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (var arg in new[] { "run", "--project", Path.Combine(RepoRoot(), "src", "Fieri.Cli"), "-c", BuildConfiguration, "--no-build", "--", "self-check" })
+            start.ArgumentList.Add(arg);
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+        await process.WaitForExitAsync(timeout.Token);
+        var err = await stderr;
+        await stdout;
+
+        Assert.NotEqual(0, process.ExitCode);
+        Assert.Contains("symbolic link", err, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(original, File.ReadAllText(target));
+        Assert.NotNull(new FileInfo(Path.Combine(docs, "self-check-evidence.json")).LinkTarget);
+        Assert.Single(Directory.GetFileSystemEntries(docs));
+        Assert.Single(Directory.GetFileSystemEntries(outside.Path));
+    }
+
     // AC1 (parent directory): when `docs` itself is a symbolic link to a directory outside the
     // repository, the evidence file name is a plain path but the write would leave the repository.
     [SymlinkFact]
@@ -198,6 +252,32 @@ public sealed class SymlinkRefusalTests
         // Control: the same link target reached from outside the repository is still refused.
         var absolutish = Path.Combine(repository.Path, "nested", "..", "linked.csproj");
         Assert.False(ProcessPolicy.CheckProject(repository.Path, absolutish).Allowed);
+    }
+
+    // AC4: a real symbolic link inside the repository that points at a project also inside the
+    // repository (directly, and through a linked directory) is accepted.
+    [SymlinkFact]
+    public void CheckProject_Accepts_SymlinkWhoseTargetStaysInsideRepository()
+    {
+        using var repository = new TempDirectory();
+        var projectDirectory = Directory.CreateDirectory(Path.Combine(repository.Path, "src", "Real")).FullName;
+        var realProject = Path.Combine(projectDirectory, "Real.csproj");
+        File.WriteAllText(realProject, "<Project />");
+
+        var linkedProject = Path.Combine(repository.Path, "shortcut.csproj");
+        CreateLink(linkedProject, realProject);
+        var direct = ProcessPolicy.CheckProject(repository.Path, "shortcut.csproj");
+        Assert.True(direct.Allowed, direct.Error);
+        Assert.Null(direct.Error);
+
+        // A relative link target that stays inside is accepted as well.
+        CreateLink(Path.Combine(repository.Path, "relative.csproj"), Path.Combine("src", "Real", "Real.csproj"));
+        Assert.True(ProcessPolicy.CheckProject(repository.Path, "relative.csproj").Allowed);
+
+        // A linked directory inside the repository pointing at another directory inside it.
+        Directory.CreateSymbolicLink(Path.Combine(repository.Path, "alias"), projectDirectory);
+        var throughDirectory = ProcessPolicy.CheckProject(repository.Path, "alias/Real.csproj");
+        Assert.True(throughDirectory.Allowed, throughDirectory.Error);
     }
 
     // A chain longer than the hop limit fails closed instead of returning a half-resolved path.

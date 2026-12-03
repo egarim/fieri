@@ -161,7 +161,7 @@ public sealed class CapabilityRegistry
         entries.Values.Select(e => e.Descriptor).OrderBy(d => d.Name, StringComparer.Ordinal).ToArray();
 }
 
-public enum ExecutionStatus { Completed, UnknownCapability, UnauthorizedCapability, InvalidPlan, InvalidInput, StepFailed, Cancelled }
+public enum ExecutionStatus { Completed, UnknownCapability, UnauthorizedCapability, InvalidPlan, InvalidInput, StepFailed, Cancelled, EffectDenied }
 
 public sealed record StepResult(string StepId, string Capability, JsonElement Input, JsonElement? Output, string? Error)
 {
@@ -200,10 +200,13 @@ public static class PlanFingerprint
                     // Declared schemas are part of the plan only when present, so older plans keep their fingerprint.
                     if (step.Inputs is { } inputs) { writer.WritePropertyName("inputs"); WriteCanonical(writer, inputs); }
                     if (step.Outputs is { } outputs) { writer.WritePropertyName("outputs"); WriteCanonical(writer, outputs); }
+                    // T-FIE-08: declared effects and rights are part of the plan only when present.
+                    if (step.Effects is { } effects) { writer.WritePropertyName("effects"); WriteCanonical(writer, JsonSerializer.SerializeToElement(effects)); }
                 }
                 writer.WriteEndObject();
             }
             writer.WriteEndArray();
+            if (plan.Rights is { } rights) { writer.WritePropertyName("rights"); WriteCanonical(writer, JsonSerializer.SerializeToElement(rights)); }
             writer.WriteEndObject();
         }
         return Convert.ToHexString(SHA256.HashData(buffer.ToArray()));
@@ -247,8 +250,18 @@ public sealed class PlanExecutor(CapabilityRegistry registry)
 {
     private readonly CapabilityRegistry registry = registry ?? throw new ArgumentNullException(nameof(registry));
 
+    public Task<ExecutionEvidence> ExecuteAsync(
+        Plan plan, IReadOnlySet<string>? authorizationGrants = null, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(plan, authorizationGrants, null, cancellationToken);
+
+    /// <summary>
+    /// T-FIE-08: with <paramref name="rights"/>, every step's effects are checked in preflight: a step whose
+    /// capability has the Network effect, or that declares network use, needs the network right; every declared
+    /// write must resolve inside <see cref="EffectRights.WriteRoot"/>; a Write capability must declare its writes.
+    /// A violation returns <see cref="ExecutionStatus.EffectDenied"/> with no step run. Null rights skip these checks.
+    /// </summary>
     public async Task<ExecutionEvidence> ExecuteAsync(
-        Plan plan, IReadOnlySet<string>? authorizationGrants = null, CancellationToken cancellationToken = default)
+        Plan plan, IReadOnlySet<string>? authorizationGrants, EffectRights? rights, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(plan);
         var fingerprint = PlanFingerprint.Compute(plan);
@@ -275,6 +288,8 @@ public sealed class PlanExecutor(CapabilityRegistry registry)
                 return Done(ExecutionStatus.InvalidPlan, $"Step '{step.Id}' declares schemas that do not match '{step.Capability}': {schemaError}");
             if (capability.Descriptor.InputSchema.Validate(step.Arguments) is { } inputError)
                 return Done(ExecutionStatus.InvalidInput, $"Step '{step.Id}' input does not match the schema of '{step.Capability}': {inputError}");
+            if (rights is not null && EffectViolation(step, capability.Descriptor, rights) is { } denied)
+                return Done(ExecutionStatus.EffectDenied, $"Refused: step '{step.Id}' ({step.Capability}) {denied}");
             resolved[i] = capability;
         }
 
@@ -313,6 +328,19 @@ public sealed class PlanExecutor(CapabilityRegistry registry)
         return Done(ExecutionStatus.Completed, null);
     }
 
+    private static string? EffectViolation(Step step, CapabilityDescriptor descriptor, EffectRights rights)
+    {
+        if ((descriptor.Effect == CapabilityEffect.Network || step.Effects?.Network == true) && !rights.Network)
+            return "requests network access, but the plan has no network right.";
+        var writes = step.Effects?.Writes ?? [];
+        if (descriptor.Effect == CapabilityEffect.Write && writes.Length == 0)
+            return "uses a write capability without declaring where it writes.";
+        foreach (var path in writes)
+            if (!EffectRights.IsInside(rights.WriteRoot, path))
+                return $"writes '{path}' outside its allowed root '{rights.WriteRoot}'.";
+        return null;
+    }
+
     // A step may declare its input and output schemas; when it does they must equal the registered ones.
     private static string? DeclaredSchemaMismatch(Step step, CapabilityDescriptor descriptor)
     {
@@ -325,5 +353,29 @@ public sealed class PlanExecutor(CapabilityRegistry registry)
             if (!parsed.Equals(actual)) return $"{label} declared {parsed} but the capability has {actual}.";
         }
         return null;
+    }
+}
+
+/// <summary>
+/// T-FIE-08: what a plan run may do. <see cref="WriteRoot"/> is the only folder steps may write in;
+/// <see cref="Network"/> says whether any step may use the network.
+/// </summary>
+public sealed record EffectRights(string WriteRoot, bool Network)
+{
+    /// <summary>True when <paramref name="path"/> (relative to the root, or absolute) resolves strictly inside <paramref name="root"/>.</summary>
+    public static bool IsInside(string root, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || path.Contains('\0')) return false;
+        // Any parent-directory segment is refused outright, even if it would resolve back inside the root.
+        if (path.Split('/', '\\').Any(segment => segment == "..")) return false;
+        string fullRoot, full;
+        try
+        {
+            fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+            full = Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(fullRoot, path));
+        }
+        catch (Exception) { return false; }
+        var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return full.StartsWith(fullRoot + Path.DirectorySeparatorChar, comparison);
     }
 }

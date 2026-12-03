@@ -9,6 +9,7 @@ public sealed record AnalyzeReport(CliDiagnostic[] Diagnostics);
 public static class Program
 {
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    static readonly ObjectSchema EchoSchema = new(new SchemaField("message", SchemaType.String));
 
     // T-FIE-09: the checked-in self-check is the same restore/build/test sequence the acceptance gate
     // runs. It is kept in code so the command works in any checkout without an examples/ file.
@@ -65,13 +66,8 @@ public static class Program
             var plan = PlanCodec.Parse(source);
             var blocking = new AnalysisPipeline([new DuplicateIdAnalyzer()]).Analyze(plan);
             if (blocking.Any(f => f.Blocking)) { await stdout.WriteLineAsync(JsonSerializer.Serialize(blocking, Json)); return 1; }
-            if (plan.Evidence is not null || plan.Steps.Any(s => s.Capability != "echo"))
-                return await RunTypedAsync(args[1], plan, stdout, stderr, workingDirectory, processes, token);
-            // Echo-only plans keep the T-FIE-02 output format.
-            var executor = new Executor([new Capability("echo", (value, _) => ValueTask.FromResult(value.Clone()))]);
-            var results = await executor.ExecuteAsync(plan.Steps, new HashSet<string>(StringComparer.Ordinal) { "echo" }, token);
-            await stdout.WriteLineAsync(JsonSerializer.Serialize(results, Json));
-            return results.All(r => r.Succeeded) ? 0 : 1;
+            // T-FIE-08: every plan, echo included, runs on the registry-backed PlanExecutor.
+            return await RunTypedAsync(args[1], plan, stdout, stderr, workingDirectory, processes, token);
         }
         catch (OperationCanceledException) { return 130; }
         catch (Exception ex) { await stderr.WriteLineAsync(ex.Message); return 1; }
@@ -94,10 +90,23 @@ public static class Program
         }
         var registry = new CapabilityRegistry();
         ProcessCapability.Register(registry, processes, root);
+        registry.Register("echo", EchoSchema, EchoSchema, CapabilityEffect.None, (value, _) => ValueTask.FromResult(value.Clone()));
+        // T-FIE-08: the plan declares its own rights. WriteRoot resolves against the plan's folder; a plan that
+        // declares nothing may write only in its own folder and has no network. Effects are enforced in preflight.
+        var planFolder = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(root, planPath))) ?? root;
+        var rights = new EffectRights(
+            plan.Rights?.WriteRoot is { } writeRoot ? Path.GetFullPath(Path.Combine(planFolder, writeRoot)) : planFolder,
+            plan.Rights?.Network ?? false);
         // The process allow-list is checked for the whole plan before any step starts.
         var evidence = ProcessCapability.Preflight(plan, root) is { } rejected
             ? new ExecutionEvidence(PlanFingerprint.Compute(plan), [], ExecutionStatus.InvalidInput, rejected)
-            : await new PlanExecutor(registry).ExecuteAsync(plan, null, token);
+            : await new PlanExecutor(registry).ExecuteAsync(plan, null, rights, token);
+        if (evidence.Status == ExecutionStatus.EffectDenied)
+        {
+            // Refused before any step ran: a diagnostic and no step evidence.
+            await stderr.WriteLineAsync($"fieri: {evidence.Error}");
+            return 1;
+        }
         var commit = GitCommit.TryRead(root);
         if (commit is null) await stderr.WriteLineAsync("fieri: warning: the current git commit could not be read; evidence commit is null.");
         var manifest = EvidenceManifest.Build(planPath, commit, evidence, registry, plan)

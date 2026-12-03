@@ -2,7 +2,12 @@ using System.Text.Json;
 using System.Security.Cryptography;
 namespace Fieri.Core;
 // Evidence: optional relative path where a typed run writes its evidence manifest (T-FIE-07).
-public sealed record Plan(Step[] Steps, string? Evidence = null);
+// Rights (T-FIE-08): what the plan may do. WriteRoot is relative to the plan's folder; a plan that
+// declares nothing may write only in its own folder and has no network.
+public sealed record Plan(Step[] Steps, string? Evidence = null, PlanRights? Rights = null);
+public sealed record PlanRights(string? WriteRoot = null, bool Network = false);
+// Effects (T-FIE-08): what a step declares it does; checked against the plan's rights before any step runs.
+public sealed record StepEffects(string[]? Writes = null, bool Network = false);
 public static class PlanCodec
 {
     public static Plan Parse(string json)

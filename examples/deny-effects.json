@@ -1,0 +1,8 @@
+{
+  "rights": { "writeRoot": "out", "network": false },
+  "steps": [
+    { "id": "greet", "capability": "echo", "arguments": { "message": "never runs" } },
+    { "id": "escape", "capability": "echo", "arguments": { "message": "writes outside out/" }, "effects": { "writes": ["../outside.txt"] } },
+    { "id": "fetch", "capability": "echo", "arguments": { "message": "wants the network" }, "effects": { "network": true } }
+  ]
+}

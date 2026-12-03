@@ -3,7 +3,7 @@ namespace Fieri.Core;
 
 public sealed record Capability(string Name, Func<JsonElement, CancellationToken, ValueTask<JsonElement>> Invoke);
 // Inputs/Outputs are optional declared schemas ({"field": "string", ...}) checked against the registry.
-public sealed record Step(string Id, string Capability, JsonElement Arguments, JsonElement? Inputs = null, JsonElement? Outputs = null);
+public sealed record Step(string Id, string Capability, JsonElement Arguments, JsonElement? Inputs = null, JsonElement? Outputs = null, StepEffects? Effects = null);
 public sealed record Evidence(string StepId, bool Succeeded, JsonElement? Result, string? Error);
 public sealed class Executor
 {

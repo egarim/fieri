@@ -116,11 +116,19 @@ public sealed record CapabilityDescriptor(
 /// <summary>
 /// Thrown by a capability handler that ran and reports a failure together with structured output
 /// (for example a test run with failing tests). The executor records the output and the message,
-/// and stops the plan.
+/// and stops the plan. T-FIE-10: a handler may also name the first error line of captured tool
+/// output and keep that full output, so the evidence can explain a failed restore or build.
 /// </summary>
-public sealed class CapabilityFailureException(JsonElement output, string message) : Exception(message)
+public sealed class CapabilityFailureException(
+    JsonElement output, string message, string? errorLine = null, string? capturedOutput = null) : Exception(message)
 {
     public JsonElement Output { get; } = output.Clone();
+
+    /// <summary>The first captured tool line naming an error, or null when the failure has none.</summary>
+    public string? ErrorLine { get; } = errorLine;
+
+    /// <summary>The tool's full captured output, or null when nothing was captured.</summary>
+    public string? CapturedOutput { get; } = capturedOutput;
 }
 
 public delegate ValueTask<JsonElement> CapabilityHandler(JsonElement input, CancellationToken cancellationToken);
@@ -163,7 +171,9 @@ public sealed class CapabilityRegistry
 
 public enum ExecutionStatus { Completed, UnknownCapability, UnauthorizedCapability, InvalidPlan, InvalidInput, StepFailed, Cancelled, EffectDenied }
 
-public sealed record StepResult(string StepId, string Capability, JsonElement Input, JsonElement? Output, string? Error)
+public sealed record StepResult(
+    string StepId, string Capability, JsonElement Input, JsonElement? Output, string? Error,
+    string? ErrorLine = null, string? CapturedOutput = null)
 {
     public bool Succeeded => Error is null;
 }
@@ -310,7 +320,7 @@ public sealed class PlanExecutor(CapabilityRegistry registry)
             catch (CapabilityFailureException failure)
             {
                 var reported = resolved[i].Descriptor.OutputSchema.Validate(failure.Output) is null ? failure.Output : (JsonElement?)null;
-                results.Add(new(step.Id, step.Capability, input, reported, failure.Message));
+                results.Add(new(step.Id, step.Capability, input, reported, failure.Message, failure.ErrorLine, failure.CapturedOutput));
                 return Done(ExecutionStatus.StepFailed, $"Step '{step.Id}' ({step.Capability}) failed: {failure.Message}");
             }
             catch (Exception)

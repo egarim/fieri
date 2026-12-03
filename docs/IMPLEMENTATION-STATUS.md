@@ -62,6 +62,17 @@ State: tested. Code in `src/Fieri.Core/SelfCheck.cs` (`ProcessPolicy.CheckProjec
 - Hop-limit fix, run on .NET SDK 10.0.115, Linux (WSL2, arm64), base aff5501: `dotnet build Fieri.slnx -c Release` 0 errors; `dotnet test Fieri.slnx -c Release` Passed: 61, Failed: 0, Skipped: 0, Total: 61; `bash scripts/verify.sh` exit 0; `dotnet run --project src/Fieri.Cli -- self-check` exit 0. `scripts/verify.ps1` was not run: PowerShell is not installed in this environment.
 - Earlier run on .NET SDK 10.0.115, Linux (WSL2, arm64), base 671d60f: `dotnet build Fieri.slnx -c Release` 0 errors; `dotnet test Fieri.slnx -c Release` Passed: 59, Failed: 0, Skipped: 0, Total: 59; `bash scripts/verify.sh` exit 0; `dotnet run --project src/Fieri.Cli -- self-check` exit 0. With `docs/self-check-evidence.json` replaced by a link to an empty temporary file, `self-check` exited 1 and the file stayed 0 bytes. `scripts/verify.ps1` was not run: PowerShell is not installed in this environment.
 
+## Self-check evidence names the error line (T-FIE-10)
+
+State: tested. Code in `src/Fieri.Core/SelfCheck.cs` (`ProcessOutput.FirstErrorLine`, `ProcessRunResult.Output`, `ProcessCapability`, `EvidenceManifest`) and `src/Fieri.Core/Capabilities.cs` (`CapabilityFailureException`, `StepResult` and the executor); tests in `ErrorLineEvidenceTests` (11 test cases).
+
+- `ProcessToolRunner` captures the child process's stdout and stderr lines in arrival order and returns them as `ProcessRunResult.Output` (joined by `\n`), while still forwarding every line to the log. The captured output is not truncated.
+- On a failed `restore` or `build` step, `ProcessOutput.FirstErrorLine` finds the first captured line naming an error code (`error CS0029`, `error NU1101`, ...) and returns it starting at the `error` token, so the evidence value begins with `error <code>` even though dotnet writes a location or project prefix. The capability reports it through `CapabilityFailureException.ErrorLine`/`CapturedOutput`, and `EvidenceManifest` writes `errorLine` and the full captured `output` on that step.
+- The failed step keeps its existing `exitCode` (and `testCount`/`tests` for test steps). Successful restore and build steps gain no `errorLine` or `output` field and otherwise keep the T-FIE-07 fields and values. Failed steps that are neither restore nor build (including `test`) keep their previous evidence without `errorLine`.
+- The capability input/output schemas and version, passing-run CLI output, exit codes and dependencies are unchanged.
+- Verified with a real `dotnet build` of a copied project containing `int x = "not an int";` (evidence `errorLine` begins with `error CS0029`) and a real `dotnet restore` of a project referencing `Fieri.Missing.Package.DoesNotExist` version `99.0.0` against a cleared local empty feed (evidence `errorLine` begins with `error NU1101`). Both tests use a `NuGet.config` with the default sources cleared, so they need no network.
+- Run on SDK 10.0.404, Linux, base commit 5e40fc8 (merged with T-FIE-11): `dotnet build Fieri.slnx -c Release` gave 0 warnings, 0 errors; `dotnet test Fieri.slnx -c Release` gave Passed: 102, Failed: 0, Skipped: 0, Total: 102; `dotnet test Fieri.slnx -c Release --filter "FullyQualifiedName~ErrorLineEvidenceTests"` gave Passed: 11, Failed: 0, Skipped: 0, Total: 11.
+
 ## Safety tests (T-FIE-04, REQ-5)
 
 State: implemented and tested (unit tests only; not independently verified, no security claim).

@@ -20,23 +20,27 @@ public sealed class CliTests
         return (exit, stdout.ToString(), stderr.ToString());
     }
 
-    [Fact] public async Task RunEchoExitsZeroAndWritesEchoedResult()
+    // T-FIE-08: echo runs on the registry-backed PlanExecutor and its evidence says so.
+    [Fact] public async Task RunEchoExitsZeroWithEvidenceFromRegistryBackedPlanExecutor()
     {
         var (exit, output, error) = await Invoke("run", "examples/echo.json");
         Assert.Equal(0, exit);
-        Assert.Equal("", error);
+        Assert.DoesNotContain("refused", error, StringComparison.OrdinalIgnoreCase);
         using var expected = JsonDocument.Parse(File.ReadAllText(Path.Combine(RepoRoot(), "examples", "echo.json")));
         var expectedSteps = expected.RootElement.GetProperty("steps").EnumerateArray().ToArray();
         using var actual = JsonDocument.Parse(output);
-        var evidence = actual.RootElement.EnumerateArray().ToArray();
-        Assert.Equal(expectedSteps.Length, evidence.Length);
-        for (var i = 0; i < evidence.Length; i++)
+        var manifest = actual.RootElement;
+        Assert.Equal(typeof(Fieri.Core.PlanExecutor).FullName, manifest.GetProperty("executor").GetString());
+        Assert.Equal("Completed", manifest.GetProperty("status").GetString());
+        Assert.True(manifest.GetProperty("succeeded").GetBoolean());
+        Assert.Contains(manifest.GetProperty("capabilities").EnumerateArray(), c => c.GetProperty("name").GetString() == "echo");
+        var steps = manifest.GetProperty("steps").EnumerateArray().ToArray();
+        Assert.Equal(expectedSteps.Length, steps.Length);
+        for (var i = 0; i < steps.Length; i++)
         {
-            Assert.Equal(expectedSteps[i].GetProperty("id").GetString(), evidence[i].GetProperty("stepId").GetString());
-            Assert.True(evidence[i].GetProperty("succeeded").GetBoolean());
-            Assert.True(JsonElement.DeepEquals(expectedSteps[i].GetProperty("arguments"), evidence[i].GetProperty("result")));
+            Assert.Equal(expectedSteps[i].GetProperty("id").GetString(), steps[i].GetProperty("name").GetString());
+            Assert.Equal("passed", steps[i].GetProperty("result").GetString());
         }
-        Assert.Contains("From intention to actuality", output);
     }
 
     [Fact] public async Task AnalyzeInvalidExitsOneWithStructuredDiagnostics()

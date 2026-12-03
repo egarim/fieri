@@ -525,6 +525,7 @@ public static class EvidenceManifest
         return new JsonObject
         {
             ["schemaVersion"] = 2,
+            ["executor"] = typeof(PlanExecutor).FullName,
             ["plan"] = planPath.Replace('\\', '/'),
             ["commit"] = commit,
             ["planHash"] = evidence.PlanFingerprint.ToLowerInvariant(),

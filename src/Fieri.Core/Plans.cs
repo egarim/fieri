@@ -1,7 +1,8 @@
 using System.Text.Json;
 using System.Security.Cryptography;
 namespace Fieri.Core;
-public sealed record Plan(Step[] Steps);
+// Evidence: optional relative path where a typed run writes its evidence manifest (T-FIE-07).
+public sealed record Plan(Step[] Steps, string? Evidence = null);
 public static class PlanCodec
 {
     public static Plan Parse(string json)

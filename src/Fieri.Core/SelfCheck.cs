@@ -21,7 +21,10 @@ public sealed record ProcessInvocation(string Command, IReadOnlyList<string> Arg
     public bool IsTest => Argv.Count > 0 && Argv[0] == "test";
 }
 
-public sealed record ProcessRunResult(int ExitCode, TestCounts? TestCounts = null);
+// T-FIE-10: Output is the tool's full captured output (stdout and stderr lines joined by '\n'),
+// or null when the runner does not capture it. A failed restore or build names its first error
+// line from this output; passing steps keep the same evidence shape as before.
+public sealed record ProcessRunResult(int ExitCode, TestCounts? TestCounts = null, string? Output = null);
 
 /// <summary>Starts one allowed invocation. Tests may substitute a fake; the CLI uses <see cref="ProcessToolRunner"/>.</summary>
 public interface IProcessRunner
@@ -281,6 +284,30 @@ public static class EvidencePathPolicy
     }
 }
 
+/// <summary>
+/// T-FIE-10: finds the first error line in captured tool output. A compiler or NuGet error is
+/// written as <c>&lt;location&gt;: error CS0029: ...</c> or <c>&lt;project&gt; : error NU1101: ...</c>,
+/// so the returned value starts at the <c>error</c> token: it begins with <c>error CS0029</c> or
+/// <c>error NU1101</c> and keeps the rest of the line. Nothing is removed from the captured output
+/// itself. Returns null when no line names an error code.
+/// </summary>
+public static class ProcessOutput
+{
+    static readonly Regex ErrorCode = new(@"(?<!\S)error [A-Za-z]{2,6}\d{2,6}\b", RegexOptions.CultureInvariant);
+
+    public static string? FirstErrorLine(string? output)
+    {
+        if (string.IsNullOrEmpty(output)) return null;
+        foreach (var rawLine in output.Split('\n'))
+        {
+            var line = rawLine.TrimEnd('\r');
+            var match = ErrorCode.Match(line);
+            if (match.Success) return line[match.Index..].TrimStart();
+        }
+        return null;
+    }
+}
+
 public static class ProcessCapability
 {
     public const string Name = "Fieri.Process.Run";
@@ -339,7 +366,13 @@ public static class ProcessCapability
                     : null,
             };
             var element = JsonSerializer.SerializeToElement(output);
-            if (failure is not null) throw new CapabilityFailureException(element, failure);
+            if (failure is not null)
+            {
+                // T-FIE-10: only a failed restore or build names an error line. Other failures
+                // keep their evidence as it was.
+                var errorLine = invocation.Argv[0] is "restore" or "build" ? ProcessOutput.FirstErrorLine(run.Output) : null;
+                throw new CapabilityFailureException(element, failure, errorLine, run.Output);
+            }
             return element;
         }, version: Version);
     }
@@ -394,7 +427,12 @@ public sealed class ProcessToolRunner(TextWriter log) : IProcessRunner
             await log.WriteLineAsync($"fieri: {invocation.Command} {string.Join(' ', start.ArgumentList)}");
             using var process = new Process { StartInfo = start };
             var gate = new object();
-            void Forward(object _, DataReceivedEventArgs e) { if (e.Data is not null) lock (gate) log.WriteLine(e.Data); }
+            var lines = new List<string>();
+            void Forward(object _, DataReceivedEventArgs e)
+            {
+                if (e.Data is null) return;
+                lock (gate) { lines.Add(e.Data); log.WriteLine(e.Data); }
+            }
             process.OutputDataReceived += Forward;
             process.ErrorDataReceived += Forward;
             process.Start();
@@ -406,13 +444,18 @@ public sealed class ProcessToolRunner(TextWriter log) : IProcessRunner
                 try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
                 throw;
             }
+            // The asynchronous readers feed the captured lines; WaitForExit() with no timeout waits
+            // until both streams have been drained, so the evidence gets the tool's full output.
+            process.WaitForExit();
+            string captured;
+            lock (gate) captured = string.Join('\n', lines);
             TestCounts? counts = null;
             if (results is not null)
             {
                 var files = Directory.GetFiles(results, "*.trx", SearchOption.AllDirectories);
                 if (files.Length > 0) counts = TrxCounts.Sum(files.Select(f => TrxCounts.Parse(File.ReadAllText(f))));
             }
-            return new ProcessRunResult(process.ExitCode, counts);
+            return new ProcessRunResult(process.ExitCode, counts, captured);
         }
         finally
         {
@@ -513,6 +556,13 @@ public static class EvidenceManifest
                 ["result"] = ran is null ? NotRun : ran.Succeeded ? ProcessCapability.Passed : ProcessCapability.Failed,
                 ["exitCode"] = output is { } o && o.TryGetProperty("exitCode", out var e) && e.ValueKind == JsonValueKind.Number ? e.GetInt32() : null,
             };
+            // T-FIE-10: a failed restore or build names its first error line and keeps the tool's
+            // full captured output. Successful steps and other failures keep their previous shape.
+            if (ran is { Succeeded: false } && IsRestoreOrBuild(planStep))
+            {
+                if (ran.ErrorLine is { } errorLine) entry["errorLine"] = errorLine;
+                if (ran.CapturedOutput is { } captured) entry["output"] = captured;
+            }
             if (IsTest(planStep))
             {
                 entry["testCount"] = output is { } t && t.TryGetProperty("testCount", out var c) && c.ValueKind == JsonValueKind.Number ? c.GetInt32() : null;
@@ -536,6 +586,13 @@ public static class EvidenceManifest
             ["steps"] = steps,
         };
     }
+
+    // T-FIE-10: restore and build are the process steps whose failed evidence names an error line.
+    static bool IsRestoreOrBuild(Step step) =>
+        step.Capability == ProcessCapability.Name && step.Arguments.ValueKind == JsonValueKind.Object &&
+        step.Arguments.TryGetProperty("argv", out var argv) && argv.ValueKind == JsonValueKind.Array &&
+        argv.GetArrayLength() > 0 && argv[0].ValueKind == JsonValueKind.String &&
+        argv[0].GetString() is "restore" or "build";
 
     static bool IsTest(Step step) =>
         step.Arguments.ValueKind == JsonValueKind.Object && step.Arguments.TryGetProperty("argv", out var argv) &&

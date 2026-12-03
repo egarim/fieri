@@ -47,7 +47,54 @@ Usage, from the repository root:
 - Evidence manifest: printed to stdout and written to the plan's `evidence` path (`docs/self-check-evidence.json`, which must be a relative `.json` path inside the working directory). It is written on failure too. Fields: `schemaVersion` (2), `plan`, `commit` (40-hex HEAD read from `.git`, or `null` with a warning if it can't be read; uncommitted changes are not recorded), `planHash` (lowercase SHA-256 plan fingerprint), `status`, `succeeded`, `error`, `capabilities[]` (`name`, `version`, `effect`, `inputSchema`, `outputSchema`), `steps[]` (`name` = step id, `capability`, `command`, `argv`, `result` `passed`/`failed`/`not-run`, `exitCode` (`null` if not run), for test steps `testCount` and `tests` {`total`, `passed`, `failed`, `skipped`}, `error`).
 - `SelfCheckPlanTests.FailingTest_NamesStep_AndExitsNonzero` copies the fixture to a temporary directory and runs a real `dotnet test` on it through a plan. It checks that the CLI exits nonzero and that the evidence names the step `fixture-tests` with `result` `failed`, a nonzero `exitCode` and `testCount` 2. The fixture uses the same xunit package versions as `Fieri.Tests`, so it restores from the local package cache when they are already there. No test runs `examples/self-check.json` with the real runner, because the plan would then run the test suite inside itself.
 - Run on .NET SDK 10.0.115, Linux (WSL2, arm64): `dotnet build Fieri.slnx -c Release` gave 0 warnings, 0 errors. `dotnet test Fieri.slnx -c Release` gave Passed: 65, Failed: 0, Skipped: 0, Total: 65. `dotnet test Fieri.slnx -c Release --filter "FullyQualifiedName~SelfCheckPlanTests"` gave Passed: 33, Failed: 0, Skipped: 0. The self-check command above exited 0; see `docs/self-check-evidence.json` for the commit it checked and its inner test count.
+- After merging main (T-FIE-09, symbolic-link refusals) into task/t-fie-07: `RunTypedAsync` now checks and writes the plan's evidence path through `EvidencePathPolicy` and `ProcessPolicy.CheckProject` returns `ProjectCheckResult`; the self-check plan is unchanged. Run on .NET SDK 10.0.115, Linux (WSL2, arm64): `dotnet build Fieri.slnx -c Release` 0 warnings, 0 errors; `dotnet test Fieri.slnx -c Release` Passed: 96, Failed: 0, Skipped: 0, Total: 96; `dotnet test Fieri.slnx -c Release --filter "FullyQualifiedName~SelfCheckPlanTests"` Passed: 33, Failed: 0, Skipped: 0.
 - Limits: the evidence commit is the HEAD at run time, so the committed evidence file always refers to the commit before the one that adds it. On Windows, a rebuild that changes the running CLI's binaries could fail on locked files; the CLI runs as Debug from `dotnet run` while the plan builds Release.
+## Self-check symbolic link refusals (T-FIE-09)
+
+State: tested. Code in `src/Fieri.Core/SelfCheck.cs` (`ProcessPolicy.CheckProject`, `ProcessPolicy.ResolveLinks`, `EvidencePathPolicy`) and `src/Fieri.Cli/Program.cs`; tests in `SymlinkRefusalTests` (6 tests).
+
+- `fieri self-check` refuses before any step runs, with exit 1, when `docs/self-check-evidence.json` is a symbolic link, or when its directory (for example `docs` itself) resolves through a link to a place outside the repository. `SelfCheck_Refuses_EvidencePathSymlink` and `SelfCheck_Refuses_EvidenceDirectorySymlink` plant the links.
+- At write time the path is checked again. The manifest goes to a new file created exclusively in the resolved directory and is renamed over the target, so a link planted after the first check is refused (`EvidenceWrite_Refuses_LinkPlantedAfterCheck`) and a rename never writes through a link.
+- `ProcessPolicy.CheckProject` resolves every link in the project path and returns `Allowed` false with "resolves outside the repository" when the target leaves the repository (`CheckProject_Refuses_ProjectPathLeavingRepository`, file link and directory link).
+- `ProcessPolicy.ResolveLinks` resolves a link target component by component (".." applies to the resolved parent, not lexically; `CheckProject_Refuses_LinkTargetEscapingThroughParentOfLink`) and fails closed with `SymbolicLinkLoopException` after `MaxLinkHops` (40) links; `CheckProject` and `EvidencePathPolicy` turn that into a refusal (`ResolveLinks_FailsClosed_WhenLinkChainExceedsHopLimit`, a 45-link chain and a link loop).
+- On Windows without Developer Mode or administrator rights the six tests are skipped with an explicit reason; on other platforms they always run.
+- Known limitation: the checks still use paths, not handles. A parent directory swapped for a link between the last check and the rename is not detected; only OS-enforced isolation closes that gap.
+- Hop-limit fix, run on .NET SDK 10.0.115, Linux (WSL2, arm64), base aff5501: `dotnet build Fieri.slnx -c Release` 0 errors; `dotnet test Fieri.slnx -c Release` Passed: 61, Failed: 0, Skipped: 0, Total: 61; `bash scripts/verify.sh` exit 0; `dotnet run --project src/Fieri.Cli -- self-check` exit 0. `scripts/verify.ps1` was not run: PowerShell is not installed in this environment.
+- Earlier run on .NET SDK 10.0.115, Linux (WSL2, arm64), base 671d60f: `dotnet build Fieri.slnx -c Release` 0 errors; `dotnet test Fieri.slnx -c Release` Passed: 59, Failed: 0, Skipped: 0, Total: 59; `bash scripts/verify.sh` exit 0; `dotnet run --project src/Fieri.Cli -- self-check` exit 0. With `docs/self-check-evidence.json` replaced by a link to an empty temporary file, `self-check` exited 1 and the file stayed 0 bytes. `scripts/verify.ps1` was not run: PowerShell is not installed in this environment.
+
+## Safety tests (T-FIE-04, REQ-5)
+
+State: implemented and tested (unit tests only; not independently verified, no security claim).
+
+Added `Fieri.Core.Safety.PlanExecutor` (`src/Fieri.Core/PlanExecutor.cs`), a strict plan entry point that validates the whole plan before any capability is invoked or any input file is read, and returns a structured `PlanError` (`Code` of type `ErrorCode`, non-empty `Message`, optional `StepId`) instead of throwing. Plan format: `{"id": string, "steps": [{"id", "capability", "arguments"?, "inputs"?: [path]}]}`. Checks, in order: UTF-8 size against `PlanExecutorOptions.MaxPlanBytes` (default 1 MB, `PlanTooLarge`), JSON validity with max depth 32 and duplicate JSON properties disallowed, unknown properties, missing/empty plan `id` or `steps` (`MalformedPlan`), step count over `MaxSteps` (default 1000, `PlanTooLarge`), duplicate step IDs (`DuplicateId`), capability not in the registry, matched ordinally (`CapabilityDenied`), and input paths (`PathTraversal`: any `..` segment with `/` or `\`, NUL, absolute paths or resolved paths outside `AllowedRoot`; with no `AllowedRoot` every input is rejected). The cancellation token is checked before validation and before each step, is passed to capabilities and input reads, and `OperationCanceledException` is rethrown. The existing `Executor`, `PlanCodec` and CLI are unchanged.
+
+Tests in `tests/Fieri.Tests/SafetyTests.cs` (class `PlanExecutorSafetyTests`; each asserts that no capability is invoked and, where relevant, that the input reader is never called):
+`MalformedPlan_ReturnsStructuredError` (9 cases), `OversizedPlan_IsRejected`, `DuplicatePlanId_IsRejected`, `DeniedCapability_IsRejected`, `PathTraversalInPlanInput_IsRejected` (9 cases), `PathTraversalInPlanInput_AllowsPathsInsideRoot`, `Cancellation_StopsExecution` (a pre-cancelled token, and cancellation while a step is running).
+
+Results on Linux (WSL2), .NET SDK 10.0.115, net10.0, commit ebd92dd8f9170eb1b1946cfb9b0968fac94137ba (branch task/t-fie-04, base 509edcb). Each command exited with code 0:
+- `dotnet build Fieri.slnx -c Release`: 0 errors, 0 warnings
+- `dotnet test Fieri.slnx -c Release`: Passed: 38, Failed: 0, Skipped: 0, Total: 38
+- `dotnet test tests/Fieri.Tests/Fieri.Tests.csproj -c Release --filter "FullyQualifiedName~SafetyTests"`: Passed: 26, Failed: 0, Skipped: 0, Total: 26 (3 pre-existing `SafetyTests` plus 23 new `PlanExecutorSafetyTests` cases)
+
+After merging main (T-FIE-02's `CliTests`) into task/t-fie-04, same environment, each command exited with code 0:
+- `dotnet build Fieri.slnx -c Release`: 0 errors, 0 warnings
+- `dotnet test Fieri.slnx -c Release`: Passed: 41, Failed: 0, Skipped: 0, Total: 41
+- `dotnet test tests/Fieri.Tests/Fieri.Tests.csproj -c Release --filter "FullyQualifiedName~SafetyTests"`: Passed: 26, Failed: 0, Skipped: 0, Total: 26
+
+After merging main abba415 (T-FIE-03) into task/t-fie-04 (branch head before the merge 801b988), same environment: T-FIE-03 added its own `Fieri.Core.PlanExecutor` (`ExecuteAsync` over a `CapabilityRegistry`), so this task's types (`PlanExecutor`, `PlanExecutorOptions`, `PlanError`, `PlanExecutionResult`, `ErrorCode`, `IPlanInputReader`, `FilePlanInputReader`) moved to the namespace `Fieri.Core.Safety` to resolve the name clash (CS0101). There were no other code changes. Each command exited with code 0:
+- `dotnet build Fieri.slnx -c Release`: 0 errors, 0 warnings
+- `dotnet test Fieri.slnx -c Release`: Passed: 55, Failed: 0, Skipped: 0, Total: 55
+- `dotnet test tests/Fieri.Tests/Fieri.Tests.csproj -c Release --filter "FullyQualifiedName~SafetyTests"`: Passed: 26, Failed: 0, Skipped: 0, Total: 26
+
+Gaps found and fixed: there was no structured error type, plan `id`, plan size limit, input path validation or `PlanExecutor.Execute` entry point; the old `PlanCodec` threw a generic `ArgumentException` and ignored duplicate JSON properties and unknown fields.
+
+### Known Limitations
+
+- The CLI (`fieri run`) still uses `PlanCodec` and `Executor`, not `PlanExecutor`, so it does not apply the size limit, plan `id`, structured errors or the strict property checks. Moving it over would change the CLI plan format (`examples/echo.json` has no `id`) and is left to a separate task.
+- Path checks are lexical. A symbolic link or junction inside `AllowedRoot` that points outside it is not detected, and the time between the check and the read is not protected (TOCTOU). Only OS-enforced isolation can close this gap.
+- The size of input files is not limited. `FilePlanInputReader` reads the whole file.
+- Cancellation is cooperative. A capability that ignores its `CancellationToken` keeps running until it returns, but no later step starts.
+- There are two plan executors: `Fieri.Core.Safety.PlanExecutor` (this task: size limit, structured `ErrorCode`, input path checks) and `Fieri.Core.PlanExecutor` (T-FIE-03: typed schemas, authorization grants, fingerprints). The T-FIE-03 executor does not apply the size limit or path checks. Unifying them is left to a separate task.
 
 ## Previous handover notes
 

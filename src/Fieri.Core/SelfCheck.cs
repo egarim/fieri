@@ -29,6 +29,14 @@ public interface IProcessRunner
     Task<ProcessRunResult> RunAsync(ProcessInvocation invocation, CancellationToken cancellationToken);
 }
 
+/// <summary>Result of <see cref="ProcessPolicy.CheckProject"/>. A positional record, so callers may deconstruct it.</summary>
+public sealed record ProjectCheckResult(bool Allowed, string? Error)
+{
+    public bool Succeeded => Allowed;
+    public bool Ok => Allowed;
+    public static implicit operator bool(ProjectCheckResult result) => result.Allowed;
+}
+
 /// <summary>The allow-list for <c>Fieri.Process.Run</c>.</summary>
 public static class ProcessPolicy
 {
@@ -60,7 +68,8 @@ public static class ProcessPolicy
         }
         if (argv.Count < 2) throw new ArgumentException("'argv' must start with a verb and a project or solution path.");
         if (!Verbs.Contains(argv[0])) throw new ArgumentException($"Verb '{argv[0]}' is not allowed; allowed: {string.Join(", ", Verbs)}.");
-        CheckProject(root, argv[1]);
+        var project = CheckProject(root, argv[1]);
+        if (!project.Allowed) throw new ArgumentException(project.Error);
         for (var i = 2; i < argv.Count; i++)
         {
             var arg = argv[i];
@@ -72,13 +81,203 @@ public static class ProcessPolicy
         return new ProcessInvocation(command, argv.ToArray(), root);
     }
 
-    static void CheckProject(string root, string path)
+    /// <summary>
+    /// Checks that <paramref name="path"/> is a relative solution or project path that exists inside
+    /// <paramref name="repositoryRoot"/>. Symbolic links are resolved: a path that stays inside the
+    /// repository but resolves to a target outside it is refused. Never throws for a rejected path;
+    /// the caller gets <see cref="ProjectCheckResult.Allowed"/> false and a reason.
+    /// </summary>
+    public static ProjectCheckResult CheckProject(string repositoryRoot, string path)
     {
+        ArgumentNullException.ThrowIfNull(repositoryRoot);
+        ArgumentNullException.ThrowIfNull(path);
+        try { return CheckProjectCore(repositoryRoot, path); }
+        catch (SymbolicLinkLoopException ex) { return new(false, $"Project '{path}' cannot be resolved: {ex.Message}"); }
+    }
+
+    static ProjectCheckResult CheckProjectCore(string repositoryRoot, string path)
+    {
+        var root = ResolveLinks(Path.GetFullPath(repositoryRoot));
         if (!ProjectPath.IsMatch(path) || path.Split('/').Any(part => part is "" or "." or ".."))
-            throw new ArgumentException("The project must be a relative .slnx, .sln or .csproj path inside the working directory.");
+            return new(false, "The project must be a relative .slnx, .sln or .csproj path inside the working directory.");
         var full = Path.GetFullPath(Path.Combine(root, path));
-        if (!full.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal) || !File.Exists(full))
-            throw new ArgumentException($"Project '{path}' was not found inside the working directory.");
+        if (!IsInside(root, full))
+            return new(false, $"Project '{path}' resolves outside the repository.");
+        var resolved = ResolveLinks(full);
+        if (!IsInside(root, resolved))
+            return new(false, $"Project '{path}' resolves outside the repository.");
+        if (!File.Exists(resolved))
+            return new(false, $"Project '{path}' was not found inside the working directory.");
+        return new(true, null);
+    }
+
+    /// <summary>True when <paramref name="candidate"/> is the root itself or a path below it.</summary>
+    public static bool IsInside(string root, string candidate)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var trimmed = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        var full = Path.GetFullPath(candidate);
+        return full.Equals(trimmed, comparison) || full.StartsWith(trimmed + Path.DirectorySeparatorChar, comparison);
+    }
+
+    /// <summary>True when <paramref name="path"/> itself is a symbolic link (including a dangling one).</summary>
+    public static bool IsSymbolicLink(string path)
+    {
+        try { return new FileInfo(path).LinkTarget is not null; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>The most symbolic links one resolution follows; more fails closed (like ELOOP).</summary>
+    public const int MaxLinkHops = 40;
+
+    /// <summary>
+    /// Resolves every symbolic link in the path, component by component, to a final full path. A link
+    /// target is itself resolved component by component (".." is applied to the resolved parent, never
+    /// lexically). Fails closed: throws <see cref="SymbolicLinkLoopException"/> when more than
+    /// <see cref="MaxLinkHops"/> links would be followed, so a path is never returned half-resolved.
+    /// </summary>
+    public static string ResolveLinks(string path)
+    {
+        var hops = 0;
+        return Path.GetFullPath(ResolveCore(Path.GetFullPath(path), ref hops));
+    }
+
+    static string ResolveCore(string path, ref int hops)
+    {
+        var root = Path.GetPathRoot(path);
+        if (string.IsNullOrEmpty(root)) root = Path.DirectorySeparatorChar.ToString();
+        var parts = path[root.Length..].Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+        var current = root;
+        foreach (var part in parts)
+        {
+            if (part == ".") continue;
+            if (part == "..")
+            {
+                current = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(current)) ?? root;
+                continue;
+            }
+            var next = Path.Combine(current, part);
+            var target = LinkTargetOf(next);
+            if (target is null) { current = next; continue; }
+            if (++hops > MaxLinkHops)
+                throw new SymbolicLinkLoopException($"Too many levels of symbolic links (more than {MaxLinkHops}) while resolving '{path}'.");
+            var targetPath = Path.IsPathRooted(target) ? target : current + Path.DirectorySeparatorChar + target;
+            current = ResolveCore(targetPath, ref hops);
+        }
+        return current;
+    }
+
+    static string? LinkTargetOf(string path)
+    {
+        try
+        {
+            FileSystemInfo info = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
+            return info.LinkTarget;
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
+}
+
+/// <summary>Thrown when resolving a path would follow more than <see cref="ProcessPolicy.MaxLinkHops"/> symbolic links.</summary>
+public sealed class SymbolicLinkLoopException(string message) : IOException(message)
+{
+}
+
+/// <summary>
+/// T-FIE-09: decides whether a typed run may write its evidence manifest at a declared path, and writes it.
+/// The path must be a relative <c>.json</c> file inside the working directory. The file itself must not
+/// be a symbolic link, and the directory that holds it must still be inside the repository after every
+/// symbolic link in it is resolved: writing through a link (of the file or of a parent directory such as
+/// <c>docs</c>) could place evidence outside the repository.
+/// </summary>
+public static class EvidencePathPolicy
+{
+    const string NotRelative = "Plan evidence path must be a relative .json path inside the working directory.";
+
+    public static ProjectCheckResult Check(string workingDirectory, string declared) =>
+        Resolve(workingDirectory, declared, out _);
+
+    /// <summary>
+    /// Checks the path like <see cref="Check"/>; when allowed, <paramref name="target"/> is the file path
+    /// with every parent link resolved (the directory part is canonical, the file name is the declared one).
+    /// </summary>
+    public static ProjectCheckResult Resolve(string workingDirectory, string declared, out string? target)
+    {
+        ArgumentNullException.ThrowIfNull(workingDirectory);
+        ArgumentNullException.ThrowIfNull(declared);
+        target = null;
+        try { return ResolveCore(workingDirectory, declared, out target); }
+        catch (SymbolicLinkLoopException ex)
+        {
+            target = null;
+            return new(false, $"Refusing to write evidence '{declared}': {ex.Message}");
+        }
+    }
+
+    static ProjectCheckResult ResolveCore(string workingDirectory, string declared, out string? target)
+    {
+        target = null;
+        var root = ProcessPolicy.ResolveLinks(Path.GetFullPath(workingDirectory));
+        if (Path.IsPathRooted(declared) || !declared.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            return new(false, NotRelative);
+        var full = Path.GetFullPath(Path.Combine(root, declared));
+        if (!ProcessPolicy.IsInside(root, full) || full.Length == Path.TrimEndingDirectorySeparator(root).Length)
+            return new(false, NotRelative);
+        if (ProcessPolicy.IsSymbolicLink(full))
+            return new(false, $"Refusing to write evidence through the symbolic link '{declared}'.");
+        var directory = ProcessPolicy.ResolveLinks(Path.GetDirectoryName(full)!);
+        if (!ProcessPolicy.IsInside(root, directory))
+            return new(false, $"Refusing to write evidence '{declared}': a symbolic link in its directory resolves outside the repository.");
+        target = Path.Combine(directory, Path.GetFileName(full));
+        if (ProcessPolicy.IsSymbolicLink(target))
+            return new(false, $"Refusing to write evidence through the symbolic link '{declared}'.");
+        return new(true, null);
+    }
+
+    /// <summary>
+    /// Writes <paramref name="content"/> at the declared evidence path. The path is checked again right
+    /// before the write, the content goes to a new file created exclusively (it never opens an existing file
+    /// or link) in the resolved directory, and that file is then renamed over the target. A rename replaces a
+    /// link at the target instead of following it, so a link planted after the check cannot redirect the
+    /// write. Returns the refusal when the path is not allowed; nothing is written then.
+    /// </summary>
+    public static async Task<ProjectCheckResult> WriteAsync(string workingDirectory, string declared, string content, CancellationToken token = default)
+    {
+        var check = Resolve(workingDirectory, declared, out _);
+        if (!check.Allowed) return check;
+        string root;
+        try { root = ProcessPolicy.ResolveLinks(Path.GetFullPath(workingDirectory)); }
+        catch (SymbolicLinkLoopException ex) { return new(false, $"Refusing to write evidence '{declared}': {ex.Message}"); }
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(Path.Combine(root, declared)))!);
+        // Re-check after creating directories: they are new, but a link may have appeared meanwhile.
+        check = Resolve(workingDirectory, declared, out var target);
+        if (!check.Allowed) return check;
+        var directory = Path.GetDirectoryName(target!)!;
+        var temporary = Path.Combine(directory, $".{Path.GetFileName(target)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            await using (var writer = new StreamWriter(stream))
+                await writer.WriteAsync(content.AsMemory(), token);
+            // Last check just before the rename: the resolved directory must still be inside the repository.
+            if (!StillInside(root, directory))
+                return new(false, $"Refusing to write evidence '{declared}': its directory changed to resolve outside the repository.");
+            File.Move(temporary, target!, overwrite: true);
+            temporary = null;
+            return new(true, null);
+        }
+        finally
+        {
+            if (temporary is not null) try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    static bool StillInside(string root, string directory)
+    {
+        try { return ProcessPolicy.IsInside(root, ProcessPolicy.ResolveLinks(directory)); }
+        catch (SymbolicLinkLoopException) { return false; }
     }
 }
 

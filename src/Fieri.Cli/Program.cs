@@ -10,6 +10,19 @@ public static class Program
 {
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
+    // T-FIE-09: the checked-in self-check is the same restore/build/test sequence the acceptance gate
+    // runs. It is kept in code so the command works in any checkout without an examples/ file.
+    const string SelfCheckPlan = """
+        {
+          "evidence": "docs/self-check-evidence.json",
+          "steps": [
+            { "id": "restore", "capability": "Fieri.Process.Run", "arguments": { "command": "dotnet", "argv": ["restore", "Fieri.slnx"] } },
+            { "id": "build", "capability": "Fieri.Process.Run", "arguments": { "command": "dotnet", "argv": ["build", "Fieri.slnx", "-c", "Release"] } },
+            { "id": "test", "capability": "Fieri.Process.Run", "arguments": { "command": "dotnet", "argv": ["test", "Fieri.slnx", "-c", "Release"] } }
+          ]
+        }
+        """;
+
     public static async Task<int> Main(string[] args)
     {
         using var cts = new CancellationTokenSource();
@@ -24,9 +37,18 @@ public static class Program
     // Same as above with an injectable process runner for Fieri.Process.Run (tests may use a fake).
     public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token = default)
     {
+        if (args.Length == 1 && args[0] == "self-check")
+        {
+            try
+            {
+                return await RunTypedAsync("self-check", PlanCodec.Parse(SelfCheckPlan), stdout, stderr, workingDirectory, processes, token);
+            }
+            catch (OperationCanceledException) { return 130; }
+            catch (Exception ex) { await stderr.WriteLineAsync(ex.Message); return 1; }
+        }
         if (args.Length != 2 || args[0] is not ("run" or "analyze"))
         {
-            await stderr.WriteLineAsync("Usage: fieri run plan.json | fieri analyze script.csx");
+            await stderr.WriteLineAsync("Usage: fieri run plan.json | fieri analyze script.csx | fieri self-check");
             return 2;
         }
         try
@@ -57,17 +79,16 @@ public static class Program
 
     // T-FIE-07: typed plans run on the PlanExecutor with only the typed Fieri.Process.Run capability, and
     // produce an evidence manifest (stdout, and the plan's "evidence" path when it declares one).
+    // T-FIE-09: a declared evidence path that is a symbolic link is refused before anything runs.
     static async Task<int> RunTypedAsync(string planPath, Plan plan, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token)
     {
         var root = Path.GetFullPath(workingDirectory);
-        string? evidencePath = null;
         if (plan.Evidence is not null)
         {
-            evidencePath = Path.GetFullPath(Path.Combine(root, plan.Evidence));
-            if (Path.IsPathRooted(plan.Evidence) || !evidencePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ||
-                !evidencePath.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            var check = EvidencePathPolicy.Check(root, plan.Evidence);
+            if (!check.Allowed)
             {
-                await stderr.WriteLineAsync("Plan evidence path must be a relative .json path inside the working directory.");
+                await stderr.WriteLineAsync($"fieri: {check.Error}");
                 return 1;
             }
         }
@@ -81,12 +102,17 @@ public static class Program
         if (commit is null) await stderr.WriteLineAsync("fieri: warning: the current git commit could not be read; evidence commit is null.");
         var manifest = EvidenceManifest.Build(planPath, commit, evidence, registry, plan)
             .ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-        if (evidencePath is not null)
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(evidencePath)!);
-            await File.WriteAllTextAsync(evidencePath, manifest + "\n", CancellationToken.None);
-        }
         await stdout.WriteLineAsync(manifest);
+        if (plan.Evidence is not null)
+        {
+            // The path is checked again at write time; a link planted during the run is refused.
+            var written = await EvidencePathPolicy.WriteAsync(root, plan.Evidence, manifest + "\n", CancellationToken.None);
+            if (!written.Allowed)
+            {
+                await stderr.WriteLineAsync($"fieri: {written.Error}");
+                return 1;
+            }
+        }
         if (evidence.Succeeded) return 0;
         await stderr.WriteLineAsync($"fieri: plan {evidence.Status}: {evidence.Error}");
         return evidence.Status == ExecutionStatus.Cancelled ? 130 : 1;

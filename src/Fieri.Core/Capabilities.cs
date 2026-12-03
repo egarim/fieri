@@ -83,7 +83,18 @@ public sealed class ObjectSchema : IEquatable<ObjectSchema>
 public enum CapabilityEffect { None, Read, Write, Network, Process }
 
 public sealed record CapabilityDescriptor(
-    string Name, ObjectSchema InputSchema, ObjectSchema OutputSchema, CapabilityEffect Effect, bool RequiresAuthorization);
+    string Name, ObjectSchema InputSchema, ObjectSchema OutputSchema, CapabilityEffect Effect, bool RequiresAuthorization,
+    string? Version = null);
+
+/// <summary>
+/// Thrown by a capability handler that ran and reports a failure together with structured output
+/// (for example a test run with failing tests). The executor records the output and the message,
+/// and stops the plan.
+/// </summary>
+public sealed class CapabilityFailureException(JsonElement output, string message) : Exception(message)
+{
+    public JsonElement Output { get; } = output.Clone();
+}
 
 public delegate ValueTask<JsonElement> CapabilityHandler(JsonElement input, CancellationToken cancellationToken);
 
@@ -97,14 +108,14 @@ public sealed class CapabilityRegistry
 
     public CapabilityDescriptor Register(
         string name, ObjectSchema inputSchema, ObjectSchema outputSchema, CapabilityEffect effect,
-        CapabilityHandler handler, bool requiresAuthorization = false)
+        CapabilityHandler handler, bool requiresAuthorization = false, string? version = null)
     {
         if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Capability name must not be empty.", nameof(name));
         ArgumentNullException.ThrowIfNull(inputSchema);
         ArgumentNullException.ThrowIfNull(outputSchema);
         ArgumentNullException.ThrowIfNull(handler);
         if (!Enum.IsDefined(effect)) throw new ArgumentException("Unknown capability effect.", nameof(effect));
-        var descriptor = new CapabilityDescriptor(name, inputSchema, outputSchema, effect, requiresAuthorization);
+        var descriptor = new CapabilityDescriptor(name, inputSchema, outputSchema, effect, requiresAuthorization, version);
         if (!entries.TryAdd(name, new RegisteredCapability(descriptor, handler)))
             throw new ArgumentException($"Capability '{name}' is already registered.", nameof(name));
         return descriptor;
@@ -248,6 +259,12 @@ public sealed class PlanExecutor(CapabilityRegistry registry)
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 return Done(ExecutionStatus.Cancelled, $"Execution was cancelled during step '{step.Id}'.");
+            }
+            catch (CapabilityFailureException failure)
+            {
+                var reported = resolved[i].Descriptor.OutputSchema.Validate(failure.Output) is null ? failure.Output : (JsonElement?)null;
+                results.Add(new(step.Id, step.Capability, input, reported, failure.Message));
+                return Done(ExecutionStatus.StepFailed, $"Step '{step.Id}' ({step.Capability}) failed: {failure.Message}");
             }
             catch (Exception)
             {

@@ -21,10 +21,19 @@ public sealed record ProcessInvocation(string Command, IReadOnlyList<string> Arg
     public bool IsTest => Argv.Count > 0 && Argv[0] == "test";
 }
 
+/// <summary>T-FIE-11: one failing test of a test run: its fully qualified name and its assertion message, capped at <see cref="TrxCounts.MaxMessageLength"/> characters.</summary>
+public sealed record FailingTest(string TestName, string Message);
+
 // T-FIE-10: Output is the tool's full captured output (stdout and stderr lines joined by '\n'),
 // or null when the runner does not capture it. A failed restore or build names its first error
 // line from this output; passing steps keep the same evidence shape as before.
-public sealed record ProcessRunResult(int ExitCode, TestCounts? TestCounts = null, string? Output = null);
+public sealed record ProcessRunResult(int ExitCode, TestCounts? TestCounts = null, IReadOnlyList<FailingTest>? FailingTests = null, string? Output = null)
+{
+    // Keeps the T-FIE-10 positional shape (exit code, counts, captured output) working alongside
+    // the T-FIE-11 shape above; the two features were developed in parallel.
+    public ProcessRunResult(int ExitCode, TestCounts? TestCounts, string? Output)
+        : this(ExitCode, TestCounts, null, Output) { }
+}
 
 /// <summary>Starts one allowed invocation. Tests may substitute a fake; the CLI uses <see cref="ProcessToolRunner"/>.</summary>
 public interface IProcessRunner
@@ -317,7 +326,8 @@ public static class ProcessCapability
     public const string Failed = "failed";
 
     public static readonly ObjectSchema InputSchema = new(new SchemaField("command", SchemaType.String), new SchemaField("argv", SchemaType.Array));
-    // testCount is a number for test runs and null otherwise; tests is {total, passed, failed, skipped} or null.
+    // testCount is a number for test runs and null otherwise; tests is {total, passed, failed, skipped, failingTests} or null.
+    // failingTests (T-FIE-11) lists {testName, message} for every failing test; it is empty when no test failed.
     public static readonly ObjectSchema OutputSchema = new(
         new SchemaField("result", SchemaType.String), new SchemaField("exitCode", SchemaType.Number),
         new SchemaField("testCount", SchemaType.Any), new SchemaField("tests", SchemaType.Any));
@@ -362,7 +372,11 @@ public static class ProcessCapability
                 ["exitCode"] = run.ExitCode,
                 ["testCount"] = invocation.IsTest ? counts!.Total : null,
                 ["tests"] = invocation.IsTest
-                    ? new JsonObject { ["total"] = counts!.Total, ["passed"] = counts.Passed, ["failed"] = counts.Failed, ["skipped"] = counts.Skipped }
+                    ? new JsonObject
+                    {
+                        ["total"] = counts!.Total, ["passed"] = counts.Passed, ["failed"] = counts.Failed, ["skipped"] = counts.Skipped,
+                        ["failingTests"] = FailingTestsJson(run.FailingTests),
+                    }
                     : null,
             };
             var element = JsonSerializer.SerializeToElement(output);
@@ -375,6 +389,14 @@ public static class ProcessCapability
             }
             return element;
         }, version: Version);
+    }
+
+    static JsonArray FailingTestsJson(IReadOnlyList<FailingTest>? failing)
+    {
+        var array = new JsonArray();
+        foreach (var test in failing ?? [])
+            array.Add(new JsonObject { ["testName"] = test.TestName, ["message"] = TrxCounts.Cap(test.Message) });
+        return array;
     }
 }
 
@@ -391,6 +413,53 @@ public static class TrxCounts
         var executed = Read("executed");
         var failed = Read("failed") + Read("error") + Read("timeout") + Read("aborted");
         return new TestCounts(total, Read("passed"), failed, Math.Max(0, total - executed));
+    }
+
+    /// <summary>The longest failure message kept in evidence.</summary>
+    public const int MaxMessageLength = 200;
+
+    static readonly HashSet<string> FailedOutcomes = new(StringComparer.OrdinalIgnoreCase) { "Failed", "Error", "Timeout", "Aborted" };
+
+    /// <summary>
+    /// T-FIE-11: the failing tests of a TRX file. The name is the fully qualified test method name
+    /// (<c>TestMethod/@className</c> + "." + <c>TestMethod/@name</c> of the test definition, falling back to the
+    /// result's <c>testName</c>); the message is <c>ErrorInfo/Message</c>, capped at <see cref="MaxMessageLength"/> characters.
+    /// </summary>
+    public static IReadOnlyList<FailingTest> ParseFailures(string trxXml)
+    {
+        using var reader = XmlReader.Create(new StringReader(trxXml), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+        var document = XDocument.Load(reader);
+        var definitions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var unitTest in document.Descendants().Where(e => e.Name.LocalName == "UnitTest"))
+        {
+            var id = (string?)unitTest.Attribute("id");
+            var method = unitTest.Elements().FirstOrDefault(e => e.Name.LocalName == "TestMethod");
+            var className = (string?)method?.Attribute("className");
+            var name = (string?)method?.Attribute("name");
+            if (id is null || string.IsNullOrEmpty(className) || string.IsNullOrEmpty(name)) continue;
+            // VSTest may append the assembly to className ("Namespace.Class, Assembly"); keep the type name.
+            var comma = className.IndexOf(',', StringComparison.Ordinal);
+            if (comma >= 0) className = className[..comma].Trim();
+            definitions[id] = className + "." + name;
+        }
+        var failures = new List<FailingTest>();
+        foreach (var result in document.Descendants().Where(e => e.Name.LocalName == "UnitTestResult"))
+        {
+            if (!FailedOutcomes.Contains((string?)result.Attribute("outcome") ?? "")) continue;
+            var testId = (string?)result.Attribute("testId");
+            var testName = testId is not null && definitions.TryGetValue(testId, out var qualified) ? qualified : (string?)result.Attribute("testName") ?? "";
+            var message = result.Descendants().FirstOrDefault(e => e.Name.LocalName == "ErrorInfo")
+                ?.Elements().FirstOrDefault(e => e.Name.LocalName == "Message")?.Value ?? "";
+            failures.Add(new FailingTest(testName, Cap(message)));
+        }
+        return failures;
+    }
+
+    /// <summary>Trims the message and caps it at <see cref="MaxMessageLength"/> characters (the last one is "…" when cut).</summary>
+    public static string Cap(string message)
+    {
+        var trimmed = (message ?? "").Trim();
+        return trimmed.Length <= MaxMessageLength ? trimmed : trimmed[..(MaxMessageLength - 1)] + "…";
     }
 
     public static TestCounts Sum(IEnumerable<TestCounts> counts) =>
@@ -450,12 +519,18 @@ public sealed class ProcessToolRunner(TextWriter log) : IProcessRunner
             string captured;
             lock (gate) captured = string.Join('\n', lines);
             TestCounts? counts = null;
+            List<FailingTest>? failing = null;
             if (results is not null)
             {
                 var files = Directory.GetFiles(results, "*.trx", SearchOption.AllDirectories);
-                if (files.Length > 0) counts = TrxCounts.Sum(files.Select(f => TrxCounts.Parse(File.ReadAllText(f))));
+                if (files.Length > 0)
+                {
+                    var texts = files.Select(File.ReadAllText).ToArray();
+                    counts = TrxCounts.Sum(texts.Select(TrxCounts.Parse));
+                    failing = texts.SelectMany(TrxCounts.ParseFailures).ToList();
+                }
             }
-            return new ProcessRunResult(process.ExitCode, counts, captured);
+            return new ProcessRunResult(process.ExitCode, counts, failing, captured);
         }
         finally
         {

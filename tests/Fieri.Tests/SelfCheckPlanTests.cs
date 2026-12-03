@@ -276,28 +276,34 @@ public sealed class SelfCheckPlanTests : IDisposable
         Assert.Equal(detached, GitCommit.TryRead(work.FullName));
     }
 
-    // AC4: a real `dotnet test` through Fieri.Process.Run on a fixture project whose tests fail.
-    // The fixture (tests/Fixtures/FailingTests) is not in Fieri.slnx; it is copied to the temporary directory.
-    [Fact]
-    public async Task FailingTest_NamesStep_AndExitsNonzero()
+    // Copies the planted failing fixture (tests/Fixtures/FailingTests, not in Fieri.slnx) to the temporary
+    // directory and runs `dotnet test` on it for real through a Fieri plan and Fieri.Process.Run.
+    async Task<(int Exit, string Log)> RunFailingFixture(string stepId)
     {
         var fixture = Path.Combine(RepoRoot(), "tests", "Fixtures", "FailingTests");
         var target = Path.Combine(work.FullName, "fixture");
         Directory.CreateDirectory(target);
         foreach (var file in Directory.GetFiles(fixture).Where(f => f.EndsWith(".cs", StringComparison.Ordinal) || f.EndsWith(".csproj", StringComparison.Ordinal)))
-            File.Copy(file, Path.Combine(target, Path.GetFileName(file)));
-        const string failingStep = "fixture-tests";
+            File.Copy(file, Path.Combine(target, Path.GetFileName(file)), overwrite: true);
         var plan = WritePlan(new
         {
             evidence = EvidenceFile,
-            steps = new[] { ProcessStep(failingStep, "test", "fixture/FailingTests.csproj", "-c", "Release") },
+            steps = new[] { ProcessStep(stepId, "test", "fixture/FailingTests.csproj", "-c", "Release") },
         });
-
         var log = new StringWriter();
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
         var exit = await Program.RunAsync(["run", plan], new StringWriter(), log, work.FullName, new ProcessToolRunner(log), timeout.Token);
+        return (exit, log.ToString());
+    }
 
-        Assert.True(exit != 0, log.ToString());
+    // AC4: a real `dotnet test` through Fieri.Process.Run on a fixture project whose tests fail.
+    [Fact]
+    public async Task FailingTest_NamesStep_AndExitsNonzero()
+    {
+        const string failingStep = "fixture-tests";
+        var (exit, log) = await RunFailingFixture(failingStep);
+
+        Assert.True(exit != 0, log);
         Assert.NotEqual(130, exit);
         var manifest = Manifest();
         var step = StepNamed(manifest, failingStep);
@@ -305,6 +311,95 @@ public sealed class SelfCheckPlanTests : IDisposable
         Assert.NotEqual(0, step.GetProperty("exitCode").GetInt32());
         Assert.Equal(2, step.GetProperty("testCount").GetInt32());
         Assert.Equal(1, step.GetProperty("tests").GetProperty("failed").GetInt32());
-        Assert.Contains("fieri: plan StepFailed: Step 'fixture-tests'", log.ToString());
+        Assert.Contains("fieri: plan StepFailed: Step 'fixture-tests'", log);
+    }
+
+    // T-FIE-11 AC1/AC2/AC3/AC5: the self-check executor runs the planted failing fixture for real; the failed
+    // test step's evidence names the failing test by its fully qualified name with a non-empty assertion message
+    // capped at 200 characters, and the counts stay consistent with the list.
+    [Fact]
+    public async Task FailingFixture_EvidenceNamesFailingTest_WithCappedMessage()
+    {
+        const string failingStep = "fixture-tests";
+        var (exit, log) = await RunFailingFixture(failingStep);
+        Assert.True(exit != 0, log);
+        Assert.NotEqual(130, exit);
+
+        var step = StepNamed(Manifest(), failingStep);
+        Assert.Equal("failed", step.GetProperty("result").GetString());
+        var tests = step.GetProperty("tests");
+        var failing = tests.GetProperty("failingTests").EnumerateArray().ToArray();
+        var entry = Assert.Single(failing);
+        Assert.Equal("FixtureTests.FailsOnPurpose", entry.GetProperty("testName").GetString());
+        var message = entry.GetProperty("message").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(message));
+        Assert.Contains("This fixture test fails on purpose.", message);
+        Assert.True(message!.Length <= 200, message);
+
+        var (total, passed, failed) = (tests.GetProperty("total").GetInt32(), tests.GetProperty("passed").GetInt32(), tests.GetProperty("failed").GetInt32());
+        Assert.Equal(2, total);
+        Assert.Equal(1, passed);
+        Assert.Equal(total, passed + failed);
+        Assert.Equal(failed, failing.Length);
+    }
+
+    // T-FIE-11 AC4: a passing test step reports failed = 0 and an empty failingTests array.
+    [Fact]
+    public async Task PassingTestStep_HasNoFailingTests()
+    {
+        var (exit, _, stderr) = await Run(Passing());
+        Assert.True(exit == 0, stderr);
+        var tests = StepNamed(Manifest(), "test").GetProperty("tests");
+        Assert.Equal(0, tests.GetProperty("failed").GetInt32());
+        Assert.Equal(40, tests.GetProperty("total").GetInt32());
+        Assert.Equal(40, tests.GetProperty("passed").GetInt32());
+        Assert.Empty(tests.GetProperty("failingTests").EnumerateArray());
+    }
+
+    // T-FIE-11: failing tests reported by the runner reach the evidence; long messages are capped at 200 characters.
+    [Fact]
+    public async Task FailingTestsFromRunner_AreInEvidence_WithCappedMessages()
+    {
+        var longMessage = new string('x', 500);
+        var runner = new FakeRunner(i => i.IsTest
+            ? new(1, new TestCounts(3, 1, 2, 0), [new FailingTest("Ns.C.A", "short"), new FailingTest("Ns.C.B", longMessage)])
+            : new(0));
+        var (exit, _, _) = await Run(runner);
+        Assert.Equal(1, exit);
+        var tests = StepNamed(Manifest(), "test").GetProperty("tests");
+        var failing = tests.GetProperty("failingTests").EnumerateArray().ToArray();
+        Assert.Equal(["Ns.C.A", "Ns.C.B"], failing.Select(f => f.GetProperty("testName").GetString()!).ToArray());
+        Assert.Equal("short", failing[0].GetProperty("message").GetString());
+        Assert.Equal(200, failing[1].GetProperty("message").GetString()!.Length);
+        Assert.Equal(tests.GetProperty("failed").GetInt32(), failing.Length);
+    }
+
+    // T-FIE-11: TRX parsing reads the fully qualified name from the test definition and caps the message.
+    [Fact]
+    public void TrxFailures_AreParsed()
+    {
+        var longMessage = new string('m', 300);
+        var trx = $"""
+            <TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+              <Results>
+                <UnitTestResult testId="1" testName="Fails" outcome="Failed"><Output><ErrorInfo><Message>  Boom.  </Message><StackTrace>at X</StackTrace></ErrorInfo></Output></UnitTestResult>
+                <UnitTestResult testId="2" testName="Passes" outcome="Passed" />
+                <UnitTestResult testId="3" testName="Long" outcome="Error"><Output><ErrorInfo><Message>{longMessage}</Message></ErrorInfo></Output></UnitTestResult>
+                <UnitTestResult testId="9" testName="Orphan.Name" outcome="Failed" />
+              </Results>
+              <TestDefinitions>
+                <UnitTest id="1" name="Fails"><TestMethod className="My.Ns.Tests" name="Fails" /></UnitTest>
+                <UnitTest id="2" name="Passes"><TestMethod className="My.Ns.Tests" name="Passes" /></UnitTest>
+                <UnitTest id="3" name="Long"><TestMethod className="My.Ns.Other, My.Assembly" name="Long" /></UnitTest>
+              </TestDefinitions>
+              <ResultSummary outcome="Failed"><Counters total="4" executed="4" passed="1" failed="2" error="1" /></ResultSummary>
+            </TestRun>
+            """;
+        var failures = TrxCounts.ParseFailures(trx);
+        Assert.Equal(["My.Ns.Tests.Fails", "My.Ns.Other.Long", "Orphan.Name"], failures.Select(f => f.TestName).ToArray());
+        Assert.Equal("Boom.", failures[0].Message);
+        Assert.Equal(TrxCounts.MaxMessageLength, failures[1].Message.Length);
+        Assert.Equal("", failures[2].Message);
+        Assert.Equal(TrxCounts.Parse(trx).Failed, failures.Count);
     }
 }

@@ -36,6 +36,33 @@ public sealed class ObjectSchema : IEquatable<ObjectSchema>
 
     public static ObjectSchema Empty { get; } = new();
 
+    /// <summary>
+    /// Parses a declared schema of the form <c>{"field": "string" | "number" | "boolean" | "object" | "array" | "any"}</c>.
+    /// Throws <see cref="ArgumentException"/> when the declaration is malformed.
+    /// </summary>
+    public static ObjectSchema Parse(JsonElement declaration)
+    {
+        if (declaration.ValueKind != JsonValueKind.Object) throw new ArgumentException("A schema declaration must be a JSON object.");
+        var parsed = new List<SchemaField>();
+        foreach (var property in declaration.EnumerateObject())
+        {
+            if (property.Value.ValueKind != JsonValueKind.String)
+                throw new ArgumentException($"Schema type of field '{property.Name}' must be a string.");
+            var type = property.Value.GetString() switch
+            {
+                "string" => SchemaType.String,
+                "number" => SchemaType.Number,
+                "boolean" => SchemaType.Boolean,
+                "object" => SchemaType.Object,
+                "array" => SchemaType.Array,
+                "any" => SchemaType.Any,
+                var other => throw new ArgumentException($"Unknown schema type '{other}' for field '{property.Name}'."),
+            };
+            parsed.Add(new SchemaField(property.Name, type));
+        }
+        return new ObjectSchema(parsed.ToArray());
+    }
+
     /// <summary>Fields in ordinal name order.</summary>
     public IReadOnlyList<SchemaField> Fields => fields.Select(f => new SchemaField(f.Key, f.Value)).ToArray();
 
@@ -170,6 +197,9 @@ public static class PlanFingerprint
                     WriteCanonical(writer, step.Arguments);
                     writer.WriteString("capability", step.Capability);
                     writer.WriteString("id", step.Id);
+                    // Declared schemas are part of the plan only when present, so older plans keep their fingerprint.
+                    if (step.Inputs is { } inputs) { writer.WritePropertyName("inputs"); WriteCanonical(writer, inputs); }
+                    if (step.Outputs is { } outputs) { writer.WritePropertyName("outputs"); WriteCanonical(writer, outputs); }
                 }
                 writer.WriteEndObject();
             }
@@ -241,6 +271,8 @@ public sealed class PlanExecutor(CapabilityRegistry registry)
                 return Done(ExecutionStatus.UnknownCapability, $"Step '{step.Id}' uses unknown capability '{step.Capability}'.");
             if (capability.Descriptor.RequiresAuthorization && !grants.Contains(step.Capability))
                 return Done(ExecutionStatus.UnauthorizedCapability, $"Step '{step.Id}' uses capability '{step.Capability}' without an authorization grant.");
+            if (DeclaredSchemaMismatch(step, capability.Descriptor) is { } schemaError)
+                return Done(ExecutionStatus.InvalidPlan, $"Step '{step.Id}' declares schemas that do not match '{step.Capability}': {schemaError}");
             if (capability.Descriptor.InputSchema.Validate(step.Arguments) is { } inputError)
                 return Done(ExecutionStatus.InvalidInput, $"Step '{step.Id}' input does not match the schema of '{step.Capability}': {inputError}");
             resolved[i] = capability;
@@ -279,5 +311,19 @@ public sealed class PlanExecutor(CapabilityRegistry registry)
             results.Add(new(step.Id, step.Capability, input, output, null));
         }
         return Done(ExecutionStatus.Completed, null);
+    }
+
+    // A step may declare its input and output schemas; when it does they must equal the registered ones.
+    private static string? DeclaredSchemaMismatch(Step step, CapabilityDescriptor descriptor)
+    {
+        foreach (var (label, declared, actual) in new[] { ("inputs", step.Inputs, descriptor.InputSchema), ("outputs", step.Outputs, descriptor.OutputSchema) })
+        {
+            if (declared is not { } value || value.ValueKind == JsonValueKind.Null) continue;
+            ObjectSchema parsed;
+            try { parsed = ObjectSchema.Parse(value); }
+            catch (ArgumentException ex) { return $"{label}: {ex.Message}"; }
+            if (!parsed.Equals(actual)) return $"{label} declared {parsed} but the capability has {actual}.";
+        }
+        return null;
     }
 }

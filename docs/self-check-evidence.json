@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
-  "plan": "self-check",
-  "commit": "f9facd84a883aa41c1f98329203a16ec45210527",
+  "plan": "examples/self-check.json",
+  "commit": "fdd3285d571db12c8e0332fc910a3ea251c96ae1",
   "planHash": "5ea279ee5f426e8816aafe33f2bcf8780bef01d0522a5d33ee1d91de1fe49e89",
   "status": "Completed",
   "succeeded": true,
@@ -62,10 +62,10 @@
       ],
       "result": "passed",
       "exitCode": 0,
-      "testCount": 63,
+      "testCount": 96,
       "tests": {
-        "total": 63,
-        "passed": 63,
+        "total": 96,
+        "passed": 96,
         "failed": 0,
         "skipped": 0
       },

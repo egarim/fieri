@@ -157,3 +157,13 @@ State: implemented and tested. Code in `src/Fieri.Core/SelfCheck.cs` (`EvidenceM
 - The same tests pin the schema's structural shape (structural keywords only, object keys sorted ordinally) with SHA-256 for version `1.0`. Changing the shape while leaving the version and the pinned hash unchanged makes `SchemaShape_IsPinnedToItsVersion` fail; `ChangingStructuralShape_ChangesThePinnedHash` demonstrates the same mechanism on a mutated copy.
 - Out of scope and unchanged: runtime execution, capability checks, Roslyn diagnostics and security boundaries.
 - Evidence (.NET SDK 10.0.404, Linux, base commit 727e3fd): `dotnet build Fieri.slnx -c Release` 0 warnings, 0 errors; `dotnet test Fieri.slnx -c Release` Passed: 110, Failed: 0, Skipped: 0, Total: 110; `dotnet run --project src/Fieri.Cli -- run examples/echo.json` exited 0 and printed `"schemaVersion": "1.0"` with one step.
+
+## Performance evidence: fieri bench (T-FIE-16)
+
+State: tested and benchmarked (one recorded run). Code in `src/Fieri.Cli/Bench.cs` and `src/Fieri.Cli/Program.cs`; tests in `tests/Fieri.Tests/BenchTests.cs` (11 test cases); details and the recorded run in `docs/PERFORMANCE.md`.
+
+- Usage: `fieri bench [--warmup N] [--repeat N]` (defaults 1 and 5; `--repeat` at least 1, `--warmup` at least 0). `--help` prints both options with their defaults and exits 0. Bad arguments exit 2 and run nothing.
+- Three fixed cases, in this order: `echo-10` (10-step `echo` plan through `PlanExecutor`), `self-check` (the built-in self-check plan through `PlanExecutor` and `Fieri.Process.Run`, with no evidence file written) and `direct-echo-10` (10 direct `echo` processes, not through Fieri). Output on stdout: JSON with `commit`, `sdk`, `os`, `arch`, `machine` and `cases`; each case has `name`, `steps`, `warmup`, `repeat`, `medianMs`, `p95Ms` (nearest rank) and `samplesMs`. A failing run exits 1 without JSON.
+- Unchanged: executor semantics, the capability registry, the process allow-list (the direct echo processes are spawned by the bench itself, not through `Fieri.Process.Run`), and `fieri run` output and its evidence schema. No new dependency.
+- In tests the self-check case uses a fake process runner, so `dotnet test` never starts itself. `echo-10` and `direct-echo-10` run for real.
+- Evidence (.NET SDK 10.0.115, Linux WSL2 arm64): `dotnet build Fieri.slnx -c Release` 0 warnings, 0 errors; `dotnet test Fieri.slnx -c Release` Passed: 150, Failed: 0, Skipped: 0, Total: 150; `dotnet run --project src/Fieri.Cli -- bench --warmup 1 --repeat 1` exited 0 with the three cases; `bench --help` exited 0. The recorded default run (commit 28f49aa) is in `docs/PERFORMANCE.md`.

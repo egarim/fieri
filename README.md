@@ -1,22 +1,114 @@
 # Fieri
 
-**From intention to actuality.**
+An agent hands Fieri a plan of steps instead of running shell commands; Fieri checks every step against what it may do before anything runs, runs it, and returns evidence.
 
-Fieri is an early research runtime for turning structured intentions into analyzable, executable and eventually independently verifiable programs. It is designed to sit underneath AI agents and is independent of any particular LLM, terminal or agent framework.
+**From intention to actuality.** Fieri is an early research runtime for turning structured intentions into analyzable, executable and eventually independently verifiable programs. It is designed to sit underneath AI agents and is independent of any particular LLM, terminal or agent framework.
 
-Conceived and led by Jose Manuel Ojeda (Joche Ojeda), [egarim](https://github.com/egarim). Contributions made with AI assistance must be accurately attributed.
+Created by Jose Manuel Ojeda (Joche Ojeda), [egarim](https://github.com/egarim), creator and principal architect. Contributions made with AI assistance must be accurately attributed.
 
-## What exists today
+## Why
 
-The current repository is a working prototype, not a production runtime:
+An agent that runs shell commands directly has already acted by the time anyone sees what it intended: the command is the plan, and the only record is whatever the shell happened to print. Fieri turns that around. The agent writes down a plan of steps, naming each capability and its arguments. Fieri validates the whole plan and authorizes every step against the capabilities and effects it is allowed to use *before* the first step runs. Only then does it execute the steps, in order, and return structured evidence of what happened: what ran, what did not, exit codes, and errors.
+
+The result is a small, deterministic seam between an agent's intention and the machine: bounded input, explicit permission, and a record that other tools can check. This is a prototype, not a production runtime.
+
+## A worked example
+
+The plan is [`examples/echo.json`](examples/echo.json):
+
+```json
+{"steps":[{"id":"one","capability":"echo","arguments":{"message":"From intention to actuality"}}]}
+```
+
+From the repository root, run:
+
+```sh
+dotnet run --project src/Fieri.Cli -- run examples/echo.json
+```
+
+The command exits `0`. This is the output of a real run, not an illustration:
+
+```json
+{
+  "schemaVersion": "1.0",
+  "executor": "Fieri.Core.PlanExecutor",
+  "plan": "examples/echo.json",
+  "commit": "52851f41ba20c8eb88f33989f41b676eb013d072",
+  "planHash": "8e69420e98a7d0c7d07907f8ec64e70b12b2dd227f39e9f1cf6f633acb85276a",
+  "status": "Completed",
+  "succeeded": true,
+  "error": null,
+  "capabilities": [
+    {
+      "name": "echo",
+      "version": null,
+      "effect": "none",
+      "inputSchema": {
+        "message": "string"
+      },
+      "outputSchema": {
+        "message": "string"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "name": "one",
+      "capability": "echo",
+      "command": null,
+      "argv": null,
+      "result": "passed",
+      "exitCode": null,
+      "error": null
+    }
+  ]
+}
+```
+
+The manifest is printed to stdout and is the same shape recorded in [`docs/run-evidence.json`](docs/run-evidence.json) and described by [`docs/evidence-schema.json`](docs/evidence-schema.json). The `planHash` is the fingerprint of the plan that ran, so a reader can tell whether the evidence belongs to the plan in front of them.
+
+## A refused plan
+
+[`examples/deny-effects.json`](examples/deny-effects.json) declares three steps: a harmless greeting, a step that writes `../outside.txt`, and a step that asks for the network. Fieri checks the whole plan before anything executes, so the later violations stop the first step from running too. The command exits `1` and prints:
+
+```text
+fieri: Refused: step 'escape' (echo) writes '../outside.txt' outside its allowed root '/Users/joche/vivarium-code/vivarium-nuvos/fieri/examples/out'.
+```
+
+No step ran — not even `greet`, the first one. A plan with an unknown capability is refused the same way, before execution, with a nonzero exit code.
+
+## What works today, and what does not
+
+What works today:
 
 - JSON plans are parsed with bounded depth and step count, fingerprinted, and checked for duplicate or missing IDs.
 - Registered capabilities are authorized before any step runs; unknown or denied capabilities fail closed.
 - Execution supports cooperative cancellation, stops after a failed capability, and returns structured evidence.
 - The CLI can run the trusted `echo` example and compile-check a C# script with Roslyn diagnostics. The script is never executed.
 - A preliminary postcondition API, candidate-memory contract, identity optimizer and deliberately disabled script-worker boundary exist as extension points.
+- A self-check plan runs restore, build and test through the same checked executor (see below).
 
-The current implementation does not provide an OS sandbox, arbitrary C# execution, durable approved memory, MCP integration, independent reviewer authentication or performance evidence. Static analysis and `AssemblyLoadContext` are not security boundaries.
+What is not provided today:
+
+- OS sandboxing of any kind.
+- Arbitrary C# execution. Plans are not compiled or run as C#, and the script worker is disabled.
+- Durable approved memory. The memory contract is candidate-only.
+- MCP integration. There are no MCP adapters yet.
+- Independent reviewer authentication or performance evidence.
+
+Static analysis and `AssemblyLoadContext` are not security boundaries. Roslyn diagnostics, analyzers and loading assemblies into the current process can inform a decision, but they do not isolate untrusted code; treat them as analysis, never as containment.
+
+## Self-check
+
+[`examples/self-check.json`](examples/self-check.json) is a plan whose steps are the repository's own gate: `restore`, `build` and `test`, all through the typed `Fieri.Process.Run` capability. From the repository root, run:
+
+```sh
+dotnet run --project src/Fieri.Cli -- run examples/self-check.json
+```
+
+The capability is allow-listed: only `dotnet` with the verbs `restore`, `build` and `test` and a bounded set of arguments, with no shell. The plan stops at the first failing step and exits `1`. On success or failure it prints its evidence manifest and writes the same manifest to [`docs/self-check-evidence.json`](docs/self-check-evidence.json), recording the plan, the commit at run time, the plan hash, each step's result and exit code, and — for the test step — the exact test counts.
+
+The factory uses this plan as a self-check gate. A task is finished only when `dotnet build Fieri.slnx -c Release`, `dotnet test Fieri.slnx -c Release` and `dotnet run --project src/Fieri.Cli -- run examples/echo.json` pass, and the self-check runs the first two of those (plus restore) under the same authorization and evidence path. The evidence file lets the next reader see what actually ran and what it returned instead of taking a claim on trust. It records a result; it does not approve it. Independent verification remains a separate step, and no improvement is allowed to approve itself.
 
 ## Quick start
 
@@ -45,4 +137,4 @@ Which platforms have really run restore, build and test is recorded in the [veri
 
 ## Licensing
 
-The public repository is AGPL-3.0-only under [LICENSE](LICENSE). Separate commercial licensing is intended, subject to confirmed rights ownership and contributor agreements. The intended IP owner is the founder's Delaware LLC; the exact legal name and chain of title remain to be confirmed. External code contributions must not be merged until an appropriate contributor agreement is approved.
+Fieri is created and led by Jose Manuel Ojeda (Joche Ojeda), [egarim](https://github.com/egarim), as creator and principal architect. AI-assisted contributions are attributed as such. The public repository is AGPL-3.0-only under [LICENSE](LICENSE). Separate commercial licensing is intended, subject to confirmed rights ownership and contributor agreements. The intended IP owner is the founder's Delaware LLC; the exact legal name and chain of title remain to be confirmed. External code contributions must not be merged until an appropriate contributor agreement is approved.

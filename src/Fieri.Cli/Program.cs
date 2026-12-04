@@ -47,10 +47,29 @@ public static class Program
             catch (OperationCanceledException) { return 130; }
             catch (Exception ex) { await stderr.WriteLineAsync(ex.Message); return 1; }
         }
-        if (args.Length != 2 || args[0] is not ("run" or "analyze"))
+        // T-FIE-12: "run" alone accepts "--policy <file>", before or after the plan path.
+        string? policyPath = null;
+        if (args.Length == 4 && args[0] == "run")
         {
-            await stderr.WriteLineAsync("Usage: fieri run plan.json | fieri analyze script.csx | fieri self-check");
+            if (args[1] == "--policy" && args[2] != "--policy" && args[3] != "--policy") { policyPath = args[2]; args = ["run", args[3]]; }
+            else if (args[2] == "--policy" && args[1] != "--policy" && args[3] != "--policy") { policyPath = args[3]; args = ["run", args[1]]; }
+        }
+        if (args.Length != 2 || args[0] is not ("run" or "analyze") || args[1] == "--policy")
+        {
+            await stderr.WriteLineAsync("Usage: fieri run [--policy policy.json] plan.json | fieri analyze script.csx | fieri self-check");
             return 2;
+        }
+        RunPolicy? policy = null;
+        if (policyPath is not null)
+        {
+            // Loaded and validated before the plan is read; a bad policy runs nothing.
+            try { policy = await RunPolicy.LoadAsync(Path.Combine(workingDirectory, policyPath), token); }
+            catch (OperationCanceledException) { return 130; }
+            catch (RunPolicyException ex)
+            {
+                await stderr.WriteLineAsync($"fieri: --policy '{policyPath}': {ex.Error}");
+                return 1;
+            }
         }
         try
         {
@@ -67,7 +86,7 @@ public static class Program
             var blocking = new AnalysisPipeline([new DuplicateIdAnalyzer()]).Analyze(plan);
             if (blocking.Any(f => f.Blocking)) { await stdout.WriteLineAsync(JsonSerializer.Serialize(blocking, Json)); return 1; }
             // T-FIE-08: every plan, echo included, runs on the registry-backed PlanExecutor.
-            return await RunTypedAsync(args[1], plan, stdout, stderr, workingDirectory, processes, token);
+            return await RunTypedAsync(args[1], plan, stdout, stderr, workingDirectory, processes, token, policy);
         }
         catch (OperationCanceledException) { return 130; }
         catch (Exception ex) { await stderr.WriteLineAsync(ex.Message); return 1; }
@@ -76,7 +95,7 @@ public static class Program
     // T-FIE-07: typed plans run on the PlanExecutor with only the typed Fieri.Process.Run capability, and
     // produce an evidence manifest (stdout, and the plan's "evidence" path when it declares one).
     // T-FIE-09: a declared evidence path that is a symbolic link is refused before anything runs.
-    static async Task<int> RunTypedAsync(string planPath, Plan plan, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token)
+    static async Task<int> RunTypedAsync(string planPath, Plan plan, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token, RunPolicy? policy = null)
     {
         var root = Path.GetFullPath(workingDirectory);
         if (plan.Evidence is not null)
@@ -97,11 +116,22 @@ public static class Program
         var rights = new EffectRights(
             plan.Rights?.WriteRoot is { } writeRoot ? Path.GetFullPath(Path.Combine(planFolder, writeRoot)) : planFolder,
             plan.Rights?.Network ?? false);
+        // T-FIE-12: the caller's policy is checked for the whole plan first, so its refusal is the one reported.
+        var refused = policy?.FirstViolation(plan, registry, rights.WriteRoot);
+        // The evidence file the plan asks for is a write too: it must be under a policy write root.
+        if (refused is null && policy is not null && plan.Evidence is not null &&
+            !policy.WriteRoots.Any(r => EffectRights.IsInside(r, Path.GetFullPath(Path.Combine(root, plan.Evidence)))))
+            refused = $"the plan's evidence path '{plan.Evidence}' is not under any --policy write root [{string.Join(", ", policy.WriteRoots)}].";
+        if (refused is not null)
+        {
+            await stderr.WriteLineAsync($"fieri: Refused by --policy: {refused}");
+            return 1;
+        }
         // The process allow-list is checked for the whole plan before any step starts.
         var evidence = ProcessCapability.Preflight(plan, root) is { } rejected
             ? new ExecutionEvidence(PlanFingerprint.Compute(plan), [], ExecutionStatus.InvalidInput, rejected)
-            : await new PlanExecutor(registry).ExecuteAsync(plan, null, rights, token);
-        if (evidence.Status == ExecutionStatus.EffectDenied)
+            : await new PlanExecutor(registry).ExecuteAsync(plan, null, rights, policy, token);
+        if (evidence.Status is ExecutionStatus.EffectDenied or ExecutionStatus.PolicyDenied)
         {
             // Refused before any step ran: a diagnostic and no step evidence.
             await stderr.WriteLineAsync($"fieri: {evidence.Error}");

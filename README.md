@@ -88,13 +88,14 @@ What works today:
 - A preliminary postcondition API, candidate-memory contract, identity optimizer and deliberately disabled script-worker boundary exist as extension points.
 - A self-check plan runs restore, build and test through the same checked executor (see below).
 - An optional MCP stdio server (`src/Fieri.Mcp`) exposes `analyze`, `validate_plan` and `run_plan` over JSON-RPC 2.0, limited by the `--policy` given at startup (see below).
+- `fieri skill add|approve|revoke|list` keeps durable approved memory in an append-only file. A candidate plan is approved only by a fieri review signed by a key different from the run's key. Revocation is by fingerprint, and reuse is checked against the approved plan hash and the current policy (see below).
 - `fieri bench` times three fixed cases (a 10-step echo plan, the self-check plan, and 10 direct `echo` processes) and prints JSON with the median and p95 in ms and the commit, SDK, OS, architecture and machine. See [performance](docs/PERFORMANCE.md). It measures only those cases.
 
 What is not provided today:
 
 - OS sandboxing of any kind.
 - Arbitrary C# execution. Plans are not compiled or run as C#, and the script worker is disabled.
-- Durable approved memory. The memory contract is candidate-only.
+- A trust anchor for approved memory. The skill store (below) requires that a review signed by a key other than the run's key approves a candidate, but it does not know whose keys those are.
 - A trusted reviewer registry or key distribution. `fieri review` can sign a review with a different key, but deciding whose key to trust is outside the runtime. Key generation and distribution are not provided.
 - Independent reviewer authentication, or performance evidence beyond the executor-overhead bench below.
 
@@ -129,6 +130,23 @@ fieri review evidence.json --key reviewer.key
 Keys are Ed25519 private key files with Unix mode **600** (owner read and write only). A file with looser permissions is refused with a diagnostic that names mode 600, and the plan does not run for `run --sign`. The file may hold a base64 32-byte seed, 64 hex characters, or a PKCS#8 Ed25519 key in PEM or DER form. Fieri never generates or distributes keys and never prints private key material. Signing and verification use only .NET built-in cryptography and implement Ed25519 as specified by RFC 8032.
 
 Signed evidence is evidence of integrity, not of identity: verification trusts the public key embedded in the file, and `fieri` has no key registry or trust anchor. A review says a second key signed the evidence identity; it is not authentication of a person and it does not approve the run. The full contract, including canonicalization and the review file shape, is in [signed evidence](docs/SIGNED-EVIDENCE.md).
+
+## Durable approved memory
+
+A candidate plan can be stored and later approved, revoked and reused through an append-only skill store:
+
+```sh
+fieri skill add examples/echo.json --fingerprint fp-1 --store skills.jsonl
+fieri skill approve fp-1 --evidence evidence.json --review evidence.review.json --store skills.jsonl
+fieri skill revoke fp-1 --store skills.jsonl
+fieri skill list --store skills.jsonl
+```
+
+- A new candidate is `Pending`. `approve` needs the run's signed evidence for that exact plan and a `fieri review` of that evidence. If the review is signed by the same key that signed the run, the command refuses it as `self-approval refused` and the entry stays `Pending`. When approval succeeds, the store records both the run key and the approving key.
+- The store only appends. `revoke` adds a `Revoked` record, and nothing is ever rewritten or deleted. Every read checks each approval's signatures again, so an approval line written by hand that has no valid review makes the store invalid.
+- Before a stored skill is reused, `FileSkillStore.CanReuse` must return `true`. It does so only for an `Approved` entry whose plan hash matches the plan being reused exactly and whose steps are all still allowed by the current `--policy`. A revoked entry, a different plan, or a narrowed policy returns `false`.
+
+The store proves that two different keys took part, not who holds them. The full contract is in [skill store](docs/SKILL-STORE.md).
 
 ## MCP server (optional)
 
@@ -173,6 +191,7 @@ Which platforms have really run restore, build and test is recorded in the [veri
 - [Roadmap](docs/ROADMAP.md) — staged work with release gates.
 - [Factory handover](docs/FACTORY.md) — implementation order, acceptance gates and the handover prompt.
 - [Signed evidence](docs/SIGNED-EVIDENCE.md) — the signed evidence and independent review contract.
+- [Skill store](docs/SKILL-STORE.md) — durable approved memory: cross-key approval, revocation and the reuse replay check.
 - [Implementation status](docs/IMPLEMENTATION-STATUS.md) — reproducible build, test and CLI records.
 - [Verification matrix](docs/VERIFICATION-MATRIX.md) — which platforms have run restore, build and test.
 - [Performance](docs/PERFORMANCE.md) — what `fieri bench` measures, one real run, and what it does not show.

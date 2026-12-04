@@ -145,6 +145,7 @@ State: tested. Code in `src/Fieri.Core/Policy.cs` (`RunPolicy`, `RunPolicyExcept
 - Limits: this is a plan-execution check on what steps declare, not an OS sandbox (R-SEC1 unchanged). Write-root checks are lexical (no link resolution). `Fieri.Process.Run` is governed by `allowedCapabilities` and its own allow-list, not by the write roots. The manifest does not record which policy was used.
 - Evidence (.NET SDK 10.0.115, Linux WSL2 arm64, base 727e3fd): `dotnet build Fieri.slnx -c Release` 0 warnings, 0 errors; `dotnet test Fieri.slnx -c Release` Passed: 131, Failed: 0, Skipped: 0, Total: 131.
 - Evidence after merging main 52851f4 (T-FIE-13) (.NET SDK 10.0.115, Linux WSL2): `dotnet build Fieri.slnx -c Release` 0 warnings, 0 errors; `dotnet test Fieri.slnx -c Release` Passed: 139, Failed: 0, Skipped: 0, Total: 139.
+- Evidence after merging origin/main 5c47d03 (T-FIE-14, README only) (.NET SDK 10.0.404, Linux aarch64): `bash scripts/verify.sh` — restore, `dotnet build Fieri.slnx -c Release` 0 warnings, 0 errors; `dotnet test Fieri.slnx -c Release` Passed: 139, Failed: 0, Skipped: 0, Total: 139.
 
 ## Evidence schema (T-FIE-13)
 

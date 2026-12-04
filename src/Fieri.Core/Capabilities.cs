@@ -169,7 +169,7 @@ public sealed class CapabilityRegistry
         entries.Values.Select(e => e.Descriptor).OrderBy(d => d.Name, StringComparer.Ordinal).ToArray();
 }
 
-public enum ExecutionStatus { Completed, UnknownCapability, UnauthorizedCapability, InvalidPlan, InvalidInput, StepFailed, Cancelled, EffectDenied }
+public enum ExecutionStatus { Completed, UnknownCapability, UnauthorizedCapability, InvalidPlan, InvalidInput, StepFailed, Cancelled, EffectDenied, PolicyDenied }
 
 public sealed record StepResult(
     string StepId, string Capability, JsonElement Input, JsonElement? Output, string? Error,
@@ -270,8 +270,18 @@ public sealed class PlanExecutor(CapabilityRegistry registry)
     /// write must resolve inside <see cref="EffectRights.WriteRoot"/>; a Write capability must declare its writes.
     /// A violation returns <see cref="ExecutionStatus.EffectDenied"/> with no step run. Null rights skip these checks.
     /// </summary>
+    public Task<ExecutionEvidence> ExecuteAsync(
+        Plan plan, IReadOnlySet<string>? authorizationGrants, EffectRights? rights, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(plan, authorizationGrants, rights, null, cancellationToken);
+
+    /// <summary>
+    /// T-FIE-12: with a caller <paramref name="policy"/>, every step is also checked against it in preflight, before
+    /// the plan's own rights: a capability not in the policy, a network use the policy disables, or a declared write
+    /// outside every policy write root returns <see cref="ExecutionStatus.PolicyDenied"/> with no step run.
+    /// The plan's rights can only narrow the policy, never widen it. Null policy skips these checks.
+    /// </summary>
     public async Task<ExecutionEvidence> ExecuteAsync(
-        Plan plan, IReadOnlySet<string>? authorizationGrants, EffectRights? rights, CancellationToken cancellationToken = default)
+        Plan plan, IReadOnlySet<string>? authorizationGrants, EffectRights? rights, RunPolicy? policy, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(plan);
         var fingerprint = PlanFingerprint.Compute(plan);
@@ -290,6 +300,8 @@ public sealed class PlanExecutor(CapabilityRegistry registry)
             var step = steps[i];
             if (step is null || string.IsNullOrWhiteSpace(step.Id) || !ids.Add(step.Id))
                 return Done(ExecutionStatus.InvalidPlan, $"Step {i} has a missing or duplicate ID.");
+            if (policy is not null && policy.Violation(step, registry.Describe(step.Capability), rights?.WriteRoot) is { } refused)
+                return Done(ExecutionStatus.PolicyDenied, $"Refused by --policy: {refused}");
             if (!registry.TryGet(step.Capability, out var capability))
                 return Done(ExecutionStatus.UnknownCapability, $"Step '{step.Id}' uses unknown capability '{step.Capability}'.");
             if (capability.Descriptor.RequiresAuthorization && !grants.Contains(step.Capability))

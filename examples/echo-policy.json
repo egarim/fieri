@@ -1,0 +1,5 @@
+{
+  "allowedCapabilities": ["echo"],
+  "writeRoots": ["."],
+  "network": false
+}

@@ -3,74 +3,74 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 namespace Fieri.Cli;
 
-// T-FIE-18: "fieri skill add|approve|revoke|list" over the append-only FileSkillStore. Approval needs
-// the run's signed evidence and a fieri review of it signed by a different key; the command never
-// signs anything itself, so it cannot approve on its own behalf.
+// T-FIE-18: "fieri skill add|approve|revoke|list" over the append-only FileSkillStore. Every command
+// prints JSON on stdout. Approval needs the run's signed evidence and a fieri review of it signed by a
+// different key; the command never signs anything itself, so it cannot approve on its own behalf.
 static class SkillCommand
 {
     internal const string Usage =
-        "Usage: fieri skill add <plan.json> --fingerprint <fp> --store <store.jsonl> | " +
-        "fieri skill approve <fp> --evidence <signed-evidence.json> --review <review.json> --store <store.jsonl> | " +
-        "fieri skill revoke <fp> [--reason <text>] --store <store.jsonl> | " +
-        "fieri skill list --store <store.jsonl>";
+        "Usage: fieri skill add <plan.json> [--store store.jsonl] | " +
+        "fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--store store.jsonl] | " +
+        "fieri skill revoke <fingerprint> [--reason text] [--store store.jsonl] | " +
+        "fieri skill list [--store store.jsonl]";
 
-    static readonly string[] AddOptions = ["--fingerprint", "--store"];
-    static readonly string[] ApproveOptions = ["--evidence", "--review", "--store"];
-    static readonly string[] RevokeOptions = ["--reason", "--store"];
-    static readonly string[] ListOptions = ["--store"];
+    static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
 
     public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
     {
         if (args.Length < 2) return await UsageAsync(stderr);
         var verb = args[1];
-        var allowed = verb switch
+        string[]? allowed = verb switch
         {
-            "add" => AddOptions,
-            "approve" => ApproveOptions,
-            "revoke" => RevokeOptions,
-            "list" => ListOptions,
+            "add" => ["--store"],
+            "approve" => ["--evidence", "--review", "--store"],
+            "revoke" => ["--reason", "--store"],
+            "list" => ["--store"],
             _ => null,
         };
         if (allowed is null || !TryParse(args[2..], allowed, out var positional, out var options)) return await UsageAsync(stderr);
-        string[] required = verb == "revoke" ? ListOptions : allowed;
-        if (required.Any(o => !options.ContainsKey(o))) return await UsageAsync(stderr);
-        var expectedPositional = verb == "list" ? 0 : 1;
-        if (positional.Count != expectedPositional) return await UsageAsync(stderr);
+        if (verb == "approve" && (!options.ContainsKey("--evidence") || !options.ContainsKey("--review"))) return await UsageAsync(stderr);
+        if (positional.Count != (verb == "list" ? 0 : 1)) return await UsageAsync(stderr);
 
-        var store = new FileSkillStore(Path.Combine(workingDirectory, options["--store"]));
         try
         {
+            var store = new FileSkillStore(options.TryGetValue("--store", out var storePath)
+                ? Path.Combine(workingDirectory, storePath)
+                : FileSkillStore.DefaultPath());
             switch (verb)
             {
                 case "add":
                 {
                     var planJson = await File.ReadAllTextAsync(Path.Combine(workingDirectory, positional[0]), token);
-                    var entry = store.Add(options["--fingerprint"], planJson);
-                    await stdout.WriteLineAsync($"fieri: skill {entry.Fingerprint} added: {entry.Status} (planHash {entry.PlanHash})");
-                    return 0;
+                    var entry = store.Add(planJson, out var added);
+                    var json = EntryJson(entry);
+                    json["added"] = added;
+                    json["store"] = store.Path;
+                    return await WriteAsync(stdout, json, 0);
                 }
                 case "approve":
                 {
                     var evidence = await ReadObjectAsync(Path.Combine(workingDirectory, options["--evidence"]), "evidence", token);
                     var review = await ReadObjectAsync(Path.Combine(workingDirectory, options["--review"]), "review", token);
-                    var entry = store.Approve(positional[0], evidence, review);
-                    await stdout.WriteLineAsync($"fieri: skill {entry.Fingerprint} {entry.Status} by {entry.ApprovingKey} (run key {entry.RunKey})");
-                    return 0;
+                    var result = store.Approve(positional[0], evidence, review);
+                    if (!result.Approved)
+                    {
+                        await stderr.WriteLineAsync($"fieri: skill approve: {result.Error}");
+                        var refused = new JsonObject { ["fingerprint"] = result.Fingerprint, ["approved"] = false, ["error"] = result.Error };
+                        return await WriteAsync(stdout, refused, 1);
+                    }
+                    return await WriteAsync(stdout, EntryJson(result.Entry!), 0);
                 }
                 case "revoke":
                 {
                     var entry = store.Revoke(positional[0], options.GetValueOrDefault("--reason"));
-                    await stdout.WriteLineAsync($"fieri: skill {entry.Fingerprint} {entry.Status}");
-                    return 0;
+                    return await WriteAsync(stdout, EntryJson(entry), 0);
                 }
                 default:
                 {
-                    var entries = store.List();
-                    await stdout.WriteLineAsync("fingerprint\tstatus\tplanHash\tcapabilities\tapprovingKey");
-                    foreach (var entry in entries)
-                        await stdout.WriteLineAsync(
-                            $"{entry.Fingerprint}\t{entry.Status}\t{entry.PlanHash}\t{string.Join(",", entry.Capabilities)}\t{entry.ApprovingKey ?? "-"}");
-                    return 0;
+                    var skills = new JsonArray();
+                    foreach (var entry in store.List()) skills.Add(EntryJson(entry));
+                    return await WriteAsync(stdout, new JsonObject { ["store"] = store.Path, ["skills"] = skills }, 0);
                 }
             }
         }
@@ -84,6 +84,35 @@ static class SkillCommand
             await stderr.WriteLineAsync($"fieri: skill {verb}: {ex.Message}");
             return 1;
         }
+    }
+
+    // "reusable" is true only for an approved, unrevoked entry; reuse still needs the replay check
+    // against the current policy (FileSkillStore.CanReplay).
+    static JsonObject EntryJson(SkillEntry entry)
+    {
+        var capabilities = new JsonArray();
+        foreach (var capability in entry.Capabilities) capabilities.Add(capability);
+        return new JsonObject
+        {
+            ["fingerprint"] = entry.Fingerprint,
+            ["status"] = entry.Status.ToString().ToLowerInvariant(),
+            ["approved"] = entry.Approved,
+            ["revoked"] = entry.Revoked,
+            ["reusable"] = entry.Approved,
+            ["capabilities"] = capabilities,
+            ["addedAt"] = entry.AddedAt,
+            ["runKey"] = entry.RunKey,
+            ["approvingKey"] = entry.ApprovingKey,
+            ["approvedAt"] = entry.ApprovedAt,
+            ["revokedAt"] = entry.RevokedAt,
+            ["revokeReason"] = entry.RevokeReason,
+        };
+    }
+
+    static async Task<int> WriteAsync(TextWriter stdout, JsonObject json, int exit)
+    {
+        await stdout.WriteLineAsync(json.ToJsonString(Indented));
+        return exit;
     }
 
     static async Task<int> UsageAsync(TextWriter stderr)

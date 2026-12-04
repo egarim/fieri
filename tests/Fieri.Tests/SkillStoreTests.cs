@@ -1,11 +1,12 @@
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Fieri.Core;
 using Xunit;
 
-// T-FIE-18: durable approved memory. FileSkillStore is append-only; a candidate is approved only by a
-// fieri review signed by a key different from the run's key; revocation is by fingerprint; reuse runs
-// a replay check (status, plan hash, current policy).
+// T-FIE-18: durable approved memory. FileSkillStore is append-only; a candidate (plan + fingerprint)
+// is approved only by a fieri review signed by a key different from the run's key; revocation is by
+// fingerprint; reuse needs a matching fingerprint and a replay check against the current policy.
 public sealed class SkillStoreTests : IDisposable
 {
     readonly DirectoryInfo dir = Directory.CreateTempSubdirectory("fieri-skill-");
@@ -39,12 +40,11 @@ public sealed class SkillStoreTests : IDisposable
     // Signed run evidence for a plan, shaped like a fieri run manifest.
     internal static JsonObject SignedEvidence(string planJson, SigningKey runKey, bool succeeded = true)
     {
-        var plan = PlanCodec.Parse(planJson);
         var evidence = new JsonObject
         {
             ["schemaVersion"] = EvidenceManifest.SchemaVersion,
             ["plan"] = "examples/echo.json",
-            ["planHash"] = PlanFingerprint.Compute(plan).ToLowerInvariant(),
+            ["planHash"] = FileSkillStore.FingerprintOf(PlanCodec.Parse(planJson)),
             ["commit"] = null,
             ["status"] = succeeded ? "Completed" : "StepFailed",
             ["succeeded"] = succeeded,
@@ -54,207 +54,258 @@ public sealed class SkillStoreTests : IDisposable
         return evidence;
     }
 
+    // A review in the shape `fieri review` writes (T-FIE-17), signed by any key, including the run's own.
+    internal static JsonObject Review(JsonObject evidence, SigningKey reviewer)
+    {
+        Assert.True(EvidenceSigning.TryVerify(evidence, out _, out var evidenceSignature, out _));
+        var review = new JsonObject
+        {
+            ["schemaVersion"] = EvidenceManifest.SchemaVersion,
+            ["kind"] = "review",
+            ["evidence"] = "evidence.json",
+            ["evidencePlanHash"] = evidence["planHash"]?.GetValue<string>(),
+            ["evidenceCommit"] = null,
+            ["evidenceSignature"] = Convert.ToBase64String(evidenceSignature),
+            ["reviewerPublicKey"] = reviewer.PublicKeyBase64,
+        };
+        var signature = reviewer.Sign(CanonicalJson.Utf8(review));
+        review["signature"] = new JsonObject
+        {
+            ["algorithm"] = EvidenceSigning.Algorithm,
+            ["publicKey"] = reviewer.PublicKeyBase64,
+            ["signature"] = Convert.ToBase64String(signature),
+        };
+        return review;
+    }
+
     FileSkillStore NewStore() => new(Path.Combine(dir.FullName, "skills.jsonl"));
 
-    static RunPolicy EchoPolicy(string root) => new(["echo"], [root], false);
+    static RunPolicy Allow(string root, params string[] capabilities) => new(capabilities, [root], false);
 
-    (FileSkillStore Store, SigningKey Run, SigningKey Reviewer) ApprovedFp1()
+    // Adds examples/echo.json and approves it with run key A and review key B.
+    (FileSkillStore Store, string Fingerprint, SigningKey A, SigningKey B) ApprovedEcho()
     {
         var store = NewStore();
-        var run = Key(dir.FullName, "run.key");
-        var reviewer = Key(dir.FullName, "reviewer.key");
-        store.Add("fp-1", EchoPlanJson);
-        var evidence = SignedEvidence(EchoPlanJson, run);
-        store.Approve("fp-1", evidence, EvidenceReview.Create(evidence, "evidence.json", reviewer));
-        return (store, run, reviewer);
+        var a = Key(dir.FullName, "a.key");
+        var b = Key(dir.FullName, "b.key");
+        var fingerprint = store.Add(EchoPlanJson).Fingerprint;
+        var evidence = SignedEvidence(EchoPlanJson, a);
+        var approval = store.Approve(fingerprint, evidence, Review(evidence, b));
+        Assert.True(approval.Approved, approval.Error);
+        return (store, fingerprint, a, b);
+    }
+
+    static (CapabilityRegistry Registry, Func<int> Calls) CountingEcho()
+    {
+        var calls = 0;
+        var registry = new CapabilityRegistry();
+        var schema = new ObjectSchema(new SchemaField("message", SchemaType.String));
+        registry.Register("echo", schema, schema, CapabilityEffect.None, (value, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            return ValueTask.FromResult(value.Clone());
+        });
+        return (registry, () => Volatile.Read(ref calls));
     }
 
     [Fact]
-    public void Add_IsPending_WithPlanHashAndCapabilities()
+    public void Add_IsPending_FingerprintIsThePlanHash()
     {
         var store = NewStore();
-        var entry = store.Add("fp-1", EchoPlanJson);
+        var entry = store.Add(EchoPlanJson, out var added);
+        Assert.True(added);
         Assert.Equal(SkillStatus.Pending, entry.Status);
-        Assert.Equal(PlanFingerprint.Compute(PlanCodec.Parse(EchoPlanJson)).ToLowerInvariant(), entry.PlanHash);
+        Assert.False(entry.Approved);
+        Assert.Equal(PlanFingerprint.Compute(PlanCodec.Parse(EchoPlanJson)).ToLowerInvariant(), entry.Fingerprint);
+        Assert.Equal(64, entry.Fingerprint.Length);
         Assert.Equal(["echo"], entry.Capabilities);
         Assert.Null(entry.ApprovingKey);
-        Assert.Equal(SkillStatus.Pending, Assert.Single(store.List()).Status);
+        var listed = Assert.Single(store.List());
+        Assert.Equal(entry.Fingerprint, listed.Fingerprint);
+        Assert.False(listed.Approved);
     }
 
     [Fact]
-    public void Add_DuplicateFingerprint_Refused_AndFileUnchanged()
+    public void Add_SamePlanTwice_AppendsNothing_AndReturnsTheEntry()
     {
         var store = NewStore();
-        store.Add("fp-1", EchoPlanJson);
+        var first = store.Add(EchoPlanJson);
         var before = File.ReadAllBytes(store.Path);
-        Assert.Throws<SkillStoreException>(() => store.Add("fp-1", OtherPlanJson));
+        var second = store.Add(EchoPlanJson, out var added);
+        Assert.False(added);
+        Assert.Equal(first.Fingerprint, second.Fingerprint);
         Assert.Equal(before, File.ReadAllBytes(store.Path));
     }
 
-    // AC2: a review signed by a key different from the run's key approves; the approving key is stored.
     [Fact]
-    public void Approve_CrossKey_Approves()
+    public void Add_InvalidPlan_Refused()
     {
-        var (store, run, reviewer) = ApprovedFp1();
-        using (run) using (reviewer)
+        var store = NewStore();
+        Assert.Throws<SkillStoreException>(() => store.Add("not json"));
+        Assert.Throws<SkillStoreException>(() => store.Add("""{"steps":[{"id":"a","capability":"echo","arguments":{}},{"id":"a","capability":"echo","arguments":{}}]}"""));
+        Assert.Empty(store.List());
+    }
+
+    // AC2: a plan whose evidence is signed with key K, approved with a review signed by K, is not approved.
+    [Fact]
+    public void SelfApproval_IsRefused()
+    {
+        var store = NewStore();
+        using var k = Key(dir.FullName, "k.key");
+        var fingerprint = store.Add(EchoPlanJson).Fingerprint;
+        var evidence = SignedEvidence(EchoPlanJson, k);
+        var before = File.ReadAllBytes(store.Path);
+
+        var result = store.Approve(fingerprint, evidence, Review(evidence, k));
+
+        Assert.False(result.Approved);
+        Assert.Contains("self-approval", result.Error);
+        Assert.DoesNotContain(store.List(), e => e.Approved);
+        Assert.Equal(SkillStatus.Pending, store.Find(fingerprint)!.Status);
+        Assert.Null(store.Find(fingerprint)!.ApprovingKey);
+        Assert.Equal(before, File.ReadAllBytes(store.Path));
+        // A fresh reader of the same file sees no approval either.
+        Assert.DoesNotContain(new FileSkillStore(store.Path).List(), e => e.Approved);
+    }
+
+    [Fact]
+    public void Approve_CrossKey_Approves_AndRecordsBothKeys()
+    {
+        var (store, fingerprint, a, b) = ApprovedEcho();
+        using (a) using (b)
         {
-            var entry = store.Find("fp-1");
+            var entry = new FileSkillStore(store.Path).Find(fingerprint);
             Assert.NotNull(entry);
-            Assert.Equal(SkillStatus.Approved, entry.Status);
-            Assert.Equal(reviewer.PublicKeyBase64, entry.ApprovingKey);
-            Assert.Equal(run.PublicKeyBase64, entry.RunKey);
-            Assert.NotEqual(entry.RunKey, entry.ApprovingKey);
-            // Durable: a fresh store object over the same file reads the same approval.
-            var reread = new FileSkillStore(store.Path).Find("fp-1");
-            Assert.Equal(SkillStatus.Approved, reread!.Status);
-            Assert.Equal(reviewer.PublicKeyBase64, reread.ApprovingKey);
+            Assert.True(entry.Approved);
+            Assert.Equal(a.PublicKeyBase64, entry.RunKey);
+            Assert.Equal(b.PublicKeyBase64, entry.ApprovingKey);
         }
     }
 
-    // AC3: a review signed by the run's own key is refused and the entry stays Pending.
     [Fact]
-    public void Approve_SelfSigned_Refused()
+    public void Approve_ReviewOfOtherEvidence_OrOtherPlan_OrFailedRun_OrTampered_Refused()
     {
         var store = NewStore();
-        using var run = Key(dir.FullName, "run.key");
-        store.Add("fp-1", EchoPlanJson);
-        var evidence = SignedEvidence(EchoPlanJson, run);
-        var selfReview = EvidenceReview.Create(evidence, "evidence.json", run);
-        var before = File.ReadAllBytes(store.Path);
-
-        var refused = Assert.Throws<SkillStoreException>(() => store.Approve("fp-1", evidence, selfReview));
-
-        Assert.Contains("self-approval refused", refused.Message);
-        Assert.Equal(SkillStatus.Pending, store.Find("fp-1")!.Status);
-        Assert.Null(store.Find("fp-1")!.ApprovingKey);
-        Assert.Equal(before, File.ReadAllBytes(store.Path));
-    }
-
-    [Fact]
-    public void Approve_ReviewOfOtherEvidence_OrOtherPlan_OrFailedRun_Refused()
-    {
-        var store = NewStore();
-        using var run = Key(dir.FullName, "run.key");
-        using var reviewer = Key(dir.FullName, "reviewer.key");
-        store.Add("fp-1", EchoPlanJson);
-        var evidence = SignedEvidence(EchoPlanJson, run);
-
-        // A valid review, but of a different run's evidence.
-        var otherEvidence = SignedEvidence(OtherPlanJson, run);
-        Assert.Throws<SkillStoreException>(() => store.Approve("fp-1", evidence, EvidenceReview.Create(otherEvidence, "other.json", reviewer)));
-        // Evidence and review for a different plan than the candidate.
-        Assert.Throws<SkillStoreException>(() => store.Approve("fp-1", otherEvidence, EvidenceReview.Create(otherEvidence, "other.json", reviewer)));
-        // A failed run cannot be approved.
-        var failed = SignedEvidence(EchoPlanJson, run, succeeded: false);
-        Assert.Throws<SkillStoreException>(() => store.Approve("fp-1", failed, EvidenceReview.Create(failed, "failed.json", reviewer)));
-        // A tampered review no longer verifies.
-        var tampered = EvidenceReview.Create(evidence, "evidence.json", reviewer);
+        using var a = Key(dir.FullName, "a.key");
+        using var b = Key(dir.FullName, "b.key");
+        var fingerprint = store.Add(EchoPlanJson).Fingerprint;
+        var evidence = SignedEvidence(EchoPlanJson, a);
+        var otherEvidence = SignedEvidence(OtherPlanJson, a);
+        var failed = SignedEvidence(EchoPlanJson, a, succeeded: false);
+        var tampered = Review(evidence, b);
         tampered["evidenceCommit"] = "0000000";
-        Assert.Throws<SkillStoreException>(() => store.Approve("fp-1", evidence, tampered));
 
-        Assert.Equal(SkillStatus.Pending, store.Find("fp-1")!.Status);
+        Assert.False(store.Approve(fingerprint, evidence, Review(otherEvidence, b)).Approved);
+        Assert.False(store.Approve(fingerprint, otherEvidence, Review(otherEvidence, b)).Approved);
+        Assert.False(store.Approve(fingerprint, failed, Review(failed, b)).Approved);
+        Assert.False(store.Approve(fingerprint, evidence, tampered).Approved);
+        Assert.False(store.Approve(new string('0', 64), evidence, Review(evidence, b)).Approved);
+
+        Assert.Equal(SkillStatus.Pending, store.Find(fingerprint)!.Status);
+        Assert.Single(File.ReadAllLines(store.Path));
     }
 
-    // AC4: revoking an approved entry makes it Revoked, and list shows Revoked.
+    // AC3: approved with run key A and review key B, revoked by fingerprint, then a new run with the
+    // same fingerprint does not match.
     [Fact]
-    public void Revoke_MarksRevoked()
+    public void RevokedSkill_IsNotReused()
     {
-        var (store, run, reviewer) = ApprovedFp1();
-        using (run) using (reviewer)
+        var (store, fingerprint, a, b) = ApprovedEcho();
+        using (a) using (b)
         {
+            var newRun = PlanCodec.Parse(EchoPlanJson);
+            Assert.Equal(fingerprint, FileSkillStore.FingerprintOf(newRun));
+            Assert.True(store.Matches(fingerprint, newRun));
             var before = File.ReadAllBytes(store.Path);
-            var entry = store.Revoke("fp-1", "superseded");
-            Assert.Equal(SkillStatus.Revoked, entry.Status);
-            var listed = Assert.Single(store.List());
-            Assert.Equal("fp-1", listed.Fingerprint);
-            Assert.Equal(SkillStatus.Revoked, listed.Status);
-            Assert.Equal("superseded", listed.RevokeReason);
+
+            var revoked = store.Revoke(fingerprint, "superseded");
+
+            Assert.True(revoked.Revoked);
+            Assert.False(store.Matches(fingerprint, newRun));
+            Assert.False(store.CanReplay(fingerprint, Allow(dir.FullName, "echo")));
+            Assert.Equal("superseded", Assert.Single(store.List()).RevokeReason);
             // Append-only: the earlier records are kept byte for byte and one line is added.
             var after = File.ReadAllBytes(store.Path);
             Assert.Equal(before, after[..before.Length]);
             Assert.Equal(3, File.ReadAllLines(store.Path).Length);
-            // A revoked entry cannot be approved again.
-            var evidence = SignedEvidence(EchoPlanJson, run);
-            Assert.Throws<SkillStoreException>(() => store.Approve("fp-1", evidence, EvidenceReview.Create(evidence, "e.json", reviewer)));
+            // A revoked skill cannot be approved again.
+            var evidence = SignedEvidence(EchoPlanJson, a);
+            Assert.False(store.Approve(fingerprint, evidence, Review(evidence, b)).Approved);
+            Assert.False(store.Matches(fingerprint, newRun));
         }
     }
 
-    // AC5: approved then revoked is not reusable.
+    // AC4: an approved echo skill is refused under an allow-list of only noop, and no plan executes.
     [Fact]
-    public void CanReuse_Revoked_Refused()
+    public async Task NarrowedPolicy_RefusesReuse()
     {
-        var (store, run, reviewer) = ApprovedFp1();
-        using (run) using (reviewer)
+        var (store, fingerprint, a, b) = ApprovedEcho();
+        using (a) using (b)
         {
-            var plan = PlanCodec.Parse(EchoPlanJson);
-            var policy = EchoPolicy(dir.FullName);
-            Assert.True(store.CanReuse("fp-1", plan, policy));
-            store.Revoke("fp-1");
-            Assert.False(store.CanReuse("fp-1", plan, policy));
+            Assert.Contains("echo", store.Find(fingerprint)!.Capabilities);
+            var (registry, calls) = CountingEcho();
+            var noopOnly = Allow(dir.FullName, "noop");
+
+            Assert.False(store.CanReplay(fingerprint, noopOnly));
+            var replay = await store.ReplayAsync(fingerprint, noopOnly, new PlanExecutor(registry));
+
+            Assert.False(replay.Allowed);
+            Assert.Null(replay.Evidence);
+            Assert.Contains("echo", replay.Reason);
+            Assert.Equal(0, calls());
         }
     }
 
-    // AC6: a different plan with fingerprint fp-2 is refused although echo is still allowed.
     [Fact]
-    public void CanReuse_FingerprintMismatch_Refused()
+    public async Task Replay_UnderTheOriginalPolicy_Runs()
     {
-        var (store, run, reviewer) = ApprovedFp1();
-        using (run) using (reviewer)
+        var (store, fingerprint, a, b) = ApprovedEcho();
+        using (a) using (b)
         {
-            var policy = EchoPolicy(dir.FullName);
-            var otherPlan = PlanCodec.Parse(OtherPlanJson);
-            Assert.Null(policy.FirstViolation(otherPlan, new CapabilityRegistry(), dir.FullName));
-            Assert.False(store.CanReuse("fp-2", otherPlan, policy));
-            // Replaying the other plan under the approved name is refused too: the plan hash differs.
-            Assert.False(store.CanReuse("fp-1", otherPlan, policy));
-            Assert.True(store.CanReuse("fp-1", PlanCodec.Parse(EchoPlanJson), policy));
-        }
-    }
-
-    // AC7: reuse is allowed under the original policy and refused under one that denies echo.
-    [Fact]
-    public void CanReuse_NarrowedPolicy_Refused()
-    {
-        var (store, run, reviewer) = ApprovedFp1();
-        using (run) using (reviewer)
-        {
-            var plan = PlanCodec.Parse(EchoPlanJson);
-            Assert.Contains("echo", store.Find("fp-1")!.Capabilities);
-            Assert.True(store.CanReuse("fp-1", plan, EchoPolicy(dir.FullName)));
-            var narrowed = new RunPolicy(["Fieri.Process.Run"], [dir.FullName], false);
-            Assert.False(store.CanReuse("fp-1", plan, narrowed));
+            var (registry, calls) = CountingEcho();
+            var echo = Allow(dir.FullName, "echo");
+            Assert.True(store.CanReplay(fingerprint, echo));
+            var replay = await store.ReplayAsync(fingerprint, echo, new PlanExecutor(registry));
+            Assert.True(replay.Allowed);
+            Assert.True(replay.Evidence!.Succeeded);
+            Assert.Equal(1, calls());
         }
     }
 
     [Fact]
-    public void CanReuse_Pending_Refused()
+    public void Matches_DifferentPlanOrPending_False()
     {
         var store = NewStore();
-        store.Add("fp-1", EchoPlanJson);
-        Assert.False(store.CanReuse("fp-1", PlanCodec.Parse(EchoPlanJson), EchoPolicy(dir.FullName)));
+        var fingerprint = store.Add(EchoPlanJson).Fingerprint;
+        Assert.False(store.Matches(fingerprint, PlanCodec.Parse(EchoPlanJson)));
+        Assert.False(store.CanReplay(fingerprint, Allow(dir.FullName, "echo")));
+
+        var (approved, approvedFingerprint, a, b) = ApprovedEcho();
+        using (a) using (b)
+            Assert.False(approved.Matches(approvedFingerprint, PlanCodec.Parse(OtherPlanJson)));
     }
 
-    // An approval written into the file by hand, without a valid cross-key review, is not trusted.
+    // An approval written into the file by hand, with a self-signed review, is not trusted.
     [Fact]
     public void ForgedApprovalLine_MakesStoreInvalid_AndReuseFalse()
     {
         var store = NewStore();
-        using var run = Key(dir.FullName, "run.key");
-        store.Add("fp-1", EchoPlanJson);
-        var evidence = SignedEvidence(EchoPlanJson, run);
-        var selfReview = EvidenceReview.Create(evidence, "evidence.json", run);
+        using var k = Key(dir.FullName, "k.key");
+        var fingerprint = store.Add(EchoPlanJson).Fingerprint;
+        var evidence = SignedEvidence(EchoPlanJson, k);
         var forged = new JsonObject
         {
             ["kind"] = "approved",
-            ["fingerprint"] = "fp-1",
+            ["fingerprint"] = fingerprint,
             ["evidence"] = evidence,
-            ["review"] = selfReview,
+            ["review"] = Review(evidence, k),
             ["at"] = "2026-01-01T00:00:00.000Z",
         };
         File.AppendAllText(store.Path, forged.ToJsonString() + "\n");
 
         Assert.Throws<SkillStoreException>(() => store.List());
-        Assert.False(store.CanReuse("fp-1", PlanCodec.Parse(EchoPlanJson), EchoPolicy(dir.FullName)));
+        Assert.False(store.Matches(fingerprint, PlanCodec.Parse(EchoPlanJson)));
+        Assert.False(store.CanReplay(fingerprint, Allow(dir.FullName, "echo")));
     }
 
     [Fact]
@@ -265,8 +316,7 @@ public sealed class SkillStoreTests : IDisposable
         File.WriteAllText(target, "");
         var link = Path.Combine(dir.FullName, "link.jsonl");
         File.CreateSymbolicLink(link, target);
-        var store = new FileSkillStore(link);
-        Assert.Throws<SkillStoreException>(() => store.Add("fp-1", EchoPlanJson));
+        Assert.Throws<SkillStoreException>(() => new FileSkillStore(link).Add(EchoPlanJson));
         Assert.Equal("", File.ReadAllText(target));
     }
 }

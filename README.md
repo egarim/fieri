@@ -136,15 +136,16 @@ Signed evidence is evidence of integrity, not of identity: verification trusts t
 A candidate plan can be stored and later approved, revoked and reused through an append-only skill store:
 
 ```sh
-fieri skill add examples/echo.json --fingerprint fp-1 --store skills.jsonl
-fieri skill approve fp-1 --evidence evidence.json --review evidence.review.json --store skills.jsonl
-fieri skill revoke fp-1 --store skills.jsonl
-fieri skill list --store skills.jsonl
+fieri skill add examples/echo.json            # prints {"fingerprint": "...", "approved": false, ...}
+fieri skill approve <fingerprint> --evidence evidence.json --review evidence.review.json
+fieri skill revoke <fingerprint>              # prints {"revoked": true, ...}
+fieri skill list
 ```
 
-- A new candidate is `Pending`. `approve` needs the run's signed evidence for that exact plan and a `fieri review` of that evidence. If the review is signed by the same key that signed the run, the command refuses it as `self-approval refused` and the entry stays `Pending`. When approval succeeds, the store records both the run key and the approving key.
-- The store only appends. `revoke` adds a `Revoked` record, and nothing is ever rewritten or deleted. Every read checks each approval's signatures again, so an approval line written by hand that has no valid review makes the store invalid.
-- Before a stored skill is reused, `FileSkillStore.CanReuse` must return `true`. It does so only for an `Approved` entry whose plan hash matches the plan being reused exactly and whose steps are all still allowed by the current `--policy`. A revoked entry, a different plan, or a narrowed policy returns `false`.
+- The fingerprint is the plan's canonical hash. A new candidate is pending. Every command prints JSON. Without `--store`, the store is `$FIERI_SKILL_STORE`, or `fieri/skills.jsonl` in the user's local data directory, so the checkout is not modified.
+- `approve` needs the run's signed evidence for that exact plan and a `fieri review` of that evidence. If the review is signed by the same key that signed the run, the command refuses with `self-approval refused`, exits 1, and the entry stays pending. When approval succeeds, the store records both the run key and the approving key.
+- The store only appends. `revoke` adds a revoked record, and nothing is ever rewritten or deleted. `list` then shows the entry as `revoked: true` and `reusable: false`. Every read checks each approval's signatures again, so an approval line written by hand without a valid review makes the store invalid.
+- A new run is recognised as a stored skill only by `FileSkillStore.Matches`, which requires an approved, unrevoked entry with the same fingerprint. Before reuse, `FileSkillStore.CanReplay` (or `ReplayAsync`, which runs nothing when the check fails) must allow every step under the current `--policy`. A narrowed allow-list returns `false`.
 
 The store proves that two different keys took part, not who holds them. The full contract is in [skill store](docs/SKILL-STORE.md).
 

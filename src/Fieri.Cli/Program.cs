@@ -18,7 +18,7 @@ public static class Program
         "Usage: fieri run [--policy policy.json] [--sign key] plan.json | " +
         "fieri verify-evidence evidence.json | fieri review evidence.json --key reviewer.key | " +
         "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N] | " +
-        "fieri skill add|approve|revoke|list ... --store store.jsonl";
+        "fieri skill add|approve|revoke|list ...";
 
     // T-FIE-09: the checked-in self-check is the same restore/build/test sequence the acceptance gate
     // runs. It is kept in code so the command works in any checkout without an examples/ file.
@@ -269,7 +269,7 @@ public static class Program
         var evidencePath = Path.GetFullPath(Path.Combine(workingDirectory, evidenceArg));
         var evidence = await ReadJsonObjectAsync(evidencePath, "evidence", stderr, token);
         if (evidence is null) return 1;
-        if (!EvidenceSigning.TryVerify(evidence, out var evidencePublicKey, out _, out var signatureError))
+        if (!EvidenceSigning.TryVerify(evidence, out var evidencePublicKey, out var evidenceSignature, out var signatureError))
         {
             await stderr.WriteLineAsync($"fieri: signature mismatch: {signatureError}");
             return 1;
@@ -290,9 +290,23 @@ public static class Program
                 return 1;
             }
 
-            // T-FIE-18: the review content and signature are built by Fieri.Core.EvidenceReview, which the
-            // skill store also uses to verify approvals. The file shape is unchanged.
-            var review = EvidenceReview.Create(evidence, evidenceArg, reviewer);
+            var review = new JsonObject
+            {
+                ["schemaVersion"] = EvidenceManifest.SchemaVersion,
+                ["kind"] = "review",
+                ["evidence"] = evidenceArg.Replace('\\', '/'),
+                ["evidencePlanHash"] = StringField(evidence, "planHash"),
+                ["evidenceCommit"] = StringField(evidence, "commit"),
+                ["evidenceSignature"] = Convert.ToBase64String(evidenceSignature),
+                ["reviewerPublicKey"] = reviewer.PublicKeyBase64,
+            };
+            var reviewSignature = reviewer.Sign(CanonicalJson.Utf8(review));
+            review["signature"] = new JsonObject
+            {
+                ["algorithm"] = EvidenceSigning.Algorithm,
+                ["publicKey"] = reviewer.PublicKeyBase64,
+                ["signature"] = Convert.ToBase64String(reviewSignature),
+            };
 
             var reviewPath = ReviewPath(evidencePath);
             // T-FIE-17: the review file goes through the same safe write as evidence, so a symbolic
@@ -350,7 +364,17 @@ public static class Program
         return null;
     }
 
-    static string? StringField(JsonObject value, string name) => EvidenceSigning.StringField(value, name);
+    static string? StringField(JsonObject value, string name)
+    {
+        try
+        {
+            return value[name] is JsonValue field && field.GetValueKind() == JsonValueKind.String ? field.GetValue<string>() : null;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+        {
+            return null;
+        }
+    }
 
     // T-FIE-07: typed plans run on the PlanExecutor with only the typed Fieri.Process.Run capability, and
     // produce an evidence manifest (stdout, and the plan's "evidence" path when it declares one).

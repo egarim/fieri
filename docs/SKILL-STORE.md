@@ -2,70 +2,87 @@
 
 The skill store keeps candidate plans and the approvals they get. It lives in one file and is
 **append-only**: each operation adds one JSON line, and no line is ever rewritten or deleted. A
-candidate becomes **Approved** only through a fieri review (see [signed evidence](SIGNED-EVIDENCE.md))
-signed by a key **different from the key that signed the run**. No improvement approves itself.
+candidate is a plan and its **fingerprint**, which is the plan's canonical hash (`PlanFingerprint.Compute`
+in lower-case hex, the same hash that run evidence records as `planHash`). A candidate becomes
+**Approved** only through a fieri review (see [signed evidence](SIGNED-EVIDENCE.md)) signed by a key
+**different from the key that signed the run**. No improvement approves itself.
 
-Code: `src/Fieri.Core/SkillStore.cs` (`FileSkillStore`, `SkillEntry`, `SkillStatus`),
-`src/Fieri.Core/Signing.cs` (`EvidenceReview`), `src/Fieri.Cli/Skill.cs` (the `fieri skill` commands).
+Code: `src/Fieri.Core/SkillStore.cs` (`FileSkillStore`, `SkillEntry`, `SkillStatus`, `SkillApproval`,
+`SkillReplay`) and `src/Fieri.Cli/Skill.cs` (the `fieri skill` commands). Reviews are checked with the
+existing signing primitives (`EvidenceSigning`, `Ed25519`, `CanonicalJson`); the signing code is unchanged.
 
 ## Commands
 
 ```sh
-fieri skill add <plan.json> --fingerprint <fp> --store <store.jsonl>
-fieri skill approve <fp> --evidence <signed-evidence.json> --review <review.json> --store <store.jsonl>
-fieri skill revoke <fp> [--reason <text>] --store <store.jsonl>
-fieri skill list --store <store.jsonl>
+fieri skill add <plan.json> [--store store.jsonl]
+fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--store store.jsonl]
+fieri skill revoke <fingerprint> [--reason <text>] [--store store.jsonl]
+fieri skill list [--store store.jsonl]
 ```
 
-- `add` parses the plan and refuses an invalid plan, a missing or duplicate step id, and a
-  fingerprint the store already holds. It appends a `candidate` record with the fingerprint, the plan,
-  and its canonical `planHash` (`PlanFingerprint.Compute`, the same hash run evidence records). The
-  entry is **Pending**.
-- `approve` reads the run's signed evidence and a review of it, then checks all of these. If any check
-  fails, it refuses with exit code 1 and writes nothing:
+Without `--store`, the store is `$FIERI_SKILL_STORE` if that variable is set. Otherwise it is
+`fieri/skills.jsonl` in the user's local application data directory (`~/.local/share` on Linux).
+That location keeps the store outside the checkout, so running `skill add` from a repository does not
+modify that repository. Every command prints JSON on stdout. An entry is printed as `fingerprint`,
+`status` (`pending`, `approved` or `revoked`), `approved`, `revoked`, `reusable`, `capabilities`,
+`addedAt`, `runKey`, `approvingKey`, `approvedAt`, `revokedAt` and `revokeReason`.
+
+- `add` parses the plan and refuses an invalid plan or a missing or duplicate step id. It appends a
+  `candidate` record with the fingerprint and the plan, and prints the entry (`approved: false`) plus
+  `added` and `store`. If the plan's fingerprint is already in the store, it appends nothing and prints
+  the existing entry with `added: false`. An entry is never replaced.
+- `approve` reads the run's signed evidence and a review of it, then checks all of the following. If any
+  check fails, it writes nothing, prints the reason on stderr, prints `{"fingerprint", "approved": false,
+  "error"}` on stdout, and exits 1:
   1. the entry is Pending (a revoked or already approved entry cannot be approved);
   2. the evidence signature verifies (`EvidenceSigning.TryVerify`), and its signer is the **run key**;
-  3. the evidence `planHash` equals the candidate's `planHash`, and the evidence records `succeeded: true`;
+  3. the evidence `planHash` equals the fingerprint, and the evidence records `succeeded: true`;
   4. the review's own signature verifies, and its signing key equals its `reviewerPublicKey`, the
      **approving key**;
   5. the review names this evidence: its `evidenceSignature` and `evidencePlanHash` match;
-  6. the approving key differs from the run key. If they are the same, the command prints
+  6. the approving key differs from the run key. If they are the same, the error is
      `self-approval refused`.
 
-  On success the command appends an `approved` record. That record holds the evidence, the review,
-  the run key and the approving key.
-- `revoke` appends a `revoked` record for the fingerprint, with an optional reason. Earlier records stay
-  in the file. Revoking an entry that is already revoked is refused.
-- `list` prints one tab-separated line per entry, with a header line:
-  `fingerprint`, `status` (`Pending`, `Approved` or `Revoked`), `planHash`, `capabilities`, `approvingKey`.
+  On success the command appends an `approved` record that holds the evidence, the review, the run key
+  and the approving key. It then prints the entry with `approved: true`. In the library,
+  `FileSkillStore.Approve` returns a `SkillApproval` with `Approved` and `Error` and does not throw on a
+  refusal.
+- `revoke` appends a `revoked` record for the fingerprint, with an optional reason, and prints the entry
+  with `revoked: true`. Earlier records stay in the file. Revoking an entry that is already revoked, or
+  an unknown fingerprint, is refused.
+- `list` prints `{"store": path, "skills": [entries]}` in the order the entries were added. A revoked
+  entry shows `revoked: true`, `approved: false` and `reusable: false`. `reusable` is true only for an
+  approved, unrevoked entry, and reuse still needs the replay check below.
 
 `skill` commands exit 0 on success, 1 on a refusal or an unreadable or invalid store, and 2 on a usage
-error. A missing store file counts as an empty store. `add` creates the store file.
+error. A missing store file counts as an empty store. `add` creates the store file and its directory.
 
 ## Re-verification on every read
 
 The status of an entry is computed again from its records each time the store is read. Every
-`approved` record is checked again with the same rules as `approve`. An approval line written by hand
-without a valid cross-key review, a candidate whose `planHash` does not match its plan, a duplicate
-candidate, or an unknown record kind makes the store invalid. Reading it then fails with the line
-number of the bad record, and every reuse check returns `false`. If the store path is a symbolic link,
-it is refused.
+`approved` record is checked again with the same rules as `approve`. The store becomes invalid if it
+contains an approval line written by hand without a valid cross-key review, a candidate whose
+fingerprint does not match its plan, a duplicate candidate, or an unknown record kind. Reading it then
+fails with the line number of the bad record, and every match or replay check returns `false`. If the
+store path is a symbolic link, it is refused.
 
-## Reuse: the replay check
+## Reuse: match and replay check
 
-`FileSkillStore.CanReuse(fingerprint, plan, policy, writeBase)` must be called before a stored skill is
-reused. It returns `true` only when:
+- `FileSkillStore.Matches(fingerprint, plan)` decides whether a new run is a stored skill. It returns
+  `true` only when the plan's fingerprint equals `fingerprint` and that entry is **Approved**. A
+  pending, revoked or unknown entry, or a different plan, returns `false`.
+- `FileSkillStore.CanReplay(fingerprint, policy, writeBase)` is the replay check before reuse. It
+  returns `true` only when the entry is Approved, its stored plan still has that fingerprint, and every
+  step is still within the **current** `RunPolicy`. That means each step's capability is in the
+  allow-list, no step uses the network when the policy forbids it (the plan's own `rights.network` is
+  checked too), and declared writes stay under the policy's write roots. A policy narrowed after the
+  approval returns `false`, for example an allow-list that contains only `noop` when the plan uses `echo`.
+- `FileSkillStore.ReplayAsync(fingerprint, policy, executor, writeBase)` runs the stored plan on a
+  `PlanExecutor` under that policy, but only when `CanReplay` allows it. Otherwise no step runs, and the
+  result has `Allowed: false`, a reason, and no evidence.
 
-- the fingerprint names an **Approved** entry. Pending, Revoked and unknown entries return `false`;
-- the plan offered for reuse has **exactly** the approved `planHash`. A different plan under the same
-  or another fingerprint returns `false`;
-- every step is still within the **current** `RunPolicy`: its capability is allowed, it uses no network
-  when the policy forbids it (also checked against the plan's own `rights.network`), and its declared
-  writes stay under the policy's write roots. A policy narrowed after the approval, for example one
-  that no longer allows `echo`, returns `false`.
-
-Any error returns `false` (fail closed). The replay check does not run the plan. Execution keeps its
-own checks: the policy, the plan's rights and the process allow-list.
+Any error returns `false` (fail closed). Execution keeps its own checks: the policy, the plan's rights
+and the process allow-list.
 
 ## What this is not
 

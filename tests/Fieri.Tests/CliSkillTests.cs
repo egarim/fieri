@@ -3,8 +3,8 @@ using Fieri.Cli;
 using Fieri.Core;
 using Xunit;
 
-// Program.Main uses the process-wide console and current directory, so these tests do not run in
-// parallel with others.
+// Program.Main uses the process-wide console, current directory and environment, so these tests do
+// not run in parallel with others.
 [CollectionDefinition(nameof(CliSkillTests), DisableParallelization = true)]
 public sealed class CliSkillCollection;
 
@@ -52,81 +52,152 @@ public sealed class CliSkillTests : IDisposable
         return (exit, stdout.ToString(), stderr.ToString());
     }
 
-    // AC1: skill add appends a Pending candidate and skill list shows it.
-    [Fact]
-    public async Task SkillAdd_AppendsAndListShowsPending()
-    {
-        var store = Path.Combine(dir.FullName, "skills.jsonl");
-        var root = SkillStoreTests.RepoRoot();
+    static JsonObject Json(string text) => JsonNode.Parse(text)!.AsObject();
 
-        var add = await InvokeMain(root, "skill", "add", "examples/echo.json", "--fingerprint", "fp-1", "--store", store);
-        Assert.True(add.Exit == 0, add.Err);
-        Assert.Single(File.ReadAllLines(store));
+    static JsonObject Listed(string listOutput, string fingerprint) =>
+        Assert.Single(Json(listOutput)["skills"]!.AsArray(), s => s!["fingerprint"]!.GetValue<string>() == fingerprint)!.AsObject();
 
-        var list = await InvokeMain(root, "skill", "list", "--store", store);
-        Assert.Equal(0, list.Exit);
-        Assert.Contains("fp-1", list.Out);
-        Assert.Contains("Pending", list.Out);
-    }
-
-    // End to end with the real commands: run --sign, review with another key, approve, revoke.
-    [Fact]
-    public async Task SkillApprove_WithIndependentReview_ThenRevoke_ListShowsEachStatus()
+    // Signs a run of echo.json with run.key and writes evidence.json; returns the fingerprint printed by skill add.
+    async Task<string> AddAndSignRun()
     {
         File.Copy(Path.Combine(SkillStoreTests.RepoRoot(), "examples", "echo.json"), Path.Combine(dir.FullName, "echo.json"));
-        using var run = SkillStoreTests.Key(dir.FullName, "run.key");
-        using var reviewer = SkillStoreTests.Key(dir.FullName, "reviewer.key");
-
+        SkillStoreTests.Key(dir.FullName, "run.key").Dispose();
         var signed = await Cli(dir.FullName, "run", "--sign", "run.key", "echo.json");
         Assert.True(signed.Exit == 0, signed.Err);
         File.WriteAllText(Path.Combine(dir.FullName, "evidence.json"), signed.Out);
-        var reviewed = await Cli(dir.FullName, "review", "evidence.json", "--key", "reviewer.key");
-        Assert.True(reviewed.Exit == 0, reviewed.Err);
+        var add = await Cli(dir.FullName, "skill", "add", "echo.json", "--store", "skills.jsonl");
+        Assert.True(add.Exit == 0, add.Err);
+        return Json(add.Out)["fingerprint"]!.GetValue<string>();
+    }
 
-        Assert.Equal(0, (await Cli(dir.FullName, "skill", "add", "echo.json", "--fingerprint", "fp-1", "--store", "skills.jsonl")).Exit);
-        var approve = await Cli(dir.FullName, "skill", "approve", "fp-1", "--evidence", "evidence.json", "--review", "evidence.review.json", "--store", "skills.jsonl");
-        Assert.True(approve.Exit == 0, approve.Err);
+    // AC1: from the repository root, "skill add examples/echo.json" prints a fingerprint with approved false,
+    // and "skill list" then includes that fingerprint with approved false. The default store is used
+    // (FIERI_SKILL_STORE points it at a temporary file so the test does not touch the user's store).
+    [Fact]
+    public async Task SkillAdd_ThenList_FromRepoRoot_ShowsPendingFingerprint()
+    {
+        var previous = Environment.GetEnvironmentVariable(FileSkillStore.StoreVariable);
+        var store = Path.Combine(dir.FullName, "default.jsonl");
+        try
+        {
+            Environment.SetEnvironmentVariable(FileSkillStore.StoreVariable, store);
+            var root = SkillStoreTests.RepoRoot();
 
-        var listed = await Cli(dir.FullName, "skill", "list", "--store", "skills.jsonl");
-        Assert.Contains("fp-1\tApproved", listed.Out);
-        Assert.Contains(reviewer.PublicKeyBase64, listed.Out);
+            var add = await InvokeMain(root, "skill", "add", "examples/echo.json");
+            Assert.True(add.Exit == 0, add.Err);
+            var added = Json(add.Out);
+            var fingerprint = added["fingerprint"]!.GetValue<string>();
+            Assert.False(string.IsNullOrWhiteSpace(fingerprint));
+            Assert.False(added["approved"]!.GetValue<bool>());
+            Assert.Single(File.ReadAllLines(store));
 
-        var revoke = await Cli(dir.FullName, "skill", "revoke", "fp-1", "--store", "skills.jsonl");
-        Assert.Equal(0, revoke.Exit);
-        listed = await Cli(dir.FullName, "skill", "list", "--store", "skills.jsonl");
-        Assert.Contains("fp-1\tRevoked", listed.Out);
+            var list = await InvokeMain(root, "skill", "list");
+            Assert.True(list.Exit == 0, list.Err);
+            var entry = Listed(list.Out, fingerprint);
+            Assert.False(entry["approved"]!.GetValue<bool>());
+            Assert.Equal("pending", entry["status"]!.GetValue<string>());
+
+            // Adding the same plan again succeeds without appending a second candidate.
+            var again = await InvokeMain(root, "skill", "add", "examples/echo.json");
+            Assert.Equal(0, again.Exit);
+            Assert.Equal(fingerprint, Json(again.Out)["fingerprint"]!.GetValue<string>());
+            Assert.False(Json(again.Out)["added"]!.GetValue<bool>());
+            Assert.Single(File.ReadAllLines(store));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(FileSkillStore.StoreVariable, previous);
+        }
     }
 
     [Fact]
-    public async Task SkillApprove_ReviewSignedByRunKey_RefusedAndStoreUnchanged()
+    public void DefaultPath_UsesTheEnvironmentVariable()
     {
-        File.Copy(Path.Combine(SkillStoreTests.RepoRoot(), "examples", "echo.json"), Path.Combine(dir.FullName, "echo.json"));
-        using var run = SkillStoreTests.Key(dir.FullName, "run.key");
-        var signed = await Cli(dir.FullName, "run", "--sign", "run.key", "echo.json");
-        Assert.Equal(0, signed.Exit);
-        var evidence = JsonNode.Parse(signed.Out)!.AsObject();
-        File.WriteAllText(Path.Combine(dir.FullName, "evidence.json"), signed.Out);
-        // fieri review refuses to write this; it is built directly to prove the store refuses it too.
-        File.WriteAllText(Path.Combine(dir.FullName, "self.review.json"), EvidenceReview.Create(evidence, "evidence.json", run).ToJsonString());
+        var previous = Environment.GetEnvironmentVariable(FileSkillStore.StoreVariable);
+        try
+        {
+            var path = Path.Combine(dir.FullName, "env.jsonl");
+            Environment.SetEnvironmentVariable(FileSkillStore.StoreVariable, path);
+            Assert.Equal(path, FileSkillStore.DefaultPath());
+            Environment.SetEnvironmentVariable(FileSkillStore.StoreVariable, null);
+            Assert.EndsWith(Path.Combine("fieri", "skills.jsonl"), FileSkillStore.DefaultPath());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(FileSkillStore.StoreVariable, previous);
+        }
+    }
 
-        Assert.Equal(0, (await Cli(dir.FullName, "skill", "add", "echo.json", "--fingerprint", "fp-1", "--store", "skills.jsonl")).Exit);
+    // AC6: a review signed by the run key is refused as self-approval (nonzero exit); a review signed by a
+    // different key approves (exit 0, approved true).
+    [Fact]
+    public async Task SkillApprove_SelfReviewRefused_IndependentReviewApproves()
+    {
+        var fingerprint = await AddAndSignRun();
+        using var run = SigningKey.Load(Path.Combine(dir.FullName, "run.key"));
+        // fieri review refuses to write a self-review; it is built directly to prove the store refuses it too.
+        var evidence = Json(File.ReadAllText(Path.Combine(dir.FullName, "evidence.json")));
+        File.WriteAllText(Path.Combine(dir.FullName, "self.review.json"), SkillStoreTests.Review(evidence, run).ToJsonString());
         var store = Path.Combine(dir.FullName, "skills.jsonl");
         var before = File.ReadAllBytes(store);
 
-        var approve = await Cli(dir.FullName, "skill", "approve", "fp-1", "--evidence", "evidence.json", "--review", "self.review.json", "--store", "skills.jsonl");
+        var self = await Cli(dir.FullName, "skill", "approve", fingerprint, "--evidence", "evidence.json", "--review", "self.review.json", "--store", "skills.jsonl");
 
-        Assert.Equal(1, approve.Exit);
-        Assert.Contains("self-approval refused", approve.Err);
+        Assert.NotEqual(0, self.Exit);
+        Assert.Contains("self-approval", self.Err);
+        Assert.False(Json(self.Out)["approved"]!.GetValue<bool>());
         Assert.Equal(before, File.ReadAllBytes(store));
-        Assert.Contains("fp-1\tPending", (await Cli(dir.FullName, "skill", "list", "--store", "skills.jsonl")).Out);
+        Assert.False(Listed((await Cli(dir.FullName, "skill", "list", "--store", "skills.jsonl")).Out, fingerprint)["approved"]!.GetValue<bool>());
+
+        SkillStoreTests.Key(dir.FullName, "reviewer.key").Dispose();
+        var reviewed = await Cli(dir.FullName, "review", "evidence.json", "--key", "reviewer.key");
+        Assert.True(reviewed.Exit == 0, reviewed.Err);
+
+        var approve = await Cli(dir.FullName, "skill", "approve", fingerprint, "--evidence", "evidence.json", "--review", "evidence.review.json", "--store", "skills.jsonl");
+
+        Assert.True(approve.Exit == 0, approve.Err);
+        var approved = Json(approve.Out);
+        Assert.True(approved["approved"]!.GetValue<bool>());
+        Assert.Equal(run.PublicKeyBase64, approved["runKey"]!.GetValue<string>());
+        Assert.NotEqual(approved["runKey"]!.GetValue<string>(), approved["approvingKey"]!.GetValue<string>());
+    }
+
+    // AC5: after approval with run key A and review key B, "skill revoke <fingerprint>" prints revoked true,
+    // and "skill list" shows the fingerprint revoked and not reusable.
+    [Fact]
+    public async Task SkillRevoke_AfterApproval_ListShowsRevokedAndNotReusable()
+    {
+        var fingerprint = await AddAndSignRun();
+        SkillStoreTests.Key(dir.FullName, "reviewer.key").Dispose();
+        Assert.Equal(0, (await Cli(dir.FullName, "review", "evidence.json", "--key", "reviewer.key")).Exit);
+        var approve = await Cli(dir.FullName, "skill", "approve", fingerprint, "--evidence", "evidence.json", "--review", "evidence.review.json", "--store", "skills.jsonl");
+        Assert.True(approve.Exit == 0, approve.Err);
+        var approvedEntry = Listed((await Cli(dir.FullName, "skill", "list", "--store", "skills.jsonl")).Out, fingerprint);
+        Assert.True(approvedEntry["reusable"]!.GetValue<bool>());
+
+        var revoke = await Cli(dir.FullName, "skill", "revoke", fingerprint, "--store", "skills.jsonl");
+
+        Assert.True(revoke.Exit == 0, revoke.Err);
+        Assert.True(Json(revoke.Out)["revoked"]!.GetValue<bool>());
+        var list = await Cli(dir.FullName, "skill", "list", "--store", "skills.jsonl");
+        Assert.Equal(0, list.Exit);
+        var entry = Listed(list.Out, fingerprint);
+        Assert.True(entry["revoked"]!.GetValue<bool>());
+        Assert.False(entry["reusable"]!.GetValue<bool>());
+        Assert.False(entry["approved"]!.GetValue<bool>());
+        Assert.Equal("revoked", entry["status"]!.GetValue<string>());
+
+        // Revoking again, or an unknown fingerprint, is refused.
+        Assert.Equal(1, (await Cli(dir.FullName, "skill", "revoke", fingerprint, "--store", "skills.jsonl")).Exit);
+        Assert.Equal(1, (await Cli(dir.FullName, "skill", "revoke", new string('a', 64), "--store", "skills.jsonl")).Exit);
     }
 
     [Theory]
     [InlineData("skill")]
-    [InlineData("skill", "list")]
-    [InlineData("skill", "add", "echo.json", "--store", "s.jsonl")]
-    [InlineData("skill", "approve", "fp-1", "--store", "s.jsonl")]
-    [InlineData("skill", "delete", "fp-1", "--store", "s.jsonl")]
+    [InlineData("skill", "list", "extra", "--store", "s.jsonl")]
+    [InlineData("skill", "add", "--store", "s.jsonl")]
+    [InlineData("skill", "approve", "fp", "--store", "s.jsonl")]
+    [InlineData("skill", "delete", "fp", "--store", "s.jsonl")]
     public async Task SkillBadArguments_ExitTwoWithUsage(params string[] args)
     {
         var result = await Cli(dir.FullName, args);

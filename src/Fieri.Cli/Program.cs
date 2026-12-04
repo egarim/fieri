@@ -12,16 +12,16 @@ public static class Program
 {
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
-    static readonly ObjectSchema EchoSchema = new(new SchemaField("message", SchemaType.String));
+    internal static readonly ObjectSchema EchoSchema = new(new SchemaField("message", SchemaType.String));
 
     const string Usage =
         "Usage: fieri run [--policy policy.json] [--sign key] plan.json | " +
         "fieri verify-evidence evidence.json | fieri review evidence.json --key reviewer.key | " +
-        "fieri analyze script.csx | fieri self-check";
+        "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N]";
 
     // T-FIE-09: the checked-in self-check is the same restore/build/test sequence the acceptance gate
     // runs. It is kept in code so the command works in any checkout without an examples/ file.
-    const string SelfCheckPlan = """
+    internal const string SelfCheckPlan = """
         {
           "evidence": "docs/self-check-evidence.json",
           "steps": [
@@ -62,6 +62,8 @@ public static class Program
                         return await RunCommandAsync(args, stdout, stderr, workingDirectory, processes, token);
                     case "analyze":
                         return await AnalyzeAsync(args, stdout, stderr, workingDirectory, token);
+                    case "bench":
+                        return await BenchAsync(args, stdout, stderr, workingDirectory, processes, token);
                 }
             }
             await stderr.WriteLineAsync(Usage);
@@ -69,6 +71,22 @@ public static class Program
         }
         catch (OperationCanceledException) { return 130; }
         catch (Exception ex) { await stderr.WriteLineAsync(ex.Message); return 1; }
+    }
+
+    // T-FIE-16: "bench" times three fixed cases and prints JSON; it never runs a plan from a file.
+    static async Task<int> BenchAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token)
+    {
+        var (warmup, repeat, help, error) = Bench.Parse(args[1..]);
+        if (help) { await stdout.WriteLineAsync(Bench.Usage); return 0; }
+        if (error is not null) { await stderr.WriteLineAsync($"fieri bench: {error}"); await stderr.WriteLineAsync(Bench.Usage); return 2; }
+        try
+        {
+            var report = await Bench.RunAsync(warmup, repeat, Bench.FindRoot(workingDirectory), processes, stderr, token);
+            await stdout.WriteLineAsync(report.ToJsonString(IndentedJson));
+            return 0;
+        }
+        catch (OperationCanceledException) { return 130; }
+        catch (Exception ex) { await stderr.WriteLineAsync($"fieri bench: {ex.Message}"); return 1; }
     }
 
     // T-FIE-12: "run" accepts "--policy <file>", before or after the plan path.

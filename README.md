@@ -87,15 +87,16 @@ What works today:
 - The CLI can run the trusted `echo` example and compile-check a C# script with Roslyn diagnostics. The script is never executed.
 - A preliminary postcondition API, candidate-memory contract, identity optimizer and deliberately disabled script-worker boundary exist as extension points.
 - A self-check plan runs restore, build and test through the same checked executor (see below).
+- An optional MCP stdio server (`src/Fieri.Mcp`) exposes `analyze`, `validate_plan` and `run_plan` over JSON-RPC 2.0, limited by the `--policy` given at startup (see below).
+- `fieri bench` times three fixed cases (a 10-step echo plan, the self-check plan, and 10 direct `echo` processes) and prints JSON with the median and p95 in ms and the commit, SDK, OS, architecture and machine. See [performance](docs/PERFORMANCE.md). It measures only those cases.
 
 What is not provided today:
 
 - OS sandboxing of any kind.
 - Arbitrary C# execution. Plans are not compiled or run as C#, and the script worker is disabled.
 - Durable approved memory. The memory contract is candidate-only.
-- MCP integration. There are no MCP adapters yet.
 - A trusted reviewer registry or key distribution. `fieri review` can sign a review with a different key, but deciding whose key to trust is outside the runtime. Key generation and distribution are not provided.
-- Independent reviewer identity authentication or performance evidence.
+- Independent reviewer authentication, or performance evidence beyond the executor-overhead bench below.
 
 Static analysis and `AssemblyLoadContext` are not security boundaries. Roslyn diagnostics, analyzers and loading assemblies into the current process can inform a decision, but they do not isolate untrusted code; treat them as analysis, never as containment.
 
@@ -129,6 +130,26 @@ Keys are Ed25519 private key files with Unix mode **600** (owner read and write 
 
 Signed evidence is evidence of integrity, not of identity: verification trusts the public key embedded in the file, and `fieri` has no key registry or trust anchor. A review says a second key signed the evidence identity; it is not authentication of a person and it does not approve the run. The full contract, including canonicalization and the review file shape, is in [signed evidence](docs/SIGNED-EVIDENCE.md).
 
+## MCP server (optional)
+
+`src/Fieri.Mcp` is an optional stdio adapter that exposes the same checked execution to MCP clients. It adds nothing to the core runtime: it speaks newline-delimited JSON-RPC 2.0 over stdin/stdout, and nothing reaches stdout except protocol messages (process output and diagnostics go to stderr).
+
+Start it with the caller's policy — the same policy file `fieri run --policy` accepts:
+
+```sh
+dotnet run --project src/Fieri.Mcp -- --policy examples/echo-policy.json
+```
+
+The equivalent entry point, once the project is packaged as the `fieri` tool, is `fieri mcp --policy <file>`. The policy is loaded once at startup and `run_plan` enforces it for every call: a call cannot add capabilities, write roots or network access, and an extra `policy` field in the call arguments is ignored.
+
+After the `initialize` handshake the server offers exactly three tools:
+
+- `analyze` — takes `{"script": "..."}` and returns Roslyn compile diagnostics (`severity`, `code`, `message`, `line`, `column`). The script is never executed.
+- `validate_plan` — takes a plan object with a `steps` array and returns `{"valid": true|false, "message": "..."}` without running anything. An object without a `steps` array is `valid: false`.
+- `run_plan` — takes a plan object with a `steps` array, runs it on the same `PlanExecutor` as the CLI, and returns the published evidence manifest ([`docs/evidence-schema.json`](docs/evidence-schema.json)) as text in `result.content[0].text`. A plan the startup policy refuses comes back as evidence with `"status": "Refused"` and `"succeeded": false`, and no step has run.
+
+A malformed JSON line gets a JSON-RPC parse error (`-32700`), and the same connection keeps serving the next message. The integration tests in `McpServerTests` drive a real server process over stdin/stdout.
+
 ## Quick start
 
 ```sh
@@ -137,9 +158,10 @@ dotnet build Fieri.slnx -c Release
 dotnet test Fieri.slnx -c Release
 dotnet run --project src/Fieri.Cli -- run examples/echo.json
 dotnet run --project src/Fieri.Cli -- analyze examples/invalid.csx
+dotnet run --project src/Fieri.Cli -- bench --warmup 1 --repeat 1
 ```
 
-The final command is expected to return exit code `1`, because the example is intentionally invalid. See [implementation status](docs/IMPLEMENTATION-STATUS.md) for the recorded baseline and [architecture](docs/ARCHITECTURE.md) for the intended boundaries.
+The `analyze` command is expected to return exit code `1`, because the example is intentionally invalid. See [implementation status](docs/IMPLEMENTATION-STATUS.md) for the recorded baseline and [architecture](docs/ARCHITECTURE.md) for the intended boundaries.
 Which platforms have really run restore, build and test is recorded in the [verification matrix](docs/VERIFICATION-MATRIX.md); reproduce it locally with `scripts/verify.sh` or `scripts/verify.ps1`.
 
 ## Documentation map
@@ -153,6 +175,7 @@ Which platforms have really run restore, build and test is recorded in the [veri
 - [Signed evidence](docs/SIGNED-EVIDENCE.md) — the signed evidence and independent review contract.
 - [Implementation status](docs/IMPLEMENTATION-STATUS.md) — reproducible build, test and CLI records.
 - [Verification matrix](docs/VERIFICATION-MATRIX.md) — which platforms have run restore, build and test.
+- [Performance](docs/PERFORMANCE.md) — what `fieri bench` measures, one real run, and what it does not show.
 - [Licensing](docs/LICENSING.md) — current licensing and contribution constraints.
 
 ## Licensing

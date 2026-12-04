@@ -87,6 +87,7 @@ What works today:
 - The CLI can run the trusted `echo` example and compile-check a C# script with Roslyn diagnostics. The script is never executed.
 - A preliminary postcondition API, candidate-memory contract, identity optimizer and deliberately disabled script-worker boundary exist as extension points.
 - A self-check plan runs restore, build and test through the same checked executor (see below).
+- An optional MCP stdio server (`src/Fieri.Mcp`) exposes `analyze`, `validate_plan` and `run_plan` over JSON-RPC 2.0, limited by the `--policy` given at startup (see below).
 - `fieri bench` times three fixed cases (a 10-step echo plan, the self-check plan, and 10 direct `echo` processes) and prints JSON with the median and p95 in ms and the commit, SDK, OS, architecture and machine. See [performance](docs/PERFORMANCE.md). It measures only those cases.
 
 What is not provided today:
@@ -94,7 +95,6 @@ What is not provided today:
 - OS sandboxing of any kind.
 - Arbitrary C# execution. Plans are not compiled or run as C#, and the script worker is disabled.
 - Durable approved memory. The memory contract is candidate-only.
-- MCP integration. There are no MCP adapters yet.
 - Independent reviewer authentication, or performance evidence beyond the executor-overhead bench below.
 
 Static analysis and `AssemblyLoadContext` are not security boundaries. Roslyn diagnostics, analyzers and loading assemblies into the current process can inform a decision, but they do not isolate untrusted code; treat them as analysis, never as containment.
@@ -110,6 +110,26 @@ dotnet run --project src/Fieri.Cli -- run examples/self-check.json
 The capability is allow-listed: only `dotnet` with the verbs `restore`, `build` and `test` and a bounded set of arguments, with no shell. The plan stops at the first failing step and exits `1`. On success or failure it prints its evidence manifest and writes the same manifest to [`docs/self-check-evidence.json`](docs/self-check-evidence.json), recording the plan, the commit at run time, the plan hash, each step's result and exit code, and — for the test step — the exact test counts.
 
 The factory uses this plan as a self-check gate. A task is finished only when `dotnet build Fieri.slnx -c Release`, `dotnet test Fieri.slnx -c Release` and `dotnet run --project src/Fieri.Cli -- run examples/echo.json` pass, and the self-check runs the first two of those (plus restore) under the same authorization and evidence path. The evidence file lets the next reader see what actually ran and what it returned instead of taking a claim on trust. It records a result; it does not approve it. Independent verification remains a separate step, and no improvement is allowed to approve itself.
+
+## MCP server (optional)
+
+`src/Fieri.Mcp` is an optional stdio adapter that exposes the same checked execution to MCP clients. It adds nothing to the core runtime: it speaks newline-delimited JSON-RPC 2.0 over stdin/stdout, and nothing reaches stdout except protocol messages (process output and diagnostics go to stderr).
+
+Start it with the caller's policy — the same policy file `fieri run --policy` accepts:
+
+```sh
+dotnet run --project src/Fieri.Mcp -- --policy examples/echo-policy.json
+```
+
+The equivalent entry point, once the project is packaged as the `fieri` tool, is `fieri mcp --policy <file>`. The policy is loaded once at startup and `run_plan` enforces it for every call: a call cannot add capabilities, write roots or network access, and an extra `policy` field in the call arguments is ignored.
+
+After the `initialize` handshake the server offers exactly three tools:
+
+- `analyze` — takes `{"script": "..."}` and returns Roslyn compile diagnostics (`severity`, `code`, `message`, `line`, `column`). The script is never executed.
+- `validate_plan` — takes a plan object with a `steps` array and returns `{"valid": true|false, "message": "..."}` without running anything. An object without a `steps` array is `valid: false`.
+- `run_plan` — takes a plan object with a `steps` array, runs it on the same `PlanExecutor` as the CLI, and returns the published evidence manifest ([`docs/evidence-schema.json`](docs/evidence-schema.json)) as text in `result.content[0].text`. A plan the startup policy refuses comes back as evidence with `"status": "Refused"` and `"succeeded": false`, and no step has run.
+
+A malformed JSON line gets a JSON-RPC parse error (`-32700`), and the same connection keeps serving the next message. The integration tests in `McpServerTests` drive a real server process over stdin/stdout.
 
 ## Quick start
 

@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 2,
+  "schemaVersion": "1.0",
   "plan": "examples/self-check.json",
   "commit": "fdd3285d571db12c8e0332fc910a3ea251c96ae1",
   "planHash": "5ea279ee5f426e8816aafe33f2bcf8780bef01d0522a5d33ee1d91de1fe49e89",

@@ -64,25 +64,14 @@ public sealed class RunPolicyTests : IDisposable
         Assert.Equal(0, result.ProcessCalls);
     }
 
-    // The echo manifest produced by origin/main (727e3fd) before this change; "commit" varies per checkout.
-    const string EchoEvidenceBefore = """
-        {
-          "schemaVersion": 2,
-          "executor": "Fieri.Core.PlanExecutor",
-          "plan": "examples/echo.json",
-          "commit": null,
-          "planHash": "8e69420e98a7d0c7d07907f8ec64e70b12b2dd227f39e9f1cf6f633acb85276a",
-          "status": "Completed",
-          "succeeded": true,
-          "error": null,
-          "capabilities": [
-            { "name": "echo", "version": null, "effect": "none", "inputSchema": { "message": "string" }, "outputSchema": { "message": "string" } }
-          ],
-          "steps": [
-            { "name": "one", "capability": "echo", "command": null, "argv": null, "result": "passed", "exitCode": null, "error": null }
-          ]
-        }
-        """;
+    // The echo manifest produced before this change: docs/run-evidence.json is main's checked-in capture of
+    // `fieri run examples/echo.json` (T-FIE-13, base 727e3fd). "commit" varies per checkout and is ignored.
+    static JsonObject EchoEvidenceBefore()
+    {
+        var before = JsonNode.Parse(File.ReadAllText(Path.Combine(RepoRoot(), "docs", "run-evidence.json")))!.AsObject();
+        before["commit"] = null;
+        return before;
+    }
 
     // AC1: no --policy, examples/echo.json, exit 0 and the same evidence as before the change.
     [Fact] public async Task WithoutPolicy_EchoExample_ExitsZeroWithUnchangedEvidence()
@@ -92,7 +81,7 @@ public sealed class RunPolicyTests : IDisposable
         Assert.DoesNotContain("policy", result.Err, StringComparison.OrdinalIgnoreCase);
         var actual = JsonNode.Parse(result.Out)!.AsObject();
         actual["commit"] = null;
-        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(EchoEvidenceBefore), actual), actual.ToJsonString());
+        Assert.True(JsonNode.DeepEquals(EchoEvidenceBefore(), actual), actual.ToJsonString());
     }
 
     // AC2: the plan allows the capability (its rights do not limit it) but the policy does not list it.

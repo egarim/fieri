@@ -1,0 +1,34 @@
+{
+  "schemaVersion": "1.0",
+  "executor": "Fieri.Core.PlanExecutor",
+  "plan": "examples/echo.json",
+  "commit": "727e3fd7957a2f2579220507d3b5d66a18e52692",
+  "planHash": "8e69420e98a7d0c7d07907f8ec64e70b12b2dd227f39e9f1cf6f633acb85276a",
+  "status": "Completed",
+  "succeeded": true,
+  "error": null,
+  "capabilities": [
+    {
+      "name": "echo",
+      "version": null,
+      "effect": "none",
+      "inputSchema": {
+        "message": "string"
+      },
+      "outputSchema": {
+        "message": "string"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "name": "one",
+      "capability": "echo",
+      "command": null,
+      "argv": null,
+      "result": "passed",
+      "exitCode": null,
+      "error": null
+    }
+  ]
+}

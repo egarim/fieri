@@ -602,6 +602,12 @@ public static class EvidenceManifest
 {
     public const string NotRun = "not-run";
 
+    /// <summary>
+    /// T-FIE-13: the version of the published evidence shape in <c>docs/evidence-schema.json</c>.
+    /// A change to the structural shape must change this value and be recorded in the schema.
+    /// </summary>
+    public const string SchemaVersion = "1.0";
+
     public static JsonObject Build(string planPath, string? commit, ExecutionEvidence evidence, CapabilityRegistry registry, Plan plan)
     {
         var used = plan.Steps.Select(s => s.Capability).Distinct(StringComparer.Ordinal).OrderBy(n => n, StringComparer.Ordinal);
@@ -649,7 +655,7 @@ public static class EvidenceManifest
         }
         return new JsonObject
         {
-            ["schemaVersion"] = 2,
+            ["schemaVersion"] = SchemaVersion,
             ["executor"] = typeof(PlanExecutor).FullName,
             ["plan"] = planPath.Replace('\\', '/'),
             ["commit"] = commit,

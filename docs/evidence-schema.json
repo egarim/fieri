@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fieri.dev/schemas/evidence-schema.json",
+  "title": "Fieri execution evidence",
+  "description": "Published, versioned shape of the evidence manifest: the JSON printed by `fieri run` and the JSON recorded by `fieri self-check`. Tools may rely on the required fields and on a step's name and result; other fields are optional.",
+  "type": "object",
+  "required": ["schemaVersion", "steps"],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "1.0",
+      "description": "Version of this evidence shape. Changing the structural shape requires a new version."
+    },
+    "executor": { "type": ["string", "null"] },
+    "plan": { "type": ["string", "null"] },
+    "commit": { "type": ["string", "null"] },
+    "planHash": { "type": ["string", "null"] },
+    "status": { "type": ["string", "null"] },
+    "succeeded": { "type": "boolean" },
+    "error": { "type": ["string", "null"] },
+    "capabilities": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "steps": {
+      "type": "array",
+      "description": "One entry per plan step, in plan order. Every entry has a name and a result.",
+      "items": {
+        "type": "object",
+        "required": ["name", "result"],
+        "properties": {
+          "name": { "type": "string", "description": "Step identifier." },
+          "result": { "type": "string", "description": "passed, failed or not-run." },
+          "error": { "type": ["string", "null"] },
+          "tests": { "type": ["object", "null"] },
+          "seconds": { "type": "number" },
+          "capability": { "type": "string" },
+          "command": { "type": ["string", "null"] },
+          "argv": { "type": ["array", "null"] },
+          "exitCode": { "type": ["integer", "null"] },
+          "testCount": { "type": ["integer", "null"] },
+          "errorLine": { "type": ["string", "null"] },
+          "output": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}

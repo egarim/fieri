@@ -4,18 +4,18 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 namespace Fieri.Core;
 
-// T-FIE-18: durable approved memory. A file-backed, append-only skill store: one JSON object per line,
-// each line a "candidate", "approved" or "revoked" record. Nothing is ever rewritten or deleted; an
-// entry's status is the fold of its records. A candidate is a plan and its fingerprint (the canonical
-// plan hash). It becomes Approved only through a fieri review (T-FIE-17) signed by a key different
-// from the key that signed the run's evidence (R-NOREG1: no improvement approves itself). Every
-// approval is verified again each time the store is read, so an approval line written by hand
-// without valid signatures makes the store refuse to load.
+// T-FIE-18: durable approved memory. An append-only skill store: one JSON object per record line, each
+// a "candidate", "approved" or "revoked" record. Nothing is ever rewritten or deleted; an entry's status
+// is the fold of its records. A candidate is a plan and its fingerprint (the canonical plan hash). It
+// becomes Approved only through a fieri review (T-FIE-17) signed by a key different from the key that
+// signed the run's evidence (R-NOREG1: no improvement approves itself). Every approval is verified again
+// each time the store is read, so an approval line written by hand without valid signatures makes the
+// store refuse to load. FileSkillStore keeps the lines in a file; MemorySkillStore keeps them in memory.
 
 /// <summary>Status of a skill store entry.</summary>
 public enum SkillStatus { Pending, Approved, Revoked }
 
-/// <summary>A store file that is malformed, or an operation on a fingerprint the store cannot accept.</summary>
+/// <summary>A store that is malformed, or an operation on a fingerprint the store cannot accept.</summary>
 public sealed class SkillStoreException(string message) : Exception(message);
 
 /// <summary>The current state of one fingerprint in the store.</summary>
@@ -43,50 +43,39 @@ public sealed record SkillEntry(
     public bool Revoked => Status == SkillStatus.Revoked;
 }
 
-/// <summary>The outcome of <see cref="FileSkillStore.Approve"/>. When refused, nothing was written.</summary>
+/// <summary>The outcome of an approval. When refused, nothing was written.</summary>
 public sealed record SkillApproval(string Fingerprint, bool Approved, string? Error, SkillEntry? Entry);
 
-/// <summary>The outcome of <see cref="FileSkillStore.ReplayAsync"/>. <see cref="Evidence"/> is null when nothing ran.</summary>
+/// <summary>The outcome of <see cref="SkillStore.ReplayAsync"/>. <see cref="Evidence"/> is null when nothing ran.</summary>
 public sealed record SkillReplay(string Fingerprint, bool Allowed, string? Reason, ExecutionEvidence? Evidence);
 
 /// <summary>
-/// T-FIE-18: an append-only skill store in a single file of JSON lines. Use <see cref="Add"/> for a
-/// candidate, <see cref="Approve"/> with signed run evidence and an independent review,
-/// <see cref="Revoke"/> to withdraw it, <see cref="Matches"/> to recognise a new run of an approved
-/// skill and <see cref="CanReplay"/> (or <see cref="ReplayAsync"/>) as the replay check before reuse.
+/// T-FIE-18: an append-only skill store of JSON-line records. Use <see cref="Add(string, out bool)"/> for a
+/// candidate, <see cref="Approve"/> or <see cref="TryApprove"/> with signed run evidence and an independent
+/// review, <see cref="Revoke"/> to withdraw it, <see cref="Matches"/> to recognise a new run of an approved
+/// skill and <see cref="TryReplay"/> / <see cref="CanReplay"/> (or <see cref="ReplayAsync"/>) as the replay
+/// check before reuse. <see cref="FileSkillStore"/> keeps the records in a file; <see cref="MemorySkillStore"/>
+/// keeps them only in memory. Both share every rule here.
 /// </summary>
-public sealed class FileSkillStore
+public abstract class SkillStore
 {
-    /// <summary>Environment variable that names the default store file.</summary>
-    public const string StoreVariable = "FIERI_SKILL_STORE";
-
     static readonly JsonSerializerOptions LineJson = new() { WriteIndented = false };
 
     readonly TimeProvider clock;
 
-    public FileSkillStore(string path, TimeProvider? clock = null)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        Path = System.IO.Path.GetFullPath(path);
-        this.clock = clock ?? TimeProvider.System;
-    }
+    protected SkillStore(TimeProvider? clock) => this.clock = clock ?? TimeProvider.System;
 
-    /// <summary>Absolute path of the store file.</summary>
-    public string Path { get; }
+    /// <summary>Where the records live: an absolute file path, or <c>memory</c>.</summary>
+    public abstract string Location { get; }
+
+    /// <summary>Reads every record line. A store with no records returns an empty list.</summary>
+    protected abstract List<string> ReadRecords();
 
     /// <summary>
-    /// The default store file: <c>$FIERI_SKILL_STORE</c> when set, otherwise <c>fieri/skills.jsonl</c> in the
-    /// user's local application data directory (on Linux <c>~/.local/share</c>), so a checkout is not modified.
+    /// Under exclusive access, passes the existing record lines to <paramref name="decide"/> and appends the
+    /// lines it returns, in order; an empty result writes nothing. Existing lines are never rewritten.
     /// </summary>
-    public static string DefaultPath()
-    {
-        var configured = Environment.GetEnvironmentVariable(StoreVariable);
-        if (!string.IsNullOrWhiteSpace(configured)) return System.IO.Path.GetFullPath(configured);
-        var data = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify);
-        if (string.IsNullOrWhiteSpace(data))
-            throw new SkillStoreException($"no local application data directory; set {StoreVariable} or pass --store.");
-        return System.IO.Path.Combine(data, "fieri", "skills.jsonl");
-    }
+    protected abstract void AppendRecords(Func<List<string>, IReadOnlyList<string>> decide);
 
     /// <summary>The fingerprint of a plan: its canonical plan hash in lower-case hex.</summary>
     public static string FingerprintOf(Plan plan) => PlanFingerprint.Compute(plan).ToLowerInvariant();
@@ -98,30 +87,9 @@ public sealed class FileSkillStore
     /// </summary>
     public SkillEntry Add(string planJson, out bool added)
     {
-        ArgumentNullException.ThrowIfNull(planJson);
-        Plan plan;
-        JsonNode? planNode;
-        try
-        {
-            plan = PlanCodec.Parse(planJson);
-            planNode = JsonNode.Parse(planJson);
-        }
-        catch (Exception ex) when (ex is ArgumentException or JsonException)
-        {
-            throw new SkillStoreException($"the candidate plan is not a valid plan: {ex.Message}");
-        }
-        if (new DuplicateIdAnalyzer().Analyze(plan).Any(f => f.Blocking))
-            throw new SkillStoreException("the candidate plan has a missing or duplicate step id.");
-        var fingerprint = FingerprintOf(plan);
-        var record = new JsonObject
-        {
-            ["kind"] = "candidate",
-            ["fingerprint"] = fingerprint,
-            ["plan"] = planNode,
-            ["at"] = Now(),
-        };
+        var record = CandidateRecord(planJson, out var fingerprint);
         var write = true;
-        Append(record, entries => write = !entries.ContainsKey(fingerprint));
+        Append([record], entries => write = !entries.ContainsKey(fingerprint));
         added = write;
         return Find(fingerprint)!;
     }
@@ -140,44 +108,78 @@ public sealed class FileSkillStore
         ArgumentNullException.ThrowIfNull(evidence);
         ArgumentNullException.ThrowIfNull(review);
         fingerprint = Normalize(fingerprint);
-        var record = new JsonObject
-        {
-            ["kind"] = "approved",
-            ["fingerprint"] = fingerprint,
-            ["evidence"] = evidence.DeepClone(),
-            ["review"] = review.DeepClone(),
-            ["at"] = Now(),
-        };
+        var record = ApprovalRecord(fingerprint, evidence, review);
         string? refused = null;
-        Append(record, entries =>
+        Append([record], entries =>
         {
-            if (!entries.TryGetValue(fingerprint, out var entry))
-                refused = $"skill '{fingerprint}' is not in the store.";
-            else if (entry.Status != SkillStatus.Pending)
-                refused = $"skill '{fingerprint}' is {entry.Status.ToString().ToLowerInvariant()}; only a pending candidate can be approved.";
-            else
-            {
-                try
-                {
-                    var (runKey, approvingKey) = CheckApproval(entry, evidence, review);
-                    record["runKey"] = runKey;
-                    record["approvingKey"] = approvingKey;
-                }
-                catch (SkillStoreException ex) { refused = ex.Message; }
-            }
+            refused = entries.TryGetValue(fingerprint, out var entry)
+                ? CheckPending(entry, evidence, review, record)
+                : $"skill '{fingerprint}' is not in the store.";
             return refused is null;
         });
         var current = Find(fingerprint);
         return new SkillApproval(fingerprint, refused is null && current?.Approved == true, refused, current);
     }
 
-    /// <summary>Revokes an entry by fingerprint. The candidate and any approval records stay in the file.</summary>
+    /// <summary>
+    /// Approves a skill candidate given as its plan JSON (the fingerprint is computed from the plan). The
+    /// candidate is recorded only together with its approval: when the run key that signed
+    /// <paramref name="evidence"/> and the key that signed <paramref name="review"/> are the same, or any other
+    /// check fails, this returns false and nothing is written, so a store that was empty stays empty. A plan
+    /// that is already a Pending candidate gets only the approval record.
+    /// </summary>
+    public bool TryApprove(string planJson, JsonObject evidence, JsonObject review, out SkillApproval approval)
+    {
+        ArgumentNullException.ThrowIfNull(evidence);
+        ArgumentNullException.ThrowIfNull(review);
+        JsonObject candidate;
+        string fingerprint;
+        try { candidate = CandidateRecord(planJson, out fingerprint); }
+        catch (SkillStoreException ex)
+        {
+            approval = new SkillApproval("", false, ex.Message, null);
+            return false;
+        }
+        var record = ApprovalRecord(fingerprint, evidence, review);
+        string? refused = null;
+        var addCandidate = false;
+        try
+        {
+            Append([candidate, record], entries =>
+            {
+                if (entries.TryGetValue(fingerprint, out var existing))
+                {
+                    refused = CheckPending(existing, evidence, review, record);
+                    return refused is null;
+                }
+                var pending = new Dictionary<string, SkillEntry>(StringComparer.Ordinal);
+                Apply(pending, candidate.ToJsonString(LineJson));
+                refused = CheckPending(pending[fingerprint], evidence, review, record);
+                addCandidate = refused is null;
+                return refused is null;
+            }, skipFirst: () => !addCandidate);
+        }
+        catch (Exception ex) when (IsStoreFailure(ex))
+        {
+            refused = ex.Message;
+        }
+        SkillEntry? current = null;
+        try { current = Find(fingerprint); }
+        catch (Exception ex) when (IsStoreFailure(ex)) { refused ??= ex.Message; }
+        approval = new SkillApproval(fingerprint, refused is null && current?.Approved == true, refused, current);
+        return approval.Approved;
+    }
+
+    /// <summary>
+    /// Revokes an entry by fingerprint. Its earlier records stay, but it leaves <see cref="List"/> and is
+    /// never matched, replayed or approved again.
+    /// </summary>
     public SkillEntry Revoke(string fingerprint, string? reason = null)
     {
         fingerprint = Normalize(fingerprint);
         var record = new JsonObject { ["kind"] = "revoked", ["fingerprint"] = fingerprint, ["at"] = Now() };
         if (!string.IsNullOrWhiteSpace(reason)) record["reason"] = reason;
-        Append(record, entries =>
+        Append([record], entries =>
         {
             if (!entries.TryGetValue(fingerprint, out var entry))
                 throw new SkillStoreException($"skill '{fingerprint}' is not in the store.");
@@ -188,12 +190,15 @@ public sealed class FileSkillStore
         return Find(fingerprint)!;
     }
 
-    /// <summary>All entries in the order their candidates were added. A missing store file is an empty store.</summary>
-    public IReadOnlyList<SkillEntry> List() => [.. Load(ReadLines()).Values];
+    /// <summary>
+    /// The live entries (pending and approved) in the order their candidates were added. A revoked entry is
+    /// not listed; <see cref="Find"/> still reports it as Revoked. A store with no records is empty.
+    /// </summary>
+    public IReadOnlyList<SkillEntry> List() => [.. Load(ReadRecords()).Values.Where(e => !e.Revoked)];
 
-    /// <summary>The entry for <paramref name="fingerprint"/>, or null.</summary>
+    /// <summary>The entry for <paramref name="fingerprint"/> in any status (including revoked), or null.</summary>
     public SkillEntry? Find(string fingerprint) =>
-        Load(ReadLines()).TryGetValue((fingerprint ?? "").Trim().ToLowerInvariant(), out var entry) ? entry : null;
+        Load(ReadRecords()).TryGetValue((fingerprint ?? "").Trim().ToLowerInvariant(), out var entry) ? entry : null;
 
     /// <summary>
     /// True when a new run of <paramref name="plan"/> is an approved skill: the plan's fingerprint equals
@@ -217,28 +222,35 @@ public sealed class FileSkillStore
     /// The replay check before a stored skill is reused. True only when the fingerprint names an Approved
     /// entry whose stored plan still has that fingerprint and every step is still within the current
     /// <paramref name="policy"/> (capabilities, network and declared writes, relative writes resolved
-    /// against <paramref name="writeBase"/>). Fails closed: any error is false.
+    /// against <paramref name="writeBase"/>). Then <paramref name="skill"/> is the approved candidate and
+    /// <paramref name="plan"/> its executable plan; otherwise both are null. Fails closed: any error is false.
     /// </summary>
+    public bool TryReplay(string fingerprint, RunPolicy policy, out SkillEntry? skill, out Plan? plan, string? writeBase = null) =>
+        ReplayCheck(fingerprint, policy, writeBase, out skill, out plan) is null;
+
+    /// <summary>The replay check without its outputs; see <see cref="TryReplay"/>.</summary>
     public bool CanReplay(string fingerprint, RunPolicy policy, string? writeBase = null) =>
-        ReplayCheck(fingerprint, policy, writeBase, out _) is null;
+        TryReplay(fingerprint, policy, out _, out _, writeBase);
 
     /// <summary>
     /// Runs the stored plan of an approved skill on <paramref name="executor"/> under <paramref name="policy"/>,
-    /// but only when <see cref="CanReplay"/> allows it. When it does not, no step runs and the result is not allowed.
+    /// but only when the replay check allows it. When it does not, no step runs and the result is not allowed.
     /// </summary>
     public async Task<SkillReplay> ReplayAsync(
         string fingerprint, RunPolicy policy, PlanExecutor executor, string? writeBase = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(executor);
-        var refused = ReplayCheck(fingerprint, policy, writeBase, out var plan);
+        var refused = ReplayCheck(fingerprint, policy, writeBase, out _, out var plan);
         if (refused is not null || plan is null) return new SkillReplay(fingerprint ?? "", false, refused, null);
         var evidence = await executor.ExecuteAsync(plan, null, null, policy, cancellationToken);
         return new SkillReplay(fingerprint!, true, null, evidence);
     }
 
-    string? ReplayCheck(string fingerprint, RunPolicy policy, string? writeBase, out Plan? plan)
+    // Null when the replay is allowed (skill and plan are then set); otherwise the reason, with both null.
+    string? ReplayCheck(string fingerprint, RunPolicy policy, string? writeBase, out SkillEntry? skill, out Plan? plan)
     {
         ArgumentNullException.ThrowIfNull(policy);
+        skill = null;
         plan = null;
         try
         {
@@ -253,6 +265,7 @@ public sealed class FileSkillStore
                 if (step is null) return "the plan has an empty step.";
                 if (policy.Violation(step, null, writeBase) is { } denied) return denied;
             }
+            skill = entry;
             plan = stored;
             return null;
         }
@@ -265,7 +278,57 @@ public sealed class FileSkillStore
     static bool IsStoreFailure(Exception ex) =>
         ex is SkillStoreException or IOException or UnauthorizedAccessException or ArgumentException or JsonException;
 
-    // ---- approval check, shared by Approve and by every load ----
+    JsonObject CandidateRecord(string planJson, out string fingerprint)
+    {
+        ArgumentNullException.ThrowIfNull(planJson);
+        Plan plan;
+        JsonNode? planNode;
+        try
+        {
+            plan = PlanCodec.Parse(planJson);
+            planNode = JsonNode.Parse(planJson);
+        }
+        catch (Exception ex) when (ex is ArgumentException or JsonException)
+        {
+            throw new SkillStoreException($"the candidate plan is not a valid plan: {ex.Message}");
+        }
+        if (new DuplicateIdAnalyzer().Analyze(plan).Any(f => f.Blocking))
+            throw new SkillStoreException("the candidate plan has a missing or duplicate step id.");
+        fingerprint = FingerprintOf(plan);
+        return new JsonObject
+        {
+            ["kind"] = "candidate",
+            ["fingerprint"] = fingerprint,
+            ["plan"] = planNode,
+            ["at"] = Now(),
+        };
+    }
+
+    JsonObject ApprovalRecord(string fingerprint, JsonObject evidence, JsonObject review) => new()
+    {
+        ["kind"] = "approved",
+        ["fingerprint"] = fingerprint,
+        ["evidence"] = evidence.DeepClone(),
+        ["review"] = review.DeepClone(),
+        ["at"] = Now(),
+    };
+
+    // Null when the entry is Pending and the approval verifies; the keys are then written into record.
+    static string? CheckPending(SkillEntry entry, JsonObject evidence, JsonObject review, JsonObject record)
+    {
+        if (entry.Status != SkillStatus.Pending)
+            return $"skill '{entry.Fingerprint}' is {entry.Status.ToString().ToLowerInvariant()}; only a pending candidate can be approved.";
+        try
+        {
+            var (runKey, approvingKey) = CheckApproval(entry, evidence, review);
+            record["runKey"] = runKey;
+            record["approvingKey"] = approvingKey;
+            return null;
+        }
+        catch (SkillStoreException ex) { return ex.Message; }
+    }
+
+    // ---- approval check, shared by approval and by every load ----
 
     static (string RunKey, string ApprovingKey) CheckApproval(SkillEntry entry, JsonObject evidence, JsonObject review)
     {
@@ -357,7 +420,7 @@ public sealed class FileSkillStore
         }
     }
 
-    // ---- file access ----
+    // ---- records ----
 
     string Now() => clock.GetUtcNow().ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture);
 
@@ -374,50 +437,19 @@ public sealed class FileSkillStore
             throw new SkillStoreException($"'{fingerprint}' is not a fingerprint (64 hex characters, the plan hash printed by 'skill add').");
     }
 
-    void RefuseLink()
+    // Folds and validates the existing records, lets the caller check the new records (false: write
+    // nothing), then appends them. The new lines must load exactly as a reader will load them later, or
+    // nothing is written. skipFirst, asked after a passing check, drops the first record from the write.
+    void Append(IReadOnlyList<JsonObject> records, Func<IReadOnlyDictionary<string, SkillEntry>, bool> check, Func<bool>? skipFirst = null)
     {
-        var info = new FileInfo(Path);
-        if (info.Exists && info.LinkTarget is not null)
-            throw new SkillStoreException($"the skill store '{Path}' is a symbolic link; refused.");
-    }
-
-    List<string> ReadLines()
-    {
-        RefuseLink();
-        if (!File.Exists(Path)) return [];
-        using var stream = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        return ReadLines(stream);
-    }
-
-    static List<string> ReadLines(Stream stream)
-    {
-        using var reader = new StreamReader(stream, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, leaveOpen: true);
-        var lines = new List<string>();
-        while (reader.ReadLine() is { } line) lines.Add(line);
-        return lines;
-    }
-
-    // Opens the file exclusively, folds and validates the existing records, lets the caller check the
-    // new record (false: write nothing), then writes it as one line at the end. Earlier bytes are never rewritten.
-    void Append(JsonObject record, Func<IReadOnlyDictionary<string, SkillEntry>, bool> check)
-    {
-        RefuseLink();
-        var directory = System.IO.Path.GetDirectoryName(Path);
-        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-        using var stream = new FileStream(Path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
-        var entries = Load(ReadLines(stream));
-        if (!check(entries)) return;
-        var line = record.ToJsonString(LineJson);
-        // The new line must load exactly as a reader will load it later, or it is not written.
-        Load([line], entries);
-        if (stream.Length > 0)
+        AppendRecords(existing =>
         {
-            stream.Seek(-1, SeekOrigin.End);
-            if (stream.ReadByte() != '\n') stream.WriteByte((byte)'\n');
-        }
-        stream.Seek(0, SeekOrigin.End);
-        stream.Write(Encoding.UTF8.GetBytes(line + "\n"));
-        stream.Flush(flushToDisk: true);
+            var entries = Load(existing);
+            if (!check(entries)) return [];
+            var lines = records.Skip(skipFirst?.Invoke() == true ? 1 : 0).Select(r => r.ToJsonString(LineJson)).ToList();
+            Load(lines, entries);
+            return lines;
+        });
     }
 
     static Dictionary<string, SkillEntry> Load(List<string> lines, IReadOnlyDictionary<string, SkillEntry>? start = null)
@@ -479,5 +511,114 @@ public sealed class FileSkillStore
             default:
                 throw new SkillStoreException($"unknown record kind '{kind}'.");
         }
+    }
+}
+
+/// <summary>T-FIE-18: the skill store in a single append-only file of JSON lines.</summary>
+public sealed class FileSkillStore : SkillStore
+{
+    /// <summary>Environment variable that names the default store file.</summary>
+    public const string StoreVariable = "FIERI_SKILL_STORE";
+
+    public FileSkillStore(string path, TimeProvider? clock = null) : base(clock)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        Path = System.IO.Path.GetFullPath(path);
+    }
+
+    /// <summary>Absolute path of the store file.</summary>
+    public string Path { get; }
+
+    /// <inheritdoc />
+    public override string Location => Path;
+
+    /// <summary>
+    /// The default store file: <c>$FIERI_SKILL_STORE</c> when set, otherwise <c>fieri/skills.jsonl</c> in the
+    /// user's local application data directory (on Linux <c>~/.local/share</c>), so a checkout is not modified.
+    /// </summary>
+    public static string DefaultPath()
+    {
+        var configured = Environment.GetEnvironmentVariable(StoreVariable);
+        if (!string.IsNullOrWhiteSpace(configured)) return System.IO.Path.GetFullPath(configured);
+        var data = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify);
+        if (string.IsNullOrWhiteSpace(data))
+            throw new SkillStoreException($"no local application data directory; set {StoreVariable} or pass --store.");
+        return System.IO.Path.Combine(data, "fieri", "skills.jsonl");
+    }
+
+    void RefuseLink()
+    {
+        var info = new FileInfo(Path);
+        if (info.Exists && info.LinkTarget is not null)
+            throw new SkillStoreException($"the skill store '{Path}' is a symbolic link; refused.");
+    }
+
+    /// <inheritdoc />
+    protected override List<string> ReadRecords()
+    {
+        RefuseLink();
+        if (!File.Exists(Path)) return [];
+        using var stream = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        return ReadLines(stream);
+    }
+
+    static List<string> ReadLines(Stream stream)
+    {
+        using var reader = new StreamReader(stream, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+        var lines = new List<string>();
+        while (reader.ReadLine() is { } line) lines.Add(line);
+        return lines;
+    }
+
+    // Opens the file exclusively, then writes the new lines at the end; earlier bytes are never rewritten.
+    /// <inheritdoc />
+    protected override void AppendRecords(Func<List<string>, IReadOnlyList<string>> decide)
+    {
+        RefuseLink();
+        var directory = System.IO.Path.GetDirectoryName(Path);
+        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+        using var stream = new FileStream(Path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+        var added = decide(ReadLines(stream));
+        if (added.Count == 0) return;
+        if (stream.Length > 0)
+        {
+            stream.Seek(-1, SeekOrigin.End);
+            if (stream.ReadByte() != '\n') stream.WriteByte((byte)'\n');
+        }
+        stream.Seek(0, SeekOrigin.End);
+        stream.Write(Encoding.UTF8.GetBytes(string.Concat(added.Select(line => line + "\n"))));
+        stream.Flush(flushToDisk: true);
+    }
+}
+
+/// <summary>
+/// T-FIE-18: the skill store held only in memory, with the same append-only records and rules as
+/// <see cref="FileSkillStore"/>. Nothing touches the disk; the records live as long as the instance.
+/// (Separate from the older <see cref="InMemorySkillStore"/>, which only holds unapproved candidates.)
+/// </summary>
+public sealed class MemorySkillStore(TimeProvider? clock = null) : SkillStore(clock)
+{
+    readonly List<string> records = [];
+    readonly Lock gate = new();
+
+    /// <inheritdoc />
+    public override string Location => "memory";
+
+    /// <summary>A copy of the record lines, oldest first.</summary>
+    public IReadOnlyList<string> Records
+    {
+        get { lock (gate) return [.. records]; }
+    }
+
+    /// <inheritdoc />
+    protected override List<string> ReadRecords()
+    {
+        lock (gate) return [.. records];
+    }
+
+    /// <inheritdoc />
+    protected override void AppendRecords(Func<List<string>, IReadOnlyList<string>> decide)
+    {
+        lock (gate) records.AddRange(decide([.. records]));
     }
 }

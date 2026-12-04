@@ -1,13 +1,15 @@
 # Durable approved memory: the skill store (T-FIE-18)
 
-The skill store keeps candidate plans and the approvals they get. It lives in one file and is
+The skill store keeps candidate plans and the approvals they get. Its records live in one file
+(`FileSkillStore`) or only in memory (`MemorySkillStore`, for tests and embedding); both are
 **append-only**: each operation adds one JSON line, and no line is ever rewritten or deleted. A
 candidate is a plan and its **fingerprint**, which is the plan's canonical hash (`PlanFingerprint.Compute`
 in lower-case hex, the same hash that run evidence records as `planHash`). A candidate becomes
 **Approved** only through a fieri review (see [signed evidence](SIGNED-EVIDENCE.md)) signed by a key
 **different from the key that signed the run**. No improvement approves itself.
 
-Code: `src/Fieri.Core/SkillStore.cs` (`FileSkillStore`, `SkillEntry`, `SkillStatus`, `SkillApproval`,
+Code: `src/Fieri.Core/SkillStore.cs` (the abstract `SkillStore` with every rule, `FileSkillStore`,
+`MemorySkillStore`, `SkillEntry`, `SkillStatus`, `SkillApproval`,
 `SkillReplay`) and `src/Fieri.Cli/Skill.cs` (the `fieri skill` commands). Reviews are checked with the
 existing signing primitives (`EvidenceSigning`, `Ed25519`, `CanonicalJson`); the signing code is unchanged.
 
@@ -45,14 +47,21 @@ modify that repository. Every command prints JSON on stdout. An entry is printed
 
   On success the command appends an `approved` record that holds the evidence, the review, the run key
   and the approving key. It then prints the entry with `approved: true`. In the library,
-  `FileSkillStore.Approve` returns a `SkillApproval` with `Approved` and `Error` and does not throw on a
-  refusal.
+  `SkillStore.Approve` returns a `SkillApproval` with `Approved` and `Error` and does not throw on a
+  refusal. `SkillStore.TryApprove(planJson, evidence, review, out approval)` approves a candidate given as
+  its plan. It returns `false` on any refusal, including self-approval, and then writes nothing: the
+  candidate record is appended only together with its approval, so a store that was empty stays empty.
 - `revoke` appends a `revoked` record for the fingerprint, with an optional reason, and prints the entry
   with `revoked: true`. Earlier records stay in the file. Revoking an entry that is already revoked, or
   an unknown fingerprint, is refused.
-- `list` prints `{"store": path, "skills": [entries]}` in the order the entries were added. A revoked
-  entry shows `revoked: true`, `approved: false` and `reusable: false`. `reusable` is true only for an
-  approved, unrevoked entry, and reuse still needs the replay check below.
+- `list` prints `{"store": path, "skills": [entries]}` with the pending and approved entries in the order
+  they were added. **A revoked entry is not listed**: after `revoke`, its fingerprint is absent from the
+  list. Its records stay in the file, and `SkillStore.Find` still reports it as Revoked. `reusable` is true
+  only for an approved entry, and reuse still needs the replay check below.
+
+`SkillCommand.RunAsync(args, stdout, stderr, workingDirectory, store, token)` runs the same handlers on
+a store passed in (for example a `MemorySkillStore`); `--store` is then a usage error and `store` prints
+as `memory`.
 
 `skill` commands exit 0 on success, 1 on a refusal or an unreadable or invalid store, and 2 on a usage
 error. A missing store file counts as an empty store. `add` creates the store file and its directory.
@@ -68,17 +77,19 @@ store path is a symbolic link, it is refused.
 
 ## Reuse: match and replay check
 
-- `FileSkillStore.Matches(fingerprint, plan)` decides whether a new run is a stored skill. It returns
+- `SkillStore.Matches(fingerprint, plan)` decides whether a new run is a stored skill. It returns
   `true` only when the plan's fingerprint equals `fingerprint` and that entry is **Approved**. A
   pending, revoked or unknown entry, or a different plan, returns `false`.
-- `FileSkillStore.CanReplay(fingerprint, policy, writeBase)` is the replay check before reuse. It
-  returns `true` only when the entry is Approved, its stored plan still has that fingerprint, and every
+- `SkillStore.TryReplay(fingerprint, policy, out skill, out plan, writeBase)` is the replay check before
+  reuse (`CanReplay` is the same check without outputs). It returns `true` only when the entry is Approved, its stored plan still has that fingerprint, and every
   step is still within the **current** `RunPolicy`. That means each step's capability is in the
   allow-list, no step uses the network when the policy forbids it (the plan's own `rights.network` is
   checked too), and declared writes stay under the policy's write roots. A policy narrowed after the
   approval returns `false`, for example an allow-list that contains only `noop` when the plan uses `echo`.
-- `FileSkillStore.ReplayAsync(fingerprint, policy, executor, writeBase)` runs the stored plan on a
-  `PlanExecutor` under that policy, but only when `CanReplay` allows it. Otherwise no step runs, and the
+  When it returns `true`, `skill` is the approved candidate and `plan` its executable plan. When it returns
+  `false` (revoked, pending, unknown, or outside the policy), both are null: no executable plan is produced.
+- `SkillStore.ReplayAsync(fingerprint, policy, executor, writeBase)` runs the stored plan on a
+  `PlanExecutor` under that policy, but only when the replay check allows it. Otherwise no step runs, and the
   result has `Allowed: false`, a reason, and no evidence.
 
 Any error returns `false` (fail closed). Execution keeps its own checks: the policy, the plan's rights

@@ -145,7 +145,9 @@ fieri skill list
 - The fingerprint is the plan's canonical hash. A new candidate is pending. Every command prints JSON. Without `--store`, the store is `$FIERI_SKILL_STORE`, or `fieri/skills.jsonl` in the user's local data directory, so the checkout is not modified.
 - `approve` needs the run's signed evidence for that exact plan and a `fieri review` of that evidence. If the review is signed by the same key that signed the run, the command refuses with `self-approval refused`, exits 1, and the entry stays pending. When approval succeeds, the store records both the run key and the approving key.
 - The store only appends. `revoke` adds a revoked record, and nothing is ever rewritten or deleted. `list` then shows the entry as `revoked: true` and `reusable: false`. Every read checks each approval's signatures again, so an approval line written by hand without a valid review makes the store invalid.
-- A new run is recognised as a stored skill only by `FileSkillStore.Matches`, which requires an approved, unrevoked entry with the same fingerprint. Before reuse, `FileSkillStore.CanReplay` (or `ReplayAsync`, which runs nothing when the check fails) must allow every step under the current `--policy`. A narrowed allow-list returns `false`.
+- A new run is recognised as a stored skill only by `SkillStore.Matches`, which requires an approved, unrevoked entry with the same fingerprint. Before reuse, `SkillStore.TryReplay` (or `CanReplay`, or `ReplayAsync`, which runs nothing when the check fails) must allow every step under the current `--policy`. A narrowed allow-list returns `false` and no plan.
+- A revoked skill is no longer listed by `skill list`. Its records stay in the file, and it is never matched or replayed again.
+- The store is `FileSkillStore` on disk; `MemorySkillStore` applies the same rules in memory only.
 
 The store proves that two different keys took part, not who holds them. The full contract is in [skill store](docs/SKILL-STORE.md).
 

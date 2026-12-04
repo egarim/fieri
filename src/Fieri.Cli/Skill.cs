@@ -3,10 +3,10 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 namespace Fieri.Cli;
 
-// T-FIE-18: "fieri skill add|approve|revoke|list" over the append-only FileSkillStore. Every command
-// prints JSON on stdout. Approval needs the run's signed evidence and a fieri review of it signed by a
+// T-FIE-18: "fieri skill add|approve|revoke|list" over the append-only skill store (a FileSkillStore,
+// or any SkillStore a caller passes in, such as a MemorySkillStore). Every command prints JSON on stdout. Approval needs the run's signed evidence and a fieri review of it signed by a
 // different key; the command never signs anything itself, so it cannot approve on its own behalf.
-static class SkillCommand
+public static class SkillCommand
 {
     internal const string Usage =
         "Usage: fieri skill add <plan.json> [--store store.jsonl] | " +
@@ -16,7 +16,15 @@ static class SkillCommand
 
     static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
 
-    public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
+    /// <summary>Runs a skill command against the store named by <c>--store</c> or the default store file.</summary>
+    public static Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token) =>
+        RunAsync(args, stdout, stderr, workingDirectory, null, token);
+
+    /// <summary>
+    /// Runs a skill command (<paramref name="args"/> starts with "skill"). When <paramref name="store"/> is
+    /// given, every verb uses it and <c>--store</c> is refused as a usage error.
+    /// </summary>
+    public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, SkillStore? store, CancellationToken token)
     {
         if (args.Length < 2) return await UsageAsync(stderr);
         var verb = args[1];
@@ -31,10 +39,11 @@ static class SkillCommand
         if (allowed is null || !TryParse(args[2..], allowed, out var positional, out var options)) return await UsageAsync(stderr);
         if (verb == "approve" && (!options.ContainsKey("--evidence") || !options.ContainsKey("--review"))) return await UsageAsync(stderr);
         if (positional.Count != (verb == "list" ? 0 : 1)) return await UsageAsync(stderr);
+        if (store is not null && options.ContainsKey("--store")) return await UsageAsync(stderr);
 
         try
         {
-            var store = new FileSkillStore(options.TryGetValue("--store", out var storePath)
+            store ??= new FileSkillStore(options.TryGetValue("--store", out var storePath)
                 ? Path.Combine(workingDirectory, storePath)
                 : FileSkillStore.DefaultPath());
             switch (verb)
@@ -45,7 +54,7 @@ static class SkillCommand
                     var entry = store.Add(planJson, out var added);
                     var json = EntryJson(entry);
                     json["added"] = added;
-                    json["store"] = store.Path;
+                    json["store"] = store.Location;
                     return await WriteAsync(stdout, json, 0);
                 }
                 case "approve":
@@ -68,9 +77,10 @@ static class SkillCommand
                 }
                 default:
                 {
+                    // Revoked skills are not listed (SkillStore.List).
                     var skills = new JsonArray();
                     foreach (var entry in store.List()) skills.Add(EntryJson(entry));
-                    return await WriteAsync(stdout, new JsonObject { ["store"] = store.Path, ["skills"] = skills }, 0);
+                    return await WriteAsync(stdout, new JsonObject { ["store"] = store.Location, ["skills"] = skills }, 0);
                 }
             }
         }
@@ -87,7 +97,7 @@ static class SkillCommand
     }
 
     // "reusable" is true only for an approved, unrevoked entry; reuse still needs the replay check
-    // against the current policy (FileSkillStore.CanReplay).
+    // against the current policy (SkillStore.TryReplay).
     static JsonObject EntryJson(SkillEntry entry)
     {
         var capabilities = new JsonArray();

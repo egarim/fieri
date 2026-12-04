@@ -11,7 +11,7 @@ JSON plan -> PlanCodec -> analyzers -> Executor -> evidence
 C# source -> Roslyn diagnostics --------------------^ (analysis only)
 ```
 
-- `Fieri.Core` contains plans, fingerprints, capability execution, evidence, verification contracts, optimization contracts, memory contracts (the in-memory candidate store and, since T-FIE-18, the append-only `FileSkillStore`, whose approvals require a review signed by a key other than the run's; see [SKILL-STORE.md](SKILL-STORE.md)) and the fail-closed script-worker placeholder.
+- `Fieri.Core` contains plans, fingerprints, capability execution, evidence, verification contracts, optimization contracts, memory contracts (the in-memory candidate store and, since T-FIE-18, the append-only `SkillStore` with its file (`FileSkillStore`) and in-memory (`MemorySkillStore`) forms, whose approvals require a review signed by a key other than the run's; see [SKILL-STORE.md](SKILL-STORE.md)) and the fail-closed script-worker placeholder.
 - `Fieri.Compiler` currently performs Roslyn compilation diagnostics only.
 - `Fieri.Cli` exposes `run` and `analyze`. Its built-in runtime capability is the trusted `echo` capability.
 - `Fieri.Tests` covers the clean baseline, CLI behavior, authorization ordering, cancellation-related boundaries, failure stopping, fingerprint checks and the disabled worker.

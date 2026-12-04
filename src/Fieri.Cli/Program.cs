@@ -9,11 +9,11 @@ public sealed record AnalyzeReport(CliDiagnostic[] Diagnostics);
 public static class Program
 {
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    static readonly ObjectSchema EchoSchema = new(new SchemaField("message", SchemaType.String));
+    internal static readonly ObjectSchema EchoSchema = new(new SchemaField("message", SchemaType.String));
 
     // T-FIE-09: the checked-in self-check is the same restore/build/test sequence the acceptance gate
     // runs. It is kept in code so the command works in any checkout without an examples/ file.
-    const string SelfCheckPlan = """
+    internal const string SelfCheckPlan = """
         {
           "evidence": "docs/self-check-evidence.json",
           "steps": [
@@ -47,6 +47,21 @@ public static class Program
             catch (OperationCanceledException) { return 130; }
             catch (Exception ex) { await stderr.WriteLineAsync(ex.Message); return 1; }
         }
+        // T-FIE-16: "bench" times three fixed cases and prints JSON; it never runs a plan from a file.
+        if (args.Length >= 1 && args[0] == "bench")
+        {
+            var (warmup, repeat, help, error) = Bench.Parse(args[1..]);
+            if (help) { await stdout.WriteLineAsync(Bench.Usage); return 0; }
+            if (error is not null) { await stderr.WriteLineAsync($"fieri bench: {error}"); await stderr.WriteLineAsync(Bench.Usage); return 2; }
+            try
+            {
+                var report = await Bench.RunAsync(warmup, repeat, Bench.FindRoot(workingDirectory), processes, stderr, token);
+                await stdout.WriteLineAsync(report.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                return 0;
+            }
+            catch (OperationCanceledException) { return 130; }
+            catch (Exception ex) { await stderr.WriteLineAsync($"fieri bench: {ex.Message}"); return 1; }
+        }
         // T-FIE-12: "run" alone accepts "--policy <file>", before or after the plan path.
         string? policyPath = null;
         if (args.Length == 4 && args[0] == "run")
@@ -56,7 +71,7 @@ public static class Program
         }
         if (args.Length != 2 || args[0] is not ("run" or "analyze") || args[1] == "--policy")
         {
-            await stderr.WriteLineAsync("Usage: fieri run [--policy policy.json] plan.json | fieri analyze script.csx | fieri self-check");
+            await stderr.WriteLineAsync("Usage: fieri run [--policy policy.json] plan.json | fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N]");
             return 2;
         }
         RunPolicy? policy = null;

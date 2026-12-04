@@ -88,13 +88,14 @@ What works today:
 - A preliminary postcondition API, candidate-memory contract, identity optimizer and deliberately disabled script-worker boundary exist as extension points.
 - A self-check plan runs restore, build and test through the same checked executor (see below).
 - An optional MCP stdio server (`src/Fieri.Mcp`) exposes `analyze`, `validate_plan` and `run_plan` over JSON-RPC 2.0, limited by the `--policy` given at startup (see below).
+- `fieri bench` times three fixed cases (a 10-step echo plan, the self-check plan, and 10 direct `echo` processes) and prints JSON with the median and p95 in ms and the commit, SDK, OS, architecture and machine. See [performance](docs/PERFORMANCE.md). It measures only those cases.
 
 What is not provided today:
 
 - OS sandboxing of any kind.
 - Arbitrary C# execution. Plans are not compiled or run as C#, and the script worker is disabled.
 - Durable approved memory. The memory contract is candidate-only.
-- Independent reviewer authentication or performance evidence.
+- Independent reviewer authentication, or performance evidence beyond the executor-overhead bench below.
 
 Static analysis and `AssemblyLoadContext` are not security boundaries. Roslyn diagnostics, analyzers and loading assemblies into the current process can inform a decision, but they do not isolate untrusted code; treat them as analysis, never as containment.
 
@@ -138,9 +139,10 @@ dotnet build Fieri.slnx -c Release
 dotnet test Fieri.slnx -c Release
 dotnet run --project src/Fieri.Cli -- run examples/echo.json
 dotnet run --project src/Fieri.Cli -- analyze examples/invalid.csx
+dotnet run --project src/Fieri.Cli -- bench --warmup 1 --repeat 1
 ```
 
-The final command is expected to return exit code `1`, because the example is intentionally invalid. See [implementation status](docs/IMPLEMENTATION-STATUS.md) for the recorded baseline and [architecture](docs/ARCHITECTURE.md) for the intended boundaries.
+The `analyze` command is expected to return exit code `1`, because the example is intentionally invalid. See [implementation status](docs/IMPLEMENTATION-STATUS.md) for the recorded baseline and [architecture](docs/ARCHITECTURE.md) for the intended boundaries.
 Which platforms have really run restore, build and test is recorded in the [verification matrix](docs/VERIFICATION-MATRIX.md); reproduce it locally with `scripts/verify.sh` or `scripts/verify.ps1`.
 
 ## Documentation map
@@ -153,6 +155,7 @@ Which platforms have really run restore, build and test is recorded in the [veri
 - [Factory handover](docs/FACTORY.md) — implementation order, acceptance gates and the handover prompt.
 - [Implementation status](docs/IMPLEMENTATION-STATUS.md) — reproducible build, test and CLI records.
 - [Verification matrix](docs/VERIFICATION-MATRIX.md) — which platforms have run restore, build and test.
+- [Performance](docs/PERFORMANCE.md) — what `fieri bench` measures, one real run, and what it does not show.
 - [Licensing](docs/LICENSING.md) — current licensing and contribution constraints.
 
 ## Licensing

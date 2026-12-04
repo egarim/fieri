@@ -288,10 +288,24 @@ public static class Program
             };
 
             var reviewPath = ReviewPath(evidencePath);
-            try { await File.WriteAllTextAsync(reviewPath, review.ToJsonString(IndentedJson) + "\n", token); }
+            // T-FIE-17: the review file goes through the same safe write as evidence, so a symbolic
+            // link planted at the review path is refused instead of redirecting the write.
+            ProjectCheckResult written;
+            try
+            {
+                written = await EvidencePathPolicy.WriteAsync(
+                    Path.GetDirectoryName(reviewPath)!, Path.GetFileName(reviewPath),
+                    review.ToJsonString(IndentedJson) + "\n", token);
+            }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 await stderr.WriteLineAsync($"fieri: the review could not be written: {ex.Message}");
+                return 1;
+            }
+            if (!written.Allowed)
+            {
+                await stderr.WriteLineAsync($"fieri: the review could not be written: {written.Error}");
                 return 1;
             }
             await stdout.WriteLineAsync($"fieri: review written: {reviewPath}");

@@ -109,6 +109,10 @@ fields (same canonicalization rules as evidence):
 }
 ```
 
+The review file is written with the same symlink-refusing safe write used for evidence: the content
+goes to a new temporary file that is renamed over the target, and a symbolic link already present
+at `<name>.review.json` is refused rather than followed, leaving its target untouched.
+
 If the reviewer key is the same key that signed the evidence, the command exits `1`, prints
 `self-review refused`, and does not create or modify any review file.
 

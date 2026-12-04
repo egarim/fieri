@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Fieri.Cli;
 using Fieri.Core;
 using Xunit;
@@ -324,5 +325,63 @@ public sealed class SymlinkRefusalTests
         var result = ProcessPolicy.CheckProject(repository.Path, "p.csproj");
         Assert.False(result.Allowed);
         Assert.Contains("outside the repository", result.Error);
+    }
+
+    static string WriteMode600Key(string directory, string name)
+    {
+        var path = System.IO.Path.Combine(directory, name);
+        File.WriteAllText(path, Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)) + "\n");
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        return path;
+    }
+
+    // T-FIE-17: a review file is written through the same safe write as evidence. A symbolic link
+    // planted at "<evidence>.review.json" is refused and its target is left untouched; without the
+    // link the same review is written normally.
+    [SymlinkFact]
+    public async Task Review_Refuses_ReviewPathSymlink()
+    {
+        using var work = new TempDirectory();
+        using var outside = new TempDirectory();
+        var evidencePath = System.IO.Path.Combine(work.Path, "signed.json");
+        var runKeyPath = WriteMode600Key(work.Path, "run.key");
+        var reviewerKeyPath = WriteMode600Key(work.Path, "reviewer.key");
+
+        var evidence = new JsonObject
+        {
+            ["schemaVersion"] = "1.0",
+            ["plan"] = "examples/echo.json",
+            ["planHash"] = new string('a', 64),
+            ["commit"] = new string('b', 40),
+        };
+        using (var runKey = SigningKey.Load(runKeyPath)) EvidenceSigning.Sign(evidence, runKey);
+        File.WriteAllText(evidencePath, evidence.ToJsonString() + "\n");
+
+        var reviewPath = System.IO.Path.Combine(work.Path, "signed.review.json");
+        var target = System.IO.Path.Combine(outside.Path, "target.json");
+        const string original = "{\"untouched\":true}\n";
+        File.WriteAllText(target, original);
+        CreateLink(reviewPath, target);
+
+        var stderr = new StringWriter();
+        var exit = await Program.RunAsync(
+            ["review", evidencePath, "--key", reviewerKeyPath], new StringWriter(), stderr, work.Path, new RecordingRunner());
+
+        Assert.NotEqual(0, exit);
+        Assert.Contains("symbolic link", stderr.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(original, File.ReadAllText(target));
+        Assert.NotNull(new FileInfo(reviewPath).LinkTarget);
+
+        // Control: without the link the same review is written.
+        File.Delete(reviewPath);
+        var controlOut = new StringWriter();
+        var controlErr = new StringWriter();
+        var controlExit = await Program.RunAsync(
+            ["review", evidencePath, "--key", reviewerKeyPath], controlOut, controlErr, work.Path, new RecordingRunner());
+        Assert.True(controlExit == 0, controlErr.ToString());
+        Assert.True(File.Exists(reviewPath));
+        var review = JsonNode.Parse(File.ReadAllText(reviewPath))!.AsObject();
+        Assert.Equal("review", review["kind"]!.GetValue<string>());
     }
 }

@@ -95,6 +95,7 @@ What is not provided today:
 - OS sandboxing of any kind.
 - Arbitrary C# execution. Plans are not compiled or run as C#, and the script worker is disabled.
 - Durable approved memory. The memory contract is candidate-only.
+- A trusted reviewer registry or key distribution. `fieri review` can sign a review with a different key, but deciding whose key to trust is outside the runtime. Key generation and distribution are not provided.
 - Independent reviewer authentication, or performance evidence beyond the executor-overhead bench below.
 
 Static analysis and `AssemblyLoadContext` are not security boundaries. Roslyn diagnostics, analyzers and loading assemblies into the current process can inform a decision, but they do not isolate untrusted code; treat them as analysis, never as containment.
@@ -110,6 +111,24 @@ dotnet run --project src/Fieri.Cli -- run examples/self-check.json
 The capability is allow-listed: only `dotnet` with the verbs `restore`, `build` and `test` and a bounded set of arguments, with no shell. The plan stops at the first failing step and exits `1`. On success or failure it prints its evidence manifest and writes the same manifest to [`docs/self-check-evidence.json`](docs/self-check-evidence.json), recording the plan, the commit at run time, the plan hash, each step's result and exit code, and — for the test step — the exact test counts.
 
 The factory uses this plan as a self-check gate. A task is finished only when `dotnet build Fieri.slnx -c Release`, `dotnet test Fieri.slnx -c Release` and `dotnet run --project src/Fieri.Cli -- run examples/echo.json` pass, and the self-check runs the first two of those (plus restore) under the same authorization and evidence path. The evidence file lets the next reader see what actually ran and what it returned instead of taking a claim on trust. It records a result; it does not approve it. Independent verification remains a separate step, and no improvement is allowed to approve itself.
+
+## Signed evidence and independent reviews
+
+A run can sign the evidence it produces, and a different key can sign a review of that evidence. Three commands form the contract:
+
+```sh
+fieri run --sign run.key examples/echo.json
+fieri verify-evidence evidence.json
+fieri review evidence.json --key reviewer.key
+```
+
+- `fieri run --sign <keyfile> <plan.json>` keeps the manifest exactly as it is for an unsigned run and adds a signed top-level `signer` public key and a top-level `signature` object: the Ed25519 algorithm, the public key, and a base64 signature. The signature covers the **canonical JSON** of every other evidence field — object keys sorted lexicographically, arrays in order, no insignificant whitespace — so any change to the evidence, including `planHash` or `commit`, invalidates it. Unsigned runs have neither member and are unchanged.
+- `fieri verify-evidence <signed-evidence.json>` needs only the public key the evidence carries. It reports `environment mismatch` when the recorded commit differs from the current checkout, `signature mismatch` when the Ed25519 signature does not verify (for example after tampering or when a different key's signature was substituted), and `plan fingerprint mismatch` when `planHash` does not match the plan named by the evidence. On success it prints `signature OK` and `plan fingerprint OK` and exits `0`.
+- `fieri review <signed-evidence.json> --key <reviewer.key>` verifies the evidence signature and signs an attestation with the reviewer's key, writing it next to the evidence as `<name>.review.json` (for example `evidence.review.json`). The review file carries the evidence identity, the reviewer's public key, and a signature over the canonical review content. Using the same key that signed the run is refused as `self-review refused`, and no review file is created or modified.
+
+Keys are Ed25519 private key files with Unix mode **600** (owner read and write only). A file with looser permissions is refused with a diagnostic that names mode 600, and the plan does not run for `run --sign`. The file may hold a base64 32-byte seed, 64 hex characters, or a PKCS#8 Ed25519 key in PEM or DER form. Fieri never generates or distributes keys and never prints private key material. Signing and verification use only .NET built-in cryptography and implement Ed25519 as specified by RFC 8032.
+
+Signed evidence is evidence of integrity, not of identity: verification trusts the public key embedded in the file, and `fieri` has no key registry or trust anchor. A review says a second key signed the evidence identity; it is not authentication of a person and it does not approve the run. The full contract, including canonicalization and the review file shape, is in [signed evidence](docs/SIGNED-EVIDENCE.md).
 
 ## MCP server (optional)
 
@@ -153,6 +172,7 @@ Which platforms have really run restore, build and test is recorded in the [veri
 - [Audit and evidence](docs/AUDIT.md) — what was inspected, what is evidenced, and open risks.
 - [Roadmap](docs/ROADMAP.md) — staged work with release gates.
 - [Factory handover](docs/FACTORY.md) — implementation order, acceptance gates and the handover prompt.
+- [Signed evidence](docs/SIGNED-EVIDENCE.md) — the signed evidence and independent review contract.
 - [Implementation status](docs/IMPLEMENTATION-STATUS.md) — reproducible build, test and CLI records.
 - [Verification matrix](docs/VERIFICATION-MATRIX.md) — which platforms have run restore, build and test.
 - [Performance](docs/PERFORMANCE.md) — what `fieri bench` measures, one real run, and what it does not show.

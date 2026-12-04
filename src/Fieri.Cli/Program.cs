@@ -1,6 +1,8 @@
 using Fieri.Core;
 using Fieri.Compiler;
+using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 namespace Fieri.Cli;
 
 public sealed record CliDiagnostic(string Code, string Message, int Line, int Column, string Severity);
@@ -9,7 +11,13 @@ public sealed record AnalyzeReport(CliDiagnostic[] Diagnostics);
 public static class Program
 {
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
     internal static readonly ObjectSchema EchoSchema = new(new SchemaField("message", SchemaType.String));
+
+    const string Usage =
+        "Usage: fieri run [--policy policy.json] [--sign key] plan.json | " +
+        "fieri verify-evidence evidence.json | fieri review evidence.json --key reviewer.key | " +
+        "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N]";
 
     // T-FIE-09: the checked-in self-check is the same restore/build/test sequence the acceptance gate
     // runs. It is kept in code so the command works in any checkout without an examples/ file.
@@ -38,42 +46,82 @@ public static class Program
     // Same as above with an injectable process runner for Fieri.Process.Run (tests may use a fake).
     public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token = default)
     {
-        if (args.Length == 1 && args[0] == "self-check")
+        try
         {
-            try
-            {
+            if (args.Length == 1 && args[0] == "self-check")
                 return await RunTypedAsync("self-check", PlanCodec.Parse(SelfCheckPlan), stdout, stderr, workingDirectory, processes, token);
-            }
-            catch (OperationCanceledException) { return 130; }
-            catch (Exception ex) { await stderr.WriteLineAsync(ex.Message); return 1; }
-        }
-        // T-FIE-16: "bench" times three fixed cases and prints JSON; it never runs a plan from a file.
-        if (args.Length >= 1 && args[0] == "bench")
-        {
-            var (warmup, repeat, help, error) = Bench.Parse(args[1..]);
-            if (help) { await stdout.WriteLineAsync(Bench.Usage); return 0; }
-            if (error is not null) { await stderr.WriteLineAsync($"fieri bench: {error}"); await stderr.WriteLineAsync(Bench.Usage); return 2; }
-            try
+            if (args.Length > 0)
             {
-                var report = await Bench.RunAsync(warmup, repeat, Bench.FindRoot(workingDirectory), processes, stderr, token);
-                await stdout.WriteLineAsync(report.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-                return 0;
+                switch (args[0])
+                {
+                    case "verify-evidence":
+                        return await VerifyEvidenceAsync(args, stdout, stderr, workingDirectory, token);
+                    case "review":
+                        return await ReviewAsync(args, stdout, stderr, workingDirectory, token);
+                    case "run":
+                        return await RunCommandAsync(args, stdout, stderr, workingDirectory, processes, token);
+                    case "analyze":
+                        return await AnalyzeAsync(args, stdout, stderr, workingDirectory, token);
+                    case "bench":
+                        return await BenchAsync(args, stdout, stderr, workingDirectory, processes, token);
+                }
             }
-            catch (OperationCanceledException) { return 130; }
-            catch (Exception ex) { await stderr.WriteLineAsync($"fieri bench: {ex.Message}"); return 1; }
-        }
-        // T-FIE-12: "run" alone accepts "--policy <file>", before or after the plan path.
-        string? policyPath = null;
-        if (args.Length == 4 && args[0] == "run")
-        {
-            if (args[1] == "--policy" && args[2] != "--policy" && args[3] != "--policy") { policyPath = args[2]; args = ["run", args[3]]; }
-            else if (args[2] == "--policy" && args[1] != "--policy" && args[3] != "--policy") { policyPath = args[3]; args = ["run", args[1]]; }
-        }
-        if (args.Length != 2 || args[0] is not ("run" or "analyze") || args[1] == "--policy")
-        {
-            await stderr.WriteLineAsync("Usage: fieri run [--policy policy.json] plan.json | fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N]");
+            await stderr.WriteLineAsync(Usage);
             return 2;
         }
+        catch (OperationCanceledException) { return 130; }
+        catch (Exception ex) { await stderr.WriteLineAsync(ex.Message); return 1; }
+    }
+
+    // T-FIE-16: "bench" times three fixed cases and prints JSON; it never runs a plan from a file.
+    static async Task<int> BenchAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token)
+    {
+        var (warmup, repeat, help, error) = Bench.Parse(args[1..]);
+        if (help) { await stdout.WriteLineAsync(Bench.Usage); return 0; }
+        if (error is not null) { await stderr.WriteLineAsync($"fieri bench: {error}"); await stderr.WriteLineAsync(Bench.Usage); return 2; }
+        try
+        {
+            var report = await Bench.RunAsync(warmup, repeat, Bench.FindRoot(workingDirectory), processes, stderr, token);
+            await stdout.WriteLineAsync(report.ToJsonString(IndentedJson));
+            return 0;
+        }
+        catch (OperationCanceledException) { return 130; }
+        catch (Exception ex) { await stderr.WriteLineAsync($"fieri bench: {ex.Message}"); return 1; }
+    }
+
+    // T-FIE-12: "run" accepts "--policy <file>", before or after the plan path.
+    // T-FIE-17: "run" also accepts "--sign <keyfile>", in any position. The key is loaded (and its
+    // mode 600 requirement enforced) before the plan is read, so a bad key runs nothing.
+    static async Task<int> RunCommandAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token)
+    {
+        string? policyPath = null, signPath = null, planPath = null;
+        for (var i = 1; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (arg == "--policy" || arg == "--sign")
+            {
+                if (++i >= args.Length || args[i].StartsWith("--", StringComparison.Ordinal))
+                {
+                    await stderr.WriteLineAsync(Usage);
+                    return 2;
+                }
+                if (arg == "--policy") policyPath = args[i];
+                else signPath = args[i];
+                continue;
+            }
+            if (arg.StartsWith("--", StringComparison.Ordinal) || planPath is not null)
+            {
+                await stderr.WriteLineAsync(Usage);
+                return 2;
+            }
+            planPath = arg;
+        }
+        if (planPath is null)
+        {
+            await stderr.WriteLineAsync(Usage);
+            return 2;
+        }
+
         RunPolicy? policy = null;
         if (policyPath is not null)
         {
@@ -86,31 +134,250 @@ public static class Program
                 return 1;
             }
         }
+
+        SigningKey? signingKey = null;
+        if (signPath is not null)
+        {
+            try { signingKey = SigningKey.Load(Path.Combine(workingDirectory, signPath)); }
+            catch (SigningKeyException ex)
+            {
+                await stderr.WriteLineAsync($"fieri: {ex.Message}");
+                return 1;
+            }
+        }
+        using var key = signingKey;
+
+        var source = await File.ReadAllTextAsync(Path.Combine(workingDirectory, planPath), token);
+        var plan = PlanCodec.Parse(source);
+        var blocking = new AnalysisPipeline([new DuplicateIdAnalyzer()]).Analyze(plan);
+        if (blocking.Any(f => f.Blocking)) { await stdout.WriteLineAsync(JsonSerializer.Serialize(blocking, Json)); return 1; }
+        // T-FIE-08: every plan, echo included, runs on the registry-backed PlanExecutor.
+        return await RunTypedAsync(planPath, plan, stdout, stderr, workingDirectory, processes, token, policy, signingKey);
+    }
+
+    static async Task<int> AnalyzeAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
+    {
+        if (args.Length != 2)
+        {
+            await stderr.WriteLineAsync(Usage);
+            return 2;
+        }
+        var source = await File.ReadAllTextAsync(Path.Combine(workingDirectory, args[1]), token);
+        // Compilation diagnostics only; the script is never executed.
+        var findings = ScriptAnalysis.Analyze(source, token);
+        var report = new AnalyzeReport(findings.Select(f => new CliDiagnostic(f.Id, f.Message, f.Line, f.Column, f.Severity)).ToArray());
+        await stdout.WriteLineAsync(JsonSerializer.Serialize(report, Json));
+        return findings.Any(d => d.Severity == "Error") ? 1 : 0;
+    }
+
+    // T-FIE-17: checks the Ed25519 signature over the canonical unsigned evidence, the recorded
+    // environment (commit) and the plan fingerprint. The private key is never needed or printed.
+    static async Task<int> VerifyEvidenceAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
+    {
+        if (args.Length != 2)
+        {
+            await stderr.WriteLineAsync(Usage);
+            return 2;
+        }
+        var evidence = await ReadJsonObjectAsync(Path.Combine(workingDirectory, args[1]), "evidence", stderr, token);
+        if (evidence is null) return 1;
+        if (evidence["signature"] is not JsonObject)
+        {
+            await stderr.WriteLineAsync("fieri: signature missing: the evidence is not signed.");
+            return 1;
+        }
+
+        // The recorded commit is part of the signed evidence. It is compared with this checkout before
+        // the signature so a commit that no longer describes the environment is named as such.
+        var recordedCommit = StringField(evidence, "commit");
+        var currentCommit = GitCommit.TryRead(workingDirectory);
+        if (!string.IsNullOrEmpty(recordedCommit) && currentCommit is not null &&
+            !string.Equals(recordedCommit, currentCommit, StringComparison.OrdinalIgnoreCase))
+        {
+            await stderr.WriteLineAsync($"fieri: environment mismatch: the evidence records commit {recordedCommit}, but the current checkout is {currentCommit}.");
+            return 1;
+        }
+
+        if (!EvidenceSigning.TryVerify(evidence, out _, out _, out var signatureError))
+        {
+            await stderr.WriteLineAsync($"fieri: signature mismatch: {signatureError}");
+            return 1;
+        }
+
+        if (await PlanFingerprintProblemAsync(evidence, workingDirectory, token) is { } planProblem)
+        {
+            await stderr.WriteLineAsync($"fieri: plan fingerprint mismatch: {planProblem}");
+            return 1;
+        }
+
+        await stdout.WriteLineAsync("fieri: signature OK");
+        await stdout.WriteLineAsync("fieri: plan fingerprint OK");
+        return 0;
+    }
+
+    static async Task<string?> PlanFingerprintProblemAsync(JsonObject evidence, string workingDirectory, CancellationToken token)
+    {
+        var planField = StringField(evidence, "plan");
+        var planHash = StringField(evidence, "planHash");
+        if (string.IsNullOrWhiteSpace(planField)) return "the evidence does not name a plan.";
+        if (string.IsNullOrWhiteSpace(planHash)) return "the evidence does not carry a planHash.";
+        var root = Path.GetFullPath(workingDirectory);
+        string full;
+        try { full = Path.GetFullPath(Path.Combine(root, planField)); }
+        catch (Exception ex) { return $"the plan path '{planField}' could not be resolved: {ex.Message}"; }
+        if (!ProcessPolicy.IsInside(root, full)) return $"the plan path '{planField}' resolves outside the working directory.";
+        if (!File.Exists(full)) return $"the plan '{planField}' was not found in the working directory.";
+        string source;
+        try { source = await File.ReadAllTextAsync(full, token); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return $"the plan '{planField}' could not be read: {ex.Message}"; }
+        Plan plan;
+        try { plan = PlanCodec.Parse(source); }
+        catch (ArgumentException ex) { return $"the plan '{planField}' is not valid: {ex.Message}"; }
+        var actual = PlanFingerprint.Compute(plan).ToLowerInvariant();
+        return string.Equals(actual, planHash.Trim().ToLowerInvariant(), StringComparison.Ordinal)
+            ? null
+            : $"the planHash does not match the plan '{planField}'.";
+    }
+
+    // T-FIE-17: signs an independent review of already-signed evidence with a different key. The
+    // review is written next to the evidence as "<name>.review.json". The same key that signed the
+    // evidence is refused as self-review, and no review file is created or changed then.
+    static async Task<int> ReviewAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
+    {
+        if (args.Length != 4)
+        {
+            await stderr.WriteLineAsync(Usage);
+            return 2;
+        }
+        string evidenceArg, keyArg;
+        if (args[1] == "--key") { keyArg = args[2]; evidenceArg = args[3]; }
+        else if (args[2] == "--key") { evidenceArg = args[1]; keyArg = args[3]; }
+        else
+        {
+            await stderr.WriteLineAsync(Usage);
+            return 2;
+        }
+        if (evidenceArg == "--key" || keyArg == "--key")
+        {
+            await stderr.WriteLineAsync(Usage);
+            return 2;
+        }
+
+        var evidencePath = Path.GetFullPath(Path.Combine(workingDirectory, evidenceArg));
+        var evidence = await ReadJsonObjectAsync(evidencePath, "evidence", stderr, token);
+        if (evidence is null) return 1;
+        if (!EvidenceSigning.TryVerify(evidence, out var evidencePublicKey, out var evidenceSignature, out var signatureError))
+        {
+            await stderr.WriteLineAsync($"fieri: signature mismatch: {signatureError}");
+            return 1;
+        }
+
+        SigningKey reviewer;
+        try { reviewer = SigningKey.Load(Path.Combine(workingDirectory, keyArg)); }
+        catch (SigningKeyException ex)
+        {
+            await stderr.WriteLineAsync($"fieri: {ex.Message}");
+            return 1;
+        }
+        using (reviewer)
+        {
+            if (CryptographicOperations.FixedTimeEquals(evidencePublicKey, reviewer.PublicKey))
+            {
+                await stderr.WriteLineAsync("fieri: self-review refused: the review key is the same key that signed the evidence.");
+                return 1;
+            }
+
+            var review = new JsonObject
+            {
+                ["schemaVersion"] = EvidenceManifest.SchemaVersion,
+                ["kind"] = "review",
+                ["evidence"] = evidenceArg.Replace('\\', '/'),
+                ["evidencePlanHash"] = StringField(evidence, "planHash"),
+                ["evidenceCommit"] = StringField(evidence, "commit"),
+                ["evidenceSignature"] = Convert.ToBase64String(evidenceSignature),
+                ["reviewerPublicKey"] = reviewer.PublicKeyBase64,
+            };
+            var reviewSignature = reviewer.Sign(CanonicalJson.Utf8(review));
+            review["signature"] = new JsonObject
+            {
+                ["algorithm"] = EvidenceSigning.Algorithm,
+                ["publicKey"] = reviewer.PublicKeyBase64,
+                ["signature"] = Convert.ToBase64String(reviewSignature),
+            };
+
+            var reviewPath = ReviewPath(evidencePath);
+            // T-FIE-17: the review file goes through the same safe write as evidence, so a symbolic
+            // link planted at the review path is refused instead of redirecting the write.
+            ProjectCheckResult written;
+            try
+            {
+                written = await EvidencePathPolicy.WriteAsync(
+                    Path.GetDirectoryName(reviewPath)!, Path.GetFileName(reviewPath),
+                    review.ToJsonString(IndentedJson) + "\n", token);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                await stderr.WriteLineAsync($"fieri: the review could not be written: {ex.Message}");
+                return 1;
+            }
+            if (!written.Allowed)
+            {
+                await stderr.WriteLineAsync($"fieri: the review could not be written: {written.Error}");
+                return 1;
+            }
+            await stdout.WriteLineAsync($"fieri: review written: {reviewPath}");
+            return 0;
+        }
+    }
+
+    static string ReviewPath(string evidenceFullPath)
+    {
+        var name = Path.GetFileName(evidenceFullPath);
+        var stem = name.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ? name[..^".json".Length] : name;
+        return Path.Combine(Path.GetDirectoryName(evidenceFullPath) ?? ".", stem + ".review.json");
+    }
+
+    static async Task<JsonObject?> ReadJsonObjectAsync(string path, string what, TextWriter stderr, CancellationToken token)
+    {
+        string text;
+        try { text = await File.ReadAllTextAsync(path, token); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            await stderr.WriteLineAsync($"fieri: the {what} could not be read: {ex.Message}");
+            return null;
+        }
         try
         {
-            var source = await File.ReadAllTextAsync(Path.Combine(workingDirectory, args[1]), token);
-            if (args[0] == "analyze")
-            {
-                // Compilation diagnostics only; the script is never executed.
-                var findings = ScriptAnalysis.Analyze(source, token);
-                var report = new AnalyzeReport(findings.Select(f => new CliDiagnostic(f.Id, f.Message, f.Line, f.Column, f.Severity)).ToArray());
-                await stdout.WriteLineAsync(JsonSerializer.Serialize(report, Json));
-                return findings.Any(d => d.Severity == "Error") ? 1 : 0;
-            }
-            var plan = PlanCodec.Parse(source);
-            var blocking = new AnalysisPipeline([new DuplicateIdAnalyzer()]).Analyze(plan);
-            if (blocking.Any(f => f.Blocking)) { await stdout.WriteLineAsync(JsonSerializer.Serialize(blocking, Json)); return 1; }
-            // T-FIE-08: every plan, echo included, runs on the registry-backed PlanExecutor.
-            return await RunTypedAsync(args[1], plan, stdout, stderr, workingDirectory, processes, token, policy);
+            if (JsonNode.Parse(text) is JsonObject value) return value;
         }
-        catch (OperationCanceledException) { return 130; }
-        catch (Exception ex) { await stderr.WriteLineAsync(ex.Message); return 1; }
+        catch (JsonException ex)
+        {
+            await stderr.WriteLineAsync($"fieri: the {what} is not valid JSON: {ex.Message}");
+            return null;
+        }
+        await stderr.WriteLineAsync($"fieri: the {what} is not a JSON object.");
+        return null;
+    }
+
+    static string? StringField(JsonObject value, string name)
+    {
+        try
+        {
+            return value[name] is JsonValue field && field.GetValueKind() == JsonValueKind.String ? field.GetValue<string>() : null;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+        {
+            return null;
+        }
     }
 
     // T-FIE-07: typed plans run on the PlanExecutor with only the typed Fieri.Process.Run capability, and
     // produce an evidence manifest (stdout, and the plan's "evidence" path when it declares one).
     // T-FIE-09: a declared evidence path that is a symbolic link is refused before anything runs.
-    static async Task<int> RunTypedAsync(string planPath, Plan plan, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token, RunPolicy? policy = null)
+    // T-FIE-17: with a signing key the manifest carries a top-level "signature"; unsigned output is unchanged.
+    static async Task<int> RunTypedAsync(string planPath, Plan plan, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token, RunPolicy? policy = null, SigningKey? signingKey = null)
     {
         var root = Path.GetFullPath(workingDirectory);
         if (plan.Evidence is not null)
@@ -154,13 +421,14 @@ public static class Program
         }
         var commit = GitCommit.TryRead(root);
         if (commit is null) await stderr.WriteLineAsync("fieri: warning: the current git commit could not be read; evidence commit is null.");
-        var manifest = EvidenceManifest.Build(planPath, commit, evidence, registry, plan)
-            .ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-        await stdout.WriteLineAsync(manifest);
+        var manifest = EvidenceManifest.Build(planPath, commit, evidence, registry, plan);
+        if (signingKey is not null) EvidenceSigning.Sign(manifest, signingKey);
+        var manifestText = manifest.ToJsonString(IndentedJson);
+        await stdout.WriteLineAsync(manifestText);
         if (plan.Evidence is not null)
         {
             // The path is checked again at write time; a link planted during the run is refused.
-            var written = await EvidencePathPolicy.WriteAsync(root, plan.Evidence, manifest + "\n", CancellationToken.None);
+            var written = await EvidencePathPolicy.WriteAsync(root, plan.Evidence, manifestText + "\n", CancellationToken.None);
             if (!written.Allowed)
             {
                 await stderr.WriteLineAsync($"fieri: {written.Error}");

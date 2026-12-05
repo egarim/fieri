@@ -20,6 +20,11 @@ public sealed class WorkerProtocolTests
 
     static string CliDll()
     {
+        // The test project references Fieri.Cli, so the build that produced these tests also copied
+        // the matching Fieri.Cli.dll (and its runtimeconfig) next to them. Prefer that copy.
+        var beside = Path.Combine(AppContext.BaseDirectory, "Fieri.Cli.dll");
+        if (File.Exists(beside) && File.Exists(Path.Combine(AppContext.BaseDirectory, "Fieri.Cli.runtimeconfig.json")))
+            return beside;
         var bin = Path.Combine(RepoRoot(), "src", "Fieri.Cli", "bin");
         var found = Directory.Exists(bin)
             ? Directory.GetFiles(bin, "Fieri.Cli.dll", SearchOption.AllDirectories)
@@ -157,6 +162,12 @@ public sealed class WorkerProtocolTests
             await inputWriter.FlushAsync();
         }
 
+        public async Task SendRawAsync(byte[] bytes)
+        {
+            await inputWriter.WriteAsync(bytes);
+            await inputWriter.FlushAsync();
+        }
+
         public async Task<JsonElement> ReadAsync()
         {
             var read = WorkerProtocol.ReadFrameAsync(outputReader, WorkerProtocol.DefaultMaxMessageBytes).AsTask();
@@ -207,12 +218,26 @@ public sealed class WorkerProtocolTests
         Assert.Equal("hello", response.GetProperty("result").GetProperty("message").GetString());
     }
 
-    // AC2: a request with the wrong token is refused before its named capability runs.
+    // AC2: a request with the wrong token is refused before its named capability runs. A real
+    // `fieri worker` process answers with an error and no result; the same session in-process,
+    // with a counting echo capability, proves the capability is not executed.
     [Fact]
     public async Task BadToken_IsRefused()
     {
+        const string request = """{"id":"bad","token":"wrong-token","capability":"echo","arguments":{"message":"must-not-run"}}""";
+
+        using (var process = new WorkerProcess("secret-token"))
+        {
+            await process.SendJsonAsync(request);
+            var processResponse = await process.ReadAsync();
+            Assert.True(processResponse.TryGetProperty("error", out var processError), processResponse.ToString());
+            Assert.Equal("unauthorized", processError.GetProperty("code").GetString());
+            Assert.False(processResponse.TryGetProperty("result", out _), processResponse.ToString());
+            Assert.Equal("bad", processResponse.GetProperty("id").GetString());
+        }
+
         await using var worker = new InProcessWorker("secret-token");
-        await worker.SendJsonAsync("""{"id":"bad","token":"wrong-token","capability":"echo","arguments":{"message":"must-not-run"}}""");
+        await worker.SendJsonAsync(request);
         var response = await worker.ReadAsync();
 
         Assert.True(response.TryGetProperty("error", out var error), response.ToString());
@@ -220,23 +245,45 @@ public sealed class WorkerProtocolTests
         Assert.False(response.TryGetProperty("result", out _), response.ToString());
         Assert.Equal("bad", response.GetProperty("id").GetString());
         Assert.Equal(0, worker.Executions);
+
+        // The same session still serves a correctly tokened request, so the zero above is the
+        // token check's doing and not a capability that could never run.
+        await worker.SendJsonAsync("""{"id":"good","token":"secret-token","capability":"echo","arguments":{"message":"ok"}}""");
+        var good = await worker.ReadAsync();
+        Assert.Equal("ok", good.GetProperty("result").GetProperty("message").GetString());
+        Assert.Equal(1, worker.Executions);
     }
 
-    // AC3: a declared length above the 1 MiB limit is refused from the prefix alone. No payload is
-    // sent after the prefix, so an implementation that waited to read or parse the body would time
-    // out instead of answering.
+    // AC3: a declared length of 1,048,577 against the configured 1 MiB limit is refused from the
+    // prefix alone. The real process gets only the prefix, so an implementation that waited to read
+    // or parse the body would time out instead of answering. In-process, the prefix is followed by
+    // bytes of a valid echo request: they are neither parsed nor executed.
     [Fact]
     public async Task OversizedMessage_IsRefused()
     {
-        Assert.Equal(1024 * 1024, WorkerProtocol.DefaultMaxMessageBytes);
+        const int oneMiB = 1024 * 1024;
+        Assert.Equal(oneMiB, WorkerProtocol.DefaultMaxMessageBytes);
+        Assert.Equal(oneMiB, new WorkerConfiguration(Enabled: true, Token: "secret-token").MaxMessageBytes);
 
-        using var worker = new WorkerProcess("secret-token");
+        using (var process = new WorkerProcess("secret-token"))
+        {
+            await process.SendLengthPrefixAsync(1_048_577);
+            var processResponse = await process.ReadAsync();
+            Assert.True(processResponse.TryGetProperty("error", out var processError), processResponse.ToString());
+            Assert.Equal("message_too_large", processError.GetProperty("code").GetString());
+            Assert.False(processResponse.TryGetProperty("result", out _), processResponse.ToString());
+        }
+
+        await using var worker = new InProcessWorker("secret-token", maxMessageBytes: oneMiB);
         await worker.SendLengthPrefixAsync(1_048_577);
+        await worker.SendRawAsync(Encoding.UTF8.GetBytes("""{"id":1,"token":"secret-token","capability":"echo","arguments":{"message":"must-not-run"}}"""));
         var response = await worker.ReadAsync();
 
         Assert.True(response.TryGetProperty("error", out var error), response.ToString());
         Assert.Equal("message_too_large", error.GetProperty("code").GetString());
         Assert.False(response.TryGetProperty("result", out _), response.ToString());
+        Assert.Equal(JsonValueKind.Null, response.GetProperty("id").ValueKind);
+        Assert.Equal(0, worker.Executions);
     }
 
     // AC4: the default configuration is disabled, and running a plan through the executor starts no

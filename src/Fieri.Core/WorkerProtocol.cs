@@ -358,48 +358,31 @@ public sealed class ProcessWorkerLauncher : IWorkerProcessLauncher
         if (!configuration.Enabled)
             throw new InvalidOperationException("The worker is disabled; enable it explicitly before starting a process.");
 
-        var start = new System.Diagnostics.ProcessStartInfo(fileName)
-        {
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        if (workingDirectory is not null) start.WorkingDirectory = workingDirectory;
-        foreach (var argument in arguments) start.ArgumentList.Add(argument);
-        start.ArgumentList.Add("--token");
-        start.ArgumentList.Add(configuration.Token);
-        start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
-        start.Environment["DOTNET_NOLOGO"] = "1";
-
-        var process = new System.Diagnostics.Process { StartInfo = start };
-        process.ErrorDataReceived += (_, _) => { };
-        process.Start();
-        process.BeginErrorReadLine();
-        return new StartedWorkerProcess(process);
+        // T-FIE-23: started as a WorkerProcessTree, so disposing the worker kills its whole tree and,
+        // on Linux, every process left in its session.
+        var tree = WorkerProcessTree.Start(fileName, [.. arguments, "--token", configuration.Token], workingDirectory,
+            new Dictionary<string, string> { ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1", ["DOTNET_NOLOGO"] = "1" });
+        return new StartedWorkerProcess(tree);
     }
 
-    sealed class StartedWorkerProcess(System.Diagnostics.Process process) : IWorkerProcess
+    sealed class StartedWorkerProcess(WorkerProcessTree tree) : IWorkerProcess
     {
-        public Stream Input => process.StandardInput.BaseStream;
-        public Stream Output => process.StandardOutput.BaseStream;
+        public Stream Input => tree.Process.StandardInput.BaseStream;
+        public Stream Output => tree.Process.StandardOutput.BaseStream;
 
         public void Dispose()
         {
             try
             {
-                if (!process.HasExited)
+                if (!tree.Process.HasExited)
                 {
-                    try { process.StandardInput.Close(); } catch (IOException) { }
-                    if (!process.WaitForExit(2000))
-                    {
-                        process.Kill(entireProcessTree: true);
-                        process.WaitForExit(5000);
-                    }
+                    // Give the worker a chance to end its session on end of input, then kill the tree.
+                    try { tree.Process.StandardInput.Close(); } catch (IOException) { }
+                    tree.Process.WaitForExit(2000);
                 }
             }
             catch (InvalidOperationException) { }
-            process.Dispose();
+            tree.Dispose();
         }
     }
 }

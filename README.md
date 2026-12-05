@@ -88,6 +88,7 @@ What works today:
 - A preliminary postcondition API, candidate-memory contract, identity optimizer and deliberately disabled script-worker boundary exist as extension points.
 - A self-check plan runs restore, build and test through the same checked executor (see below).
 - An optional MCP stdio server (`src/Fieri.Mcp`) exposes `analyze`, `validate_plan` and `run_plan` over JSON-RPC 2.0, limited by the `--policy` given at startup (see below).
+- An optional worker process (`fieri worker --token <token>`) speaks length-framed JSON over stdin/stdout with a 4-byte little-endian length prefix, a 1 MiB message size limit and a per-session token. It is disabled by default and no other command starts it (see below).
 - `fieri skill add|approve|revoke|list` keeps durable approved memory in an append-only file. A candidate plan is approved only by a fieri review signed by a key different from the run's key. Revocation is by fingerprint, and reuse is checked against the approved plan hash and the current policy (see below).
 - `fieri bench` times three fixed cases (a 10-step echo plan, the self-check plan, and 10 direct `echo` processes) and prints JSON with the median and p95 in ms and the commit, SDK, OS, architecture and machine. See [performance](docs/PERFORMANCE.md). It measures only those cases.
 
@@ -170,6 +171,14 @@ After the `initialize` handshake the server offers exactly three tools:
 - `run_plan` — takes a plan object with a `steps` array, runs it on the same `PlanExecutor` as the CLI, and returns the published evidence manifest ([`docs/evidence-schema.json`](docs/evidence-schema.json)) as text in `result.content[0].text`. A plan the startup policy refuses comes back as evidence with `"status": "Refused"` and `"succeeded": false`, and no step has run.
 
 A malformed JSON line gets a JSON-RPC parse error (`-32700`), and the same connection keeps serving the next message. The integration tests in `McpServerTests` drive a real server process over stdin/stdout.
+
+## Worker process (optional, not a sandbox)
+
+`fieri worker --token <token>` hosts the T-FIE-21 worker protocol on stdin/stdout. It is opt-in: the default `WorkerConfiguration` is disabled, `fieri run` starts no worker, and only this explicit command enables one. The worker registers only the trusted `echo` capability; it never compiles or runs C#.
+
+Each message is a 4-byte little-endian unsigned length prefix followed by exactly that many UTF-8 bytes of JSON. A request is `{"id": ..., "token": "<session token>", "capability": "echo", "arguments": {"message": "..."}}`; the response carries the same `id` and either a `result` or a structured `error`. The token is checked before the capability is resolved or executed. A declared length above the 1 MiB limit is refused from the prefix alone, before the payload is read or parsed, and the session then ends.
+
+The worker process is not a sandbox. Untrusted code must run only under OS-enforced isolation. The token is a per-session protocol check, not authentication of a person, and the worker executes only host-registered capabilities.
 
 ## Quick start
 

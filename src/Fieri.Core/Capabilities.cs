@@ -256,7 +256,7 @@ public static class PlanFingerprint
 /// failed evidence with no step executed. Steps then run sequentially in plan order; output is
 /// checked against the output schema and the first failure stops the plan.
 /// </summary>
-public sealed class PlanExecutor(CapabilityRegistry registry)
+public sealed class PlanExecutor(CapabilityRegistry registry, WorkerProcessManager? worker = null)
 {
     private readonly CapabilityRegistry registry = registry ?? throw new ArgumentNullException(nameof(registry));
 
@@ -314,6 +314,10 @@ public sealed class PlanExecutor(CapabilityRegistry registry)
                 return Done(ExecutionStatus.EffectDenied, $"Refused: step '{step.Id}' ({step.Capability}) {denied}");
             resolved[i] = capability;
         }
+
+        // T-FIE-21: the optional worker process is started only after preflight and only when the
+        // caller explicitly enabled it. With the default (disabled) configuration nothing starts.
+        using var workerProcess = worker?.StartIfEnabled();
 
         for (var i = 0; i < steps.Length; i++)
         {

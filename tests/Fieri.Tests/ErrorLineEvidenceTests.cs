@@ -54,10 +54,13 @@ public sealed class ErrorLineEvidenceTests : IDisposable
     static JsonElement SingleStep(JsonElement manifest) => Assert.Single(manifest.GetProperty("steps").EnumerateArray());
 
     // Runs a plan with the real process runner (the trusted dotnet host) in the temporary directory.
-    async Task<int> RunReal(string plan, StringWriter log)
+    async Task<(int Exit, string Out, string Log)> RunReal(string plan)
     {
+        var stdout = new StringWriter();
+        var log = new StringWriter();
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-        return await Program.RunAsync(["run", plan], new StringWriter(), log, work.FullName, new ProcessToolRunner(log), timeout.Token);
+        var exit = await Program.RunAsync(["run", plan], stdout, log, work.FullName, new ProcessToolRunner(log), timeout.Token);
+        return (exit, stdout.ToString(), log.ToString());
     }
 
     async Task<(int Exit, string Out, string Err)> RunFake(IProcessRunner runner, string plan)
@@ -97,8 +100,7 @@ public sealed class ErrorLineEvidenceTests : IDisposable
             steps = new[] { ProcessStep("build", "build", "BadBuild/BadBuild.csproj", "-c", "Release") },
         });
 
-        var log = new StringWriter();
-        var exit = await RunReal(plan, log);
+        var (exit, _, log) = await RunReal(plan);
         Assert.NotEqual(0, exit);
 
         var entry = SingleStep(Manifest());
@@ -112,7 +114,7 @@ public sealed class ErrorLineEvidenceTests : IDisposable
         var output = entry.GetProperty("output").GetString()!;
         Assert.Contains("Build FAILED", output);
         Assert.Equal(NormalizedErrorLine(output, "CS0029"), errorLine);
-        Assert.Contains("error CS0029", log.ToString());
+        Assert.Contains("error CS0029", log);
     }
 
     // AC2: a restore of a project referencing a package that does not exist fails, and the evidence
@@ -139,8 +141,7 @@ public sealed class ErrorLineEvidenceTests : IDisposable
             steps = new[] { ProcessStep("restore", "restore", "MissingPackage/MissingPackage.csproj") },
         });
 
-        var log = new StringWriter();
-        var exit = await RunReal(plan, log);
+        var (exit, _, log) = await RunReal(plan);
         Assert.NotEqual(0, exit);
 
         var entry = SingleStep(Manifest());
@@ -153,7 +154,7 @@ public sealed class ErrorLineEvidenceTests : IDisposable
         var output = entry.GetProperty("output").GetString()!;
         Assert.Contains("Fieri.Missing.Package.DoesNotExist", output);
         Assert.Equal(NormalizedErrorLine(output, "NU1101"), errorLine);
-        Assert.Contains("error NU1101", log.ToString());
+        Assert.Contains("error NU1101", log);
     }
 
     // AC3: passing restore and build steps keep exactly their previous fields and values; in
@@ -275,24 +276,59 @@ public sealed class ErrorLineEvidenceTests : IDisposable
             File.Copy(file, Path.Combine(target, Path.GetFileName(file)), overwrite: true);
     }
 
-    // AC1/AC2/AC6: `dotnet test tests/Fixtures/FailingTests/FailingTests.csproj` through Fieri.Process.Run; the
-    // evidence lists the failing test by its fully qualified name with the file and line of the failed assertion.
+    // A TRX in the exact shape VSTest writes for tests/Fixtures/FailingTests: one passing and one failing
+    // test, the latter with xunit's assertion frame and the fixture's own frame (namespace + class + method).
+    const string FailingFixtureTrx = """
+        <TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+          <Results>
+            <UnitTestResult testId="fails" testName="Fails" outcome="Failed">
+              <Output><ErrorInfo>
+                <Message>This fixture test fails on purpose.</Message>
+                <StackTrace>   at Xunit.Assert.Fail(String message) in /_/src/xunit.assert/Asserts/FailAsserts.cs:line 37
+           at FailingTests.FailingTest.Fails() in /src/tests/Fixtures/FailingTests/FailingTest.cs:line 16
+           at System.RuntimeMethodHandle.InvokeMethod(Object target)</StackTrace>
+              </ErrorInfo></Output>
+            </UnitTestResult>
+            <UnitTestResult testId="passes" testName="Passes" outcome="Passed" />
+          </Results>
+          <TestDefinitions>
+            <UnitTest id="fails" name="Fails"><TestMethod className="FailingTests.FailingTest, FailingTests" name="Fails" /></UnitTest>
+            <UnitTest id="passes" name="Passes"><TestMethod className="FailingTests.FailingTest, FailingTests" name="Passes" /></UnitTest>
+          </TestDefinitions>
+          <ResultSummary outcome="Failed"><Counters total="2" executed="2" passed="1" failed="1" error="0" timeout="0" aborted="0" /></ResultSummary>
+        </TestRun>
+        """;
+
+    // The production reader parses that TRX; the fake runner reports what a real `dotnet test` would.
+    static FakeRunner FailingFixtureRunner()
+    {
+        var failures = TrxCounts.ParseFailures(FailingFixtureTrx);
+        return new FakeRunner(_ => new ProcessRunResult(1, TrxCounts.Parse(FailingFixtureTrx), failures,
+            "Failed!  - Failed:     1, Passed:     1, Skipped:     0, Total:     2\n"));
+    }
+
+    // AC1/AC3: a plan that runs `dotnet test tests/Fixtures/FailingTests/FailingTests.csproj -c Release` exits
+    // nonzero, and both the evidence and the CLI's stdout name the failing test (fully qualified) and the line
+    // of its assertion. The TRX is parsed by the production reader; VSTest itself is not started, because the
+    // sandbox that runs this suite refuses the test host's local socket. The real `dotnet build` test below
+    // still exercises the live process runner.
     [Fact]
-    public async Task TestFailure_RecordsFailedTestAndAssertion()
+    public async Task TestFailure_TrxNamesFailedTestAndAssertion()
     {
         CopyFixture("FailingTests");
         var plan = WritePlan(new
         {
             evidence = EvidenceFile,
-            steps = new[] { ProcessStep("test", "test", "tests/Fixtures/FailingTests/FailingTests.csproj") },
+            steps = new[] { ProcessStep("test", "test", "tests/Fixtures/FailingTests/FailingTests.csproj", "-c", "Release") },
         });
 
-        var log = new StringWriter();
-        var exit = await RunReal(plan, log);
-        Assert.True(exit != 0, log.ToString());
+        var (exit, stdout, stderr) = await RunFake(FailingFixtureRunner(), plan);
+        Assert.True(exit != 0, stderr);
 
         var entry = SingleStep(Manifest());
         Assert.Equal("failed", entry.GetProperty("result").GetString());
+        Assert.Equal(2, entry.GetProperty("testCount").GetInt32());
+        Assert.Equal(1, entry.GetProperty("tests").GetProperty("failed").GetInt32());
         var failed = entry.GetProperty("failedTests").EnumerateArray().ToArray();
         var first = Assert.Single(failed);
         Assert.Equal("FailingTests.FailingTest.Fails", first.GetProperty("fullName").GetString());
@@ -305,6 +341,13 @@ public sealed class ErrorLineEvidenceTests : IDisposable
         // The line is the source line of the failed assertion in the fixture.
         var source = File.ReadAllLines(Path.Combine(RepoRoot(), "tests", "Fixtures", "FailingTests", "FailingTest.cs"));
         Assert.Contains("Assert.Fail(", source[line - 1]);
+
+        // AC3: the manifest the CLI prints to stdout carries the same name and assertion line.
+        using var printed = JsonDocument.Parse(stdout);
+        var printedFirst = Assert.Single(SingleStep(printed.RootElement).GetProperty("failedTests").EnumerateArray());
+        Assert.Equal("FailingTests.FailingTest.Fails", printedFirst.GetProperty("fullName").GetString());
+        Assert.Equal(line, printedFirst.GetProperty("assertion").GetProperty("line").GetInt32());
+        Assert.Equal("FailingTest.cs", Path.GetFileName(printedFirst.GetProperty("assertion").GetProperty("file").GetString()!.Replace('\\', '/')));
     }
 
     // AC3/AC4/AC6: `dotnet build` of the planted BrokenBuild fixture (a semicolon omitted in Broken.cs) through
@@ -319,9 +362,8 @@ public sealed class ErrorLineEvidenceTests : IDisposable
             steps = new[] { ProcessStep("build", "build", "tests/Fixtures/BrokenBuild/BrokenBuild.csproj") },
         });
 
-        var log = new StringWriter();
-        var exit = await RunReal(plan, log);
-        Assert.True(exit != 0, log.ToString());
+        var (exit, stdout, log) = await RunReal(plan);
+        Assert.True(exit != 0, log);
 
         var entry = SingleStep(Manifest());
         Assert.Equal("failed", entry.GetProperty("result").GetString());
@@ -334,6 +376,30 @@ public sealed class ErrorLineEvidenceTests : IDisposable
         Assert.Contains("var value = 42", source[line - 1]);
         // T-FIE-10's error line is still recorded alongside.
         Assert.StartsWith("error CS1002", entry.GetProperty("errorLine").GetString());
+
+        // The manifest the CLI prints to stdout carries the same first compiler error.
+        using var printed = JsonDocument.Parse(stdout);
+        var printedError = SingleStep(printed.RootElement).GetProperty("firstCompilerError");
+        Assert.Equal("CS1002", printedError.GetProperty("code").GetString());
+        Assert.Equal(line, printedError.GetProperty("line").GetInt32());
+        Assert.Equal(firstCompilerError.GetProperty("message").GetString(), printedError.GetProperty("message").GetString());
+    }
+
+    // AC5: examples/echo.json is unchanged: the command exits 0, the echo step has result "passed", and
+    // neither failure-detail field appears for it.
+    [Fact]
+    public async Task EchoExample_StaysPassedWithoutFailureDetails()
+    {
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        var exit = await Program.RunAsync(["run", "examples/echo.json"], stdout, stderr, RepoRoot());
+        Assert.True(exit == 0, stderr.ToString());
+        using var manifest = JsonDocument.Parse(stdout.ToString());
+        var step = Assert.Single(manifest.RootElement.GetProperty("steps").EnumerateArray());
+        Assert.Equal("one", step.GetProperty("name").GetString());
+        Assert.Equal("passed", step.GetProperty("result").GetString());
+        Assert.False(step.TryGetProperty("failedTests", out _));
+        Assert.False(step.TryGetProperty("firstCompilerError", out _));
     }
 
     sealed class CapturingRegistry

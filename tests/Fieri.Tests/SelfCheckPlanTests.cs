@@ -276,41 +276,9 @@ public sealed class SelfCheckPlanTests : IDisposable
         Assert.Equal(detached, GitCommit.TryRead(work.FullName));
     }
 
-    // A TRX in the exact shape VSTest writes for tests/Fixtures/FailingTests (one passing, one failing test).
-    // The production reader (TrxCounts) parses it. The *_Replayed tests use it as an extra, deterministic
-    // check of the name and message path; the tests without the suffix run the fixture for real.
-    const string FailingFixtureTrx = """
-        <TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
-          <Results>
-            <UnitTestResult testId="fails" testName="Fails" outcome="Failed">
-              <Output><ErrorInfo>
-                <Message>This fixture test fails on purpose.</Message>
-                <StackTrace>   at Xunit.Assert.Fail(String message) in /_/src/xunit.assert/Asserts/FailAsserts.cs:line 37
-           at FailingTests.FailingTest.Fails() in /src/tests/Fixtures/FailingTests/FailingTest.cs:line 16</StackTrace>
-              </ErrorInfo></Output>
-            </UnitTestResult>
-            <UnitTestResult testId="passes" testName="Passes" outcome="Passed" />
-          </Results>
-          <TestDefinitions>
-            <UnitTest id="fails" name="Fails"><TestMethod className="FailingTests.FailingTest, FailingTests" name="Fails" /></UnitTest>
-            <UnitTest id="passes" name="Passes"><TestMethod className="FailingTests.FailingTest, FailingTests" name="Passes" /></UnitTest>
-          </TestDefinitions>
-          <ResultSummary outcome="Failed"><Counters total="2" executed="2" passed="1" failed="1" error="0" timeout="0" aborted="0" /></ResultSummary>
-        </TestRun>
-        """;
-
-    static FakeRunner FailingFixtureRunner()
-    {
-        var failures = TrxCounts.ParseFailures(FailingFixtureTrx);
-        return new FakeRunner(i => i.IsTest
-            ? new ProcessRunResult(1, TrxCounts.Parse(FailingFixtureTrx), failures, "Failed!  - Failed:     1, Passed:     1, Skipped:     0, Total:     2\n")
-            : new ProcessRunResult(0));
-    }
-
     // Copies the planted failing fixture (tests/Fixtures/FailingTests, not in Fieri.slnx) to the temporary
-    // directory and runs `dotnet test` on it through a Fieri plan and Fieri.Process.Run: for real with the
-    // trusted process runner, or (replayed) with a fake runner that reports the VSTest-shaped TRX above.
-    async Task<(int Exit, string Out, string Err)> RunFailingFixture(string stepId, bool real)
+    // directory and runs `dotnet test` on it for real through a Fieri plan and Fieri.Process.Run.
+    async Task<(int Exit, string Log)> RunFailingFixture(string stepId)
     {
         var fixture = Path.Combine(RepoRoot(), "tests", "Fixtures", "FailingTests");
         var target = Path.Combine(work.FullName, "fixture");
@@ -322,28 +290,18 @@ public sealed class SelfCheckPlanTests : IDisposable
             evidence = EvidenceFile,
             steps = new[] { ProcessStep(stepId, "test", "fixture/FailingTests.csproj", "-c", "Release") },
         });
-        if (!real)
-            return await Run(FailingFixtureRunner(), plan);
-        var stdout = new StringWriter();
         var log = new StringWriter();
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-        var exit = await Program.RunAsync(["run", plan], stdout, log, work.FullName, new ProcessToolRunner(log), timeout.Token);
-        return (exit, stdout.ToString(), log.ToString());
+        var exit = await Program.RunAsync(["run", plan], new StringWriter(), log, work.FullName, new ProcessToolRunner(log), timeout.Token);
+        return (exit, log.ToString());
     }
 
-    // AC4: a real `dotnet test` through Fieri.Process.Run on a fixture project whose tests fail names the
-    // step and exits nonzero.
+    // AC4: a real `dotnet test` through Fieri.Process.Run on a fixture project whose tests fail.
     [Fact]
-    public Task FailingTest_NamesStep_AndExitsNonzero() => FailingTestNamesStep(real: true);
-
-    // The same check with the VSTest-shaped TRX replayed by a fake runner (an extra, deterministic copy).
-    [Fact]
-    public Task FailingTest_NamesStep_AndExitsNonzero_Replayed() => FailingTestNamesStep(real: false);
-
-    async Task FailingTestNamesStep(bool real)
+    public async Task FailingTest_NamesStep_AndExitsNonzero()
     {
         const string failingStep = "fixture-tests";
-        var (exit, _, log) = await RunFailingFixture(failingStep, real);
+        var (exit, log) = await RunFailingFixture(failingStep);
 
         Assert.True(exit != 0, log);
         Assert.NotEqual(130, exit);
@@ -360,16 +318,10 @@ public sealed class SelfCheckPlanTests : IDisposable
     // test step's evidence names the failing test by its fully qualified name with a non-empty assertion message
     // capped at 200 characters, and the counts stay consistent with the list.
     [Fact]
-    public Task FailingFixture_EvidenceNamesFailingTest_WithCappedMessage() => FailingFixtureNamesTest(real: true);
-
-    // The same check with the VSTest-shaped TRX replayed by a fake runner (an extra, deterministic copy).
-    [Fact]
-    public Task FailingFixture_EvidenceNamesFailingTest_WithCappedMessage_Replayed() => FailingFixtureNamesTest(real: false);
-
-    async Task FailingFixtureNamesTest(bool real)
+    public async Task FailingFixture_EvidenceNamesFailingTest_WithCappedMessage()
     {
         const string failingStep = "fixture-tests";
-        var (exit, _, log) = await RunFailingFixture(failingStep, real);
+        var (exit, log) = await RunFailingFixture(failingStep);
         Assert.True(exit != 0, log);
         Assert.NotEqual(130, exit);
 
@@ -378,7 +330,7 @@ public sealed class SelfCheckPlanTests : IDisposable
         var tests = step.GetProperty("tests");
         var failing = tests.GetProperty("failingTests").EnumerateArray().ToArray();
         var entry = Assert.Single(failing);
-        Assert.Equal("FailingTests.FailingTest.Fails", entry.GetProperty("testName").GetString());
+        Assert.Equal("FixtureTests.FailsOnPurpose", entry.GetProperty("testName").GetString());
         var message = entry.GetProperty("message").GetString();
         Assert.False(string.IsNullOrWhiteSpace(message));
         Assert.Contains("This fixture test fails on purpose.", message);

@@ -18,7 +18,7 @@ public static class Program
         "Usage: fieri run [--policy policy.json] [--sign key] plan.json | " +
         "fieri verify-evidence evidence.json | fieri review evidence.json --key reviewer.key | " +
         "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N] | " +
-        "fieri skill add|approve|revoke|list ...";
+        "fieri skill add|approve|revoke|list ... | fieri worker --token <token>";
 
     // T-FIE-09: the checked-in self-check is the same restore/build/test sequence the acceptance gate
     // runs. It is kept in code so the command works in any checkout without an examples/ file.
@@ -67,6 +67,8 @@ public static class Program
                         return await BenchAsync(args, stdout, stderr, workingDirectory, processes, token);
                     case "skill":
                         return await SkillCommand.RunAsync(args, stdout, stderr, workingDirectory, token);
+                    case "worker":
+                        return await WorkerAsync(args, stderr, token);
                 }
             }
             await stderr.WriteLineAsync(Usage);
@@ -90,6 +92,42 @@ public static class Program
         }
         catch (OperationCanceledException) { return 130; }
         catch (Exception ex) { await stderr.WriteLineAsync($"fieri bench: {ex.Message}"); return 1; }
+    }
+
+    // T-FIE-21: "worker" hosts the optional length-framed JSON protocol on stdin/stdout. No other
+    // command starts a worker, so the default remains disabled. The worker handles only the trusted
+    // echo capability; it is a protocol boundary, not a sandbox (R-SEC1).
+    static async Task<int> WorkerAsync(string[] args, TextWriter stderr, CancellationToken token)
+    {
+        const string usage = "Usage: fieri worker --token <token>";
+        string? sessionToken = null;
+        for (var i = 1; i < args.Length; i++)
+        {
+            if (args[i] == "--token" && i + 1 < args.Length && sessionToken is null && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            {
+                sessionToken = args[++i];
+                continue;
+            }
+            await stderr.WriteLineAsync(usage);
+            return 2;
+        }
+        if (string.IsNullOrEmpty(sessionToken))
+        {
+            await stderr.WriteLineAsync(usage);
+            return 2;
+        }
+
+        var configuration = new WorkerConfiguration(Enabled: true, Token: sessionToken);
+        configuration.Validate();
+        var registry = new CapabilityRegistry();
+        registry.Register("echo", EchoSchema, EchoSchema, CapabilityEffect.None, (value, _) => ValueTask.FromResult(value.Clone()));
+        var server = new WorkerServer(configuration, registry, stderr);
+        try
+        {
+            await server.RunAsync(Console.OpenStandardInput(), Console.OpenStandardOutput(), token);
+            return 0;
+        }
+        catch (OperationCanceledException) { return 130; }
     }
 
     // T-FIE-12: "run" accepts "--policy <file>", before or after the plan path.

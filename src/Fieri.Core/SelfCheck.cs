@@ -22,13 +22,7 @@ public sealed record ProcessInvocation(string Command, IReadOnlyList<string> Arg
 }
 
 /// <summary>T-FIE-11: one failing test of a test run: its fully qualified name and its assertion message, capped at <see cref="TrxCounts.MaxMessageLength"/> characters.</summary>
-public sealed record FailingTest(string TestName, string Message, AssertionLocation? Assertion = null);
-
-/// <summary>T-FIE-20: the source file and line of a failed assertion, read from the test's stack trace.</summary>
-public sealed record AssertionLocation(string File, int Line);
-
-/// <summary>T-FIE-20: the first C# compiler error of a failed build: its file, line, CS diagnostic code and compiler message.</summary>
-public sealed record CompilerError(string File, int Line, string Code, string Message);
+public sealed record FailingTest(string TestName, string Message);
 
 // T-FIE-10: Output is the tool's full captured output (stdout and stderr lines joined by '\n'),
 // or null when the runner does not capture it. A failed restore or build names its first error
@@ -321,27 +315,6 @@ public static class ProcessOutput
         }
         return null;
     }
-
-    // "path/Broken.cs(3,30): error CS1002: ; expected [path/Broken.csproj]" (MSBuild canonical error format).
-    static readonly Regex CompilerErrorLine = new(
-        @"^\s*(?<file>\S.*?)\((?<line>\d+)(?:,\d+){0,3}\)\s*:\s*error\s+(?<code>CS\d{4,5})\s*:\s*(?<message>.*?)(?:\s+\[[^\]]*\])?\s*$",
-        RegexOptions.CultureInvariant);
-
-    /// <summary>
-    /// T-FIE-20: the first C# compiler error (a CS diagnostic with a file and line) in the captured
-    /// output of a build, or null when there is none. Read-only: the output is not changed.
-    /// </summary>
-    public static CompilerError? FirstCompilerError(string? output)
-    {
-        if (string.IsNullOrEmpty(output)) return null;
-        foreach (var rawLine in output.Split('\n'))
-        {
-            var match = CompilerErrorLine.Match(rawLine.TrimEnd('\r'));
-            if (match.Success && int.TryParse(match.Groups["line"].Value, out var line))
-                return new CompilerError(match.Groups["file"].Value.Trim(), line, match.Groups["code"].Value, match.Groups["message"].Value.Trim());
-        }
-        return null;
-    }
 }
 
 public static class ProcessCapability
@@ -355,13 +328,9 @@ public static class ProcessCapability
     public static readonly ObjectSchema InputSchema = new(new SchemaField("command", SchemaType.String), new SchemaField("argv", SchemaType.Array));
     // testCount is a number for test runs and null otherwise; tests is {total, passed, failed, skipped, failingTests} or null.
     // failingTests (T-FIE-11) lists {testName, message} for every failing test; it is empty when no test failed.
-    // T-FIE-20: failedTests lists {fullName, assertion: {file, line} or null} for every failing test of a test run
-    // (empty when none failed, null for other verbs); firstCompilerError is {file, line, code, message} for the first
-    // C# compiler error of a failed build, and null otherwise.
     public static readonly ObjectSchema OutputSchema = new(
         new SchemaField("result", SchemaType.String), new SchemaField("exitCode", SchemaType.Number),
-        new SchemaField("testCount", SchemaType.Any), new SchemaField("tests", SchemaType.Any),
-        new SchemaField("failedTests", SchemaType.Any), new SchemaField("firstCompilerError", SchemaType.Any));
+        new SchemaField("testCount", SchemaType.Any), new SchemaField("tests", SchemaType.Any));
 
     /// <summary>
     /// Checks every Fieri.Process.Run step of a plan against <see cref="ProcessPolicy"/> before any step runs.
@@ -409,8 +378,6 @@ public static class ProcessCapability
                         ["failingTests"] = FailingTestsJson(run.FailingTests),
                     }
                     : null,
-                ["failedTests"] = invocation.IsTest ? FailedTestsJson(run.FailingTests) : null,
-                ["firstCompilerError"] = failure is not null && invocation.Argv[0] == "build" ? FirstErrorJson(ProcessOutput.FirstCompilerError(run.Output)) : null,
             };
             var element = JsonSerializer.SerializeToElement(output);
             if (failure is not null)
@@ -418,28 +385,14 @@ public static class ProcessCapability
                 // T-FIE-10: only a failed restore or build names an error line. Other failures
                 // keep their evidence as it was.
                 var errorLine = invocation.Argv[0] is "restore" or "build" ? ProcessOutput.FirstErrorLine(run.Output) : null;
-                throw new CapabilityFailureException(element, failure, errorLine, run.Output);
+                // T-FIE-20: a failed test names its failing tests and a failed build its first
+                // compiler error, parsed from the captured output; the error text is unchanged.
+                var detail = FailureOutput.Parse(invocation.Argv[0], run.Output, root);
+                throw new CapabilityFailureException(element, failure, errorLine, run.Output, detail);
             }
             return element;
         }, version: Version);
     }
-
-    static JsonArray FailedTestsJson(IReadOnlyList<FailingTest>? failing)
-    {
-        var array = new JsonArray();
-        foreach (var test in failing ?? [])
-            array.Add(new JsonObject
-            {
-                ["fullName"] = test.TestName,
-                ["assertion"] = test.Assertion is { } a ? new JsonObject { ["file"] = a.File, ["line"] = a.Line } : null,
-            });
-        return array;
-    }
-
-    static JsonObject? FirstErrorJson(CompilerError? error) => error is null ? null : new JsonObject
-    {
-        ["file"] = error.File, ["line"] = error.Line, ["code"] = error.Code, ["message"] = error.Message,
-    };
 
     static JsonArray FailingTestsJson(IReadOnlyList<FailingTest>? failing)
     {
@@ -498,38 +451,11 @@ public static class TrxCounts
             if (!FailedOutcomes.Contains((string?)result.Attribute("outcome") ?? "")) continue;
             var testId = (string?)result.Attribute("testId");
             var testName = testId is not null && definitions.TryGetValue(testId, out var qualified) ? qualified : (string?)result.Attribute("testName") ?? "";
-            var errorInfo = result.Descendants().FirstOrDefault(e => e.Name.LocalName == "ErrorInfo");
-            var message = errorInfo?.Elements().FirstOrDefault(e => e.Name.LocalName == "Message")?.Value ?? "";
-            var stackTrace = errorInfo?.Elements().FirstOrDefault(e => e.Name.LocalName == "StackTrace")?.Value;
-            failures.Add(new FailingTest(testName, Cap(message), AssertionFrom(stackTrace, testName)));
+            var message = result.Descendants().FirstOrDefault(e => e.Name.LocalName == "ErrorInfo")
+                ?.Elements().FirstOrDefault(e => e.Name.LocalName == "Message")?.Value ?? "";
+            failures.Add(new FailingTest(testName, Cap(message)));
         }
         return failures;
-    }
-
-    // "   at Namespace.Class.Method() in /path/File.cs:line 12"
-    static readonly Regex Frame = new(@"^\s*at\s+(?<method>[^(]+)\(.*\)\s+in\s+(?<file>.+):line\s+(?<line>\d+)\s*$", RegexOptions.CultureInvariant);
-
-    /// <summary>
-    /// T-FIE-20: the source location of a failed assertion, from a failing test's stack trace. The frame of the
-    /// test method itself wins (its class, including compiler-generated async state machines of that class);
-    /// otherwise the first frame that has a file and line. Null when no frame has a location.
-    /// </summary>
-    public static AssertionLocation? AssertionFrom(string? stackTrace, string fullName)
-    {
-        if (string.IsNullOrEmpty(stackTrace)) return null;
-        var lastDot = fullName.LastIndexOf('.');
-        var className = lastDot > 0 ? fullName[..lastDot] : fullName;
-        AssertionLocation? first = null;
-        foreach (var rawLine in stackTrace.Split('\n'))
-        {
-            var match = Frame.Match(rawLine.TrimEnd('\r'));
-            if (!match.Success || !int.TryParse(match.Groups["line"].Value, out var line) || line <= 0) continue;
-            var location = new AssertionLocation(match.Groups["file"].Value.Trim(), line);
-            var method = match.Groups["method"].Value.Trim();
-            if (method == fullName || method.StartsWith(className + ".", StringComparison.Ordinal)) return location;
-            first ??= location;
-        }
-        return first;
     }
 
     /// <summary>Trims the message and caps it at <see cref="MaxMessageLength"/> characters (the last one is "…" when cut).</summary>
@@ -720,20 +646,18 @@ public static class EvidenceManifest
             {
                 if (ran.ErrorLine is { } errorLine) entry["errorLine"] = errorLine;
                 if (ran.CapturedOutput is { } captured) entry["output"] = captured;
-                // T-FIE-20: a failed build also names its first C# compiler error as {file, line, code, message}.
-                if (output is { } b && b.TryGetProperty("firstCompilerError", out var firstCompilerError) && firstCompilerError.ValueKind == JsonValueKind.Object)
-                    entry["firstCompilerError"] = JsonNode.Parse(firstCompilerError.GetRawText());
             }
             if (IsTest(planStep))
             {
                 entry["testCount"] = output is { } t && t.TryGetProperty("testCount", out var c) && c.ValueKind == JsonValueKind.Number ? c.GetInt32() : null;
                 entry["tests"] = output is { } t2 && t2.TryGetProperty("tests", out var tests) && tests.ValueKind == JsonValueKind.Object
                     ? JsonNode.Parse(tests.GetRawText()) : null;
-                // T-FIE-20: a test step with failing tests names each one as {fullName, assertion: {file, line}}.
-                if (output is { } f && f.TryGetProperty("failedTests", out var failedTests) && failedTests.ValueKind == JsonValueKind.Array && failedTests.GetArrayLength() > 0)
-                    entry["failedTests"] = JsonNode.Parse(failedTests.GetRawText());
             }
             entry["error"] = ran?.Error;
+            // T-FIE-20: additive; only a failed process step whose output named a failing test or a
+            // compiler error carries it. Passing steps keep exactly their previous fields.
+            if (ran is { Succeeded: false, FailureDetail: { } detail } && planStep.Capability == ProcessCapability.Name)
+                entry["failureDetail"] = detail.ToJson();
             steps.Add(entry);
         }
         return new JsonObject

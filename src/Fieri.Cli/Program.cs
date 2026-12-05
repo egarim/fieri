@@ -17,7 +17,8 @@ public static class Program
     const string Usage =
         "Usage: fieri run [--policy policy.json] [--sign key] plan.json | " +
         "fieri verify-evidence evidence.json | fieri review evidence.json --key reviewer.key | " +
-        "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N]";
+        "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N] | " +
+        "fieri skill add|approve|revoke|list ...";
 
     // T-FIE-09: the checked-in self-check is the same restore/build/test sequence the acceptance gate
     // runs. It is kept in code so the command works in any checkout without an examples/ file.
@@ -64,6 +65,8 @@ public static class Program
                         return await AnalyzeAsync(args, stdout, stderr, workingDirectory, token);
                     case "bench":
                         return await BenchAsync(args, stdout, stderr, workingDirectory, processes, token);
+                    case "skill":
+                        return await SkillCommand.RunAsync(args, stdout, stderr, workingDirectory, token);
                 }
             }
             await stderr.WriteLineAsync(Usage);

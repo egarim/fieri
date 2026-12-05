@@ -385,7 +385,10 @@ public static class ProcessCapability
                 // T-FIE-10: only a failed restore or build names an error line. Other failures
                 // keep their evidence as it was.
                 var errorLine = invocation.Argv[0] is "restore" or "build" ? ProcessOutput.FirstErrorLine(run.Output) : null;
-                throw new CapabilityFailureException(element, failure, errorLine, run.Output);
+                // T-FIE-20: a failed test names its failing tests and a failed build its first
+                // compiler error, parsed from the captured output; the error text is unchanged.
+                var detail = FailureOutput.Parse(invocation.Argv[0], run.Output, root);
+                throw new CapabilityFailureException(element, failure, errorLine, run.Output, detail);
             }
             return element;
         }, version: Version);
@@ -651,6 +654,10 @@ public static class EvidenceManifest
                     ? JsonNode.Parse(tests.GetRawText()) : null;
             }
             entry["error"] = ran?.Error;
+            // T-FIE-20: additive; only a failed process step whose output named a failing test or a
+            // compiler error carries it. Passing steps keep exactly their previous fields.
+            if (ran is { Succeeded: false, FailureDetail: { } detail } && planStep.Capability == ProcessCapability.Name)
+                entry["failureDetail"] = detail.ToJson();
             steps.Add(entry);
         }
         return new JsonObject

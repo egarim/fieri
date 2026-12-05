@@ -120,7 +120,7 @@ public sealed record CapabilityDescriptor(
 /// output and keep that full output, so the evidence can explain a failed restore or build.
 /// </summary>
 public sealed class CapabilityFailureException(
-    JsonElement output, string message, string? errorLine = null, string? capturedOutput = null) : Exception(message)
+    JsonElement output, string message, string? errorLine = null, string? capturedOutput = null, FailureDetail? failureDetail = null) : Exception(message)
 {
     public JsonElement Output { get; } = output.Clone();
 
@@ -129,6 +129,9 @@ public sealed class CapabilityFailureException(
 
     /// <summary>The tool's full captured output, or null when nothing was captured.</summary>
     public string? CapturedOutput { get; } = capturedOutput;
+
+    /// <summary>T-FIE-20: the failing tests or first compiler error parsed from the captured output, or null.</summary>
+    public FailureDetail? FailureDetail { get; } = failureDetail;
 }
 
 public delegate ValueTask<JsonElement> CapabilityHandler(JsonElement input, CancellationToken cancellationToken);
@@ -173,7 +176,7 @@ public enum ExecutionStatus { Completed, UnknownCapability, UnauthorizedCapabili
 
 public sealed record StepResult(
     string StepId, string Capability, JsonElement Input, JsonElement? Output, string? Error,
-    string? ErrorLine = null, string? CapturedOutput = null)
+    string? ErrorLine = null, string? CapturedOutput = null, FailureDetail? FailureDetail = null)
 {
     public bool Succeeded => Error is null;
 }
@@ -336,7 +339,7 @@ public sealed class PlanExecutor(CapabilityRegistry registry, WorkerProcessManag
             catch (CapabilityFailureException failure)
             {
                 var reported = resolved[i].Descriptor.OutputSchema.Validate(failure.Output) is null ? failure.Output : (JsonElement?)null;
-                results.Add(new(step.Id, step.Capability, input, reported, failure.Message, failure.ErrorLine, failure.CapturedOutput));
+                results.Add(new(step.Id, step.Capability, input, reported, failure.Message, failure.ErrorLine, failure.CapturedOutput, failure.FailureDetail));
                 return Done(ExecutionStatus.StepFailed, $"Step '{step.Id}' ({step.Capability}) failed: {failure.Message}");
             }
             catch (Exception)

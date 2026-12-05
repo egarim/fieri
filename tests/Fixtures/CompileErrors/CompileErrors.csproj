@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- T-FIE-20 fixture: a class library with two planted compile errors. It is not part of Fieri.slnx;
+       FailureEvidenceTests copies it to a temporary directory and runs `dotnet build` on it through a Fieri plan. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+</Project>

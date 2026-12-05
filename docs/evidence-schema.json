@@ -5,6 +5,39 @@
   "description": "Published, versioned shape of the evidence manifest: the JSON printed by `fieri run` and the JSON recorded by `fieri self-check`. Tools may rely on the required fields and on a step's name and result; other fields are optional.",
   "type": "object",
   "required": ["schemaVersion", "steps"],
+  "$defs": {
+    "failureDetail": {
+      "description": "T-FIE-20: optional step field 'failureDetail', present only on a failed Fieri.Process.Run step whose captured output names the real error. It is additive: the step's error text is unchanged and stays the fallback when nothing is recognised. A failed dotnet test lists failingTests; a failed dotnet build reports compilerError, taken from the first compiler error only.",
+      "type": "object",
+      "properties": {
+        "failingTests": {
+          "description": "Every failing test, in output order: its full name and the file and line of its assertion stack frame (null when the output has no frame with a source line). Passing tests never appear.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "file", "line"],
+            "properties": {
+              "name": { "type": "string" },
+              "file": { "type": ["string", "null"] },
+              "line": { "type": ["integer", "null"] }
+            }
+          }
+        },
+        "compilerError": {
+          "description": "The first compiler error of the build output: file (relative to the working directory when inside it), line, column, code (for example CS0103) and message.",
+          "type": "object",
+          "required": ["file", "line", "code", "message"],
+          "properties": {
+            "file": { "type": "string" },
+            "line": { "type": "integer" },
+            "column": { "type": ["integer", "null"] },
+            "code": { "type": "string" },
+            "message": { "type": "string" }
+          }
+        }
+      }
+    }
+  },
   "properties": {
     "schemaVersion": {
       "type": "string",
@@ -24,7 +57,7 @@
     },
     "steps": {
       "type": "array",
-      "description": "One entry per plan step, in plan order. Every entry has a name and a result.",
+      "description": "One entry per plan step, in plan order. Every entry has a name and a result. A failed Fieri.Process.Run step may also carry failureDetail (see $defs/failureDetail).",
       "items": {
         "type": "object",
         "required": ["name", "result"],

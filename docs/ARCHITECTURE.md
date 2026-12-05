@@ -22,11 +22,17 @@ C# source -> Roslyn diagnostics --------------------^ (analysis only)
 
 The worker process is not a sandbox. Untrusted code must run only under OS-enforced isolation. The worker handles only host-registered trusted capabilities such as `echo`; it does not compile or run C#, and its token is a per-session protocol check, not authentication of a person.
 
+### Worker call timeout and process-tree cleanup (T-FIE-23)
+
+`WorkerProcessRunner` (in `src/Fieri.Core/WorkerExecution.cs`) runs one worker process per call: it optionally writes one framed request, reads at most one framed response and waits for the worker to exit, all under a per-call timeout. The timeout is resolved by `WorkerExecutionOptions.ResolveTimeout`: the call's timeout, else `WorkerExecutionOptions.CallTimeout`, else the 30 second `DefaultCallTimeout`. A timeout returns `WorkerCallStatus.TimedOut`; caller cancellation is rethrown, not reported as a timeout.
+
+Processes are started through the internal `WorkerProcessTree`, which `ProcessWorkerLauncher` uses too. On Linux it launches the worker through `setsid`, so the worker's PID is also its session and process-group id. On every way out of a call (timeout, exit, cancellation, failure) and on disposal of a launched worker, it kills the live tree with `Process.Kill(entireProcessTree: true)` and then kills every non-zombie process whose `/proc/<pid>/stat` session is the worker's PID, re-checking the session just before each kill and never touching the host's own session. That reaches children orphaned after a clean exit, which a parent-child tree walk can no longer find. A descendant that calls `setsid` itself leaves the session and is not tracked; without `setsid` (non-Linux) only the live tree is killed. This is cleanup, not an isolation boundary (R-SEC1), and time is the only resource limit.
+
 ## Trust model
 
 The trusted host may execute only registered capabilities that are explicitly allowed for a plan. The executor validates the complete plan before invoking the first capability, so a later denied step cannot follow an earlier side effect. Capability metadata is descriptive and does not grant permission.
 
-The current host must not accept hostile C# or treat compiler diagnostics as containment. General C# execution belongs in a separate OS-enforced worker with bounded IPC, resource limits and process-tree cleanup. That worker is intentionally disabled until independently verified.
+The current host must not accept hostile C# or treat compiler diagnostics as containment. General C# execution belongs in a separate OS-enforced worker with bounded IPC, resource limits and process-tree cleanup. That worker is intentionally disabled until independently verified. The per-call timeout and process-tree cleanup of T-FIE-23 are pieces of that, not the OS-enforced isolation itself.
 
 ## Target flow
 

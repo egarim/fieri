@@ -356,12 +356,12 @@ public static class ProcessCapability
     // testCount is a number for test runs and null otherwise; tests is {total, passed, failed, skipped, failingTests} or null.
     // failingTests (T-FIE-11) lists {testName, message} for every failing test; it is empty when no test failed.
     // T-FIE-20: failedTests lists {fullName, assertion: {file, line} or null} for every failing test of a test run
-    // (empty when none failed, null for other verbs); firstError is {file, line, code, message} for the first
+    // (empty when none failed, null for other verbs); firstCompilerError is {file, line, code, message} for the first
     // C# compiler error of a failed build, and null otherwise.
     public static readonly ObjectSchema OutputSchema = new(
         new SchemaField("result", SchemaType.String), new SchemaField("exitCode", SchemaType.Number),
         new SchemaField("testCount", SchemaType.Any), new SchemaField("tests", SchemaType.Any),
-        new SchemaField("failedTests", SchemaType.Any), new SchemaField("firstError", SchemaType.Any));
+        new SchemaField("failedTests", SchemaType.Any), new SchemaField("firstCompilerError", SchemaType.Any));
 
     /// <summary>
     /// Checks every Fieri.Process.Run step of a plan against <see cref="ProcessPolicy"/> before any step runs.
@@ -410,7 +410,7 @@ public static class ProcessCapability
                     }
                     : null,
                 ["failedTests"] = invocation.IsTest ? FailedTestsJson(run.FailingTests) : null,
-                ["firstError"] = failure is not null && invocation.Argv[0] == "build" ? FirstErrorJson(ProcessOutput.FirstCompilerError(run.Output)) : null,
+                ["firstCompilerError"] = failure is not null && invocation.Argv[0] == "build" ? FirstErrorJson(ProcessOutput.FirstCompilerError(run.Output)) : null,
             };
             var element = JsonSerializer.SerializeToElement(output);
             if (failure is not null)
@@ -721,8 +721,8 @@ public static class EvidenceManifest
                 if (ran.ErrorLine is { } errorLine) entry["errorLine"] = errorLine;
                 if (ran.CapturedOutput is { } captured) entry["output"] = captured;
                 // T-FIE-20: a failed build also names its first C# compiler error as {file, line, code, message}.
-                if (output is { } b && b.TryGetProperty("firstError", out var firstError) && firstError.ValueKind == JsonValueKind.Object)
-                    entry["firstError"] = JsonNode.Parse(firstError.GetRawText());
+                if (output is { } b && b.TryGetProperty("firstCompilerError", out var firstCompilerError) && firstCompilerError.ValueKind == JsonValueKind.Object)
+                    entry["firstCompilerError"] = JsonNode.Parse(firstCompilerError.GetRawText());
             }
             if (IsTest(planStep))
             {

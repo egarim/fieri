@@ -330,7 +330,7 @@ public sealed class SelfCheckPlanTests : IDisposable
         var tests = step.GetProperty("tests");
         var failing = tests.GetProperty("failingTests").EnumerateArray().ToArray();
         var entry = Assert.Single(failing);
-        Assert.Equal("FailingTests.FailingTest.AlwaysFails", entry.GetProperty("testName").GetString());
+        Assert.Equal("FailingTests.FailingTest.Fails", entry.GetProperty("testName").GetString());
         var message = entry.GetProperty("message").GetString();
         Assert.False(string.IsNullOrWhiteSpace(message));
         Assert.Contains("This fixture test fails on purpose.", message);

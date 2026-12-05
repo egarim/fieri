@@ -8,7 +8,7 @@ using Xunit;
 // The two real-project tests use a NuGet.config that clears the default sources and points at an
 // empty local feed, so they never reach the network.
 // T-FIE-20: a failed test step names each failing test and its assertion location (failedTests), and a
-// failed build names its first C# compiler error (firstError), from planted fixtures in tests/Fixtures.
+// failed build names its first C# compiler error (firstCompilerError), from planted fixtures in tests/Fixtures.
 public sealed class ErrorLineEvidenceTests : IDisposable
 {
     const string EvidenceFile = "evidence.json";
@@ -295,7 +295,7 @@ public sealed class ErrorLineEvidenceTests : IDisposable
         Assert.Equal("failed", entry.GetProperty("result").GetString());
         var failed = entry.GetProperty("failedTests").EnumerateArray().ToArray();
         var first = Assert.Single(failed);
-        Assert.Equal("FailingTests.FailingTest.AlwaysFails", first.GetProperty("fullName").GetString());
+        Assert.Equal("FailingTests.FailingTest.Fails", first.GetProperty("fullName").GetString());
         var assertion = first.GetProperty("assertion");
         var file = assertion.GetProperty("file").GetString()!;
         Assert.Equal("FailingTest.cs", Path.GetFileName(file.Replace('\\', '/')));
@@ -325,11 +325,11 @@ public sealed class ErrorLineEvidenceTests : IDisposable
 
         var entry = SingleStep(Manifest());
         Assert.Equal("failed", entry.GetProperty("result").GetString());
-        var firstError = entry.GetProperty("firstError");
-        Assert.Equal("CS1002", firstError.GetProperty("code").GetString());
-        Assert.EndsWith("Broken.cs", firstError.GetProperty("file").GetString());
-        Assert.Contains("; expected", firstError.GetProperty("message").GetString());
-        var line = firstError.GetProperty("line").GetInt32();
+        var firstCompilerError = entry.GetProperty("firstCompilerError");
+        Assert.Equal("CS1002", firstCompilerError.GetProperty("code").GetString());
+        Assert.EndsWith("Broken.cs", firstCompilerError.GetProperty("file").GetString());
+        Assert.Contains("; expected", firstCompilerError.GetProperty("message").GetString());
+        var line = firstCompilerError.GetProperty("line").GetInt32();
         var source = File.ReadAllLines(Path.Combine(RepoRoot(), "tests", "Fixtures", "BrokenBuild", "Broken.cs"));
         Assert.Contains("var value = 42", source[line - 1]);
         // T-FIE-10's error line is still recorded alongside.
@@ -348,7 +348,7 @@ public sealed class ErrorLineEvidenceTests : IDisposable
         }
     }
 
-    // AC1/AC3: the Process.Run output itself carries failedTests and firstError with the published property names.
+    // AC1/AC3: the Process.Run output itself carries failedTests and firstCompilerError with the published property names.
     [Fact]
     public async Task ProcessRunOutput_CarriesFailedTestsAndFirstError()
     {
@@ -360,13 +360,13 @@ public sealed class ErrorLineEvidenceTests : IDisposable
         Assert.Equal("Ns.C.M", failed.GetProperty("fullName").GetString());
         Assert.Equal("/src/C.cs", failed.GetProperty("assertion").GetProperty("file").GetString());
         Assert.Equal(12, failed.GetProperty("assertion").GetProperty("line").GetInt32());
-        Assert.Equal(JsonValueKind.Null, testOutput.Value.GetProperty("firstError").ValueKind);
+        Assert.Equal(JsonValueKind.Null, testOutput.Value.GetProperty("firstCompilerError").ValueKind);
 
         var broken = new FakeRunner(_ => new ProcessRunResult(1, null,
             "/w/A.cs(3,9): warning CS0168: unused [/w/A.csproj]\n/w/Broken.cs(8,24): error CS1002: ; expected [/w/B.csproj]\n/w/C.cs(1,1): error CS0103: second [/w/B.csproj]\n"));
         var (buildRun, buildOutput) = await CapturingRegistry.Run(broken, work.FullName, "build", "Fieri.slnx");
         Assert.False(buildRun.Succeeded);
-        var error = buildOutput!.Value.GetProperty("firstError");
+        var error = buildOutput!.Value.GetProperty("firstCompilerError");
         Assert.Equal("/w/Broken.cs", error.GetProperty("file").GetString());
         Assert.Equal(8, error.GetProperty("line").GetInt32());
         Assert.Equal("CS1002", error.GetProperty("code").GetString());
@@ -375,7 +375,7 @@ public sealed class ErrorLineEvidenceTests : IDisposable
     }
 
     // AC5: successful test and build runs carry no failure details: failedTests is empty (or absent from the
-    // manifest) and firstError is null (or absent from the manifest), and nothing fails to parse.
+    // manifest) and firstCompilerError is null (or absent from the manifest), and nothing fails to parse.
     [Fact]
     public async Task SuccessfulTestAndBuild_HaveNoFailureDetails()
     {
@@ -386,11 +386,11 @@ public sealed class ErrorLineEvidenceTests : IDisposable
         var (testRun, testOutput) = await CapturingRegistry.Run(passing, work.FullName, "test", "Fieri.slnx");
         Assert.True(testRun.Succeeded, testRun.Error);
         Assert.Empty(testOutput!.Value.GetProperty("failedTests").EnumerateArray());
-        Assert.Equal(JsonValueKind.Null, testOutput.Value.GetProperty("firstError").ValueKind);
+        Assert.Equal(JsonValueKind.Null, testOutput.Value.GetProperty("firstCompilerError").ValueKind);
 
         var (buildRun, buildOutput) = await CapturingRegistry.Run(passing, work.FullName, "build", "Fieri.slnx");
         Assert.True(buildRun.Succeeded, buildRun.Error);
-        Assert.Equal(JsonValueKind.Null, buildOutput!.Value.GetProperty("firstError").ValueKind);
+        Assert.Equal(JsonValueKind.Null, buildOutput!.Value.GetProperty("firstCompilerError").ValueKind);
         Assert.Equal(JsonValueKind.Null, buildOutput.Value.GetProperty("failedTests").ValueKind);
 
         var plan = WritePlan(new
@@ -403,19 +403,19 @@ public sealed class ErrorLineEvidenceTests : IDisposable
         foreach (var step in Manifest().GetProperty("steps").EnumerateArray())
         {
             Assert.Equal("passed", step.GetProperty("result").GetString());
-            Assert.True(!step.TryGetProperty("firstError", out var e) || e.ValueKind == JsonValueKind.Null);
+            Assert.True(!step.TryGetProperty("firstCompilerError", out var e) || e.ValueKind == JsonValueKind.Null);
             Assert.True(!step.TryGetProperty("failedTests", out var f) || f.GetArrayLength() == 0);
         }
     }
 
-    // A failed build whose output has no C# compiler error (for example an MSBuild error) records firstError as null.
+    // A failed build whose output has no C# compiler error (for example an MSBuild error) records firstCompilerError as null.
     [Fact]
     public async Task FailedBuildWithoutCompilerError_HasNullFirstError()
     {
         var runner = new FakeRunner(_ => new ProcessRunResult(1, null, "/w/B.csproj : error MSB4025: The project file could not be loaded.\n"));
         var (run, output) = await CapturingRegistry.Run(runner, work.FullName, "build", "Fieri.slnx");
         Assert.False(run.Succeeded);
-        Assert.Equal(JsonValueKind.Null, output!.Value.GetProperty("firstError").ValueKind);
+        Assert.Equal(JsonValueKind.Null, output!.Value.GetProperty("firstCompilerError").ValueKind);
     }
 
     [Theory]
@@ -436,9 +436,9 @@ public sealed class ErrorLineEvidenceTests : IDisposable
     {
         const string trace =
             "   at Xunit.Assert.Fail(String message) in /_/src/xunit.assert/Asserts/FailAsserts.cs:line 37\n" +
-            "   at FailingTests.FailingTest.AlwaysFails() in /w/FailingTest.cs:line 16\n" +
+            "   at FailingTests.FailingTest.Fails() in /w/FailingTest.cs:line 16\n" +
             "   at System.RuntimeMethodHandle.InvokeMethod(Object target)";
-        Assert.Equal(new AssertionLocation("/w/FailingTest.cs", 16), TrxCounts.AssertionFrom(trace, "FailingTests.FailingTest.AlwaysFails"));
+        Assert.Equal(new AssertionLocation("/w/FailingTest.cs", 16), TrxCounts.AssertionFrom(trace, "FailingTests.FailingTest.Fails"));
         // An async test's frame is a state machine of the test class.
         Assert.Equal(new AssertionLocation("/w/T.cs", 9), TrxCounts.AssertionFrom("   at Ns.T.<Run>d__0.MoveNext() in /w/T.cs:line 9", "Ns.T.Run"));
         // No frame of the test class: the first located frame; no located frame at all: null.
@@ -447,7 +447,7 @@ public sealed class ErrorLineEvidenceTests : IDisposable
         Assert.Null(TrxCounts.AssertionFrom(null, "Ns.T.Run"));
     }
 
-    // AC7: docs/evidence-schema.json describes failedTests and firstError with the exact property names
+    // AC7: docs/evidence-schema.json describes failedTests and firstCompilerError with the exact property names
     // Process.Run emits (and the capability's output schema declares).
     [Fact]
     public void EvidenceSchema_DescribesFailedTestsAndFirstError()
@@ -462,10 +462,10 @@ public sealed class ErrorLineEvidenceTests : IDisposable
         Assert.Equal(["assertion", "fullName"], Names(item));
         Assert.Equal(["file", "line"], Names(item.GetProperty("properties").GetProperty("assertion")));
 
-        Assert.Equal(["code", "file", "line", "message"], Names(defs.GetProperty("firstError")));
+        Assert.Equal(["code", "file", "line", "message"], Names(defs.GetProperty("firstCompilerError")));
 
         var declared = ProcessCapability.OutputSchema.Fields.Select(f => f.Name).ToArray();
         Assert.Contains("failedTests", declared);
-        Assert.Contains("firstError", declared);
+        Assert.Contains("firstCompilerError", declared);
     }
 }

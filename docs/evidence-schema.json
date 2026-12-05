@@ -66,8 +66,8 @@
         }
       }
     },
-    "firstError": {
-      "description": "T-FIE-20: optional field `firstError` of a Fieri.Process.Run build step: the first C# compiler error of a failed `dotnet build` (in the capability output, and in the manifest step entry of the failed build). It is null in the capability output of a passing build, of a failed build whose output has no CS error, and of other verbs; a passing step's manifest entry omits it.",
+    "firstCompilerError": {
+      "description": "T-FIE-20: optional field `firstCompilerError` of a Fieri.Process.Run build step: the first C# compiler error of a failed `dotnet build` (in the capability output, and in the manifest step entry of the failed build). It is null in the capability output of a passing build, of a failed build whose output has no CS error, and of other verbs; a passing step's manifest entry omits it.",
       "type": ["object", "null"],
       "required": ["file", "line", "code", "message"],
       "properties": {

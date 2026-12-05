@@ -1,12 +1,15 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Fieri.Cli;
 using Fieri.Core;
 using Xunit;
 
-// T-FIE-20: a failed Fieri.Process.Run step names the real error. The captured output is planted
-// text given to a fake process runner (no nested dotnet test runs here), and the evidence is read
-// from the manifest the CLI writes, exactly as a user of `fieri run` would read it.
+// T-FIE-20: a failed Fieri.Process.Run step names the real error. The planted fixtures
+// tests/Fixtures/FailingTests and tests/Fixtures/CompileErrors (neither is in Fieri.slnx) are copied to a
+// temporary directory and run for real with `dotnet test` / `dotnet build`; the expected names, files and
+// lines are read from the fixture source. Further parser cases use planted output text through a fake
+// process runner. The evidence is read from the manifest the CLI writes, as a user of `fieri run` would.
 public sealed class FailureEvidenceTests : IDisposable
 {
     const string EvidenceFile = "evidence.json";
@@ -47,6 +50,93 @@ public sealed class FailureEvidenceTests : IDisposable
         return (exit, Assert.Single(manifest["steps"]!.AsArray())!.AsObject());
     }
 
+    static object ProcessStep(string id, params string[] argv) =>
+        new { id, capability = ProcessCapability.Name, arguments = new { command = "dotnet", argv } };
+
+    // Copies a planted fixture (not in Fieri.slnx) into the temporary working directory and runs one real
+    // `dotnet <verb> fixture/<project>` step on it through a Fieri plan and Fieri.Process.Run.
+    async Task<(int Exit, JsonObject Step, string Log, string FixtureSource)> RunFixture(string fixtureName, string project, string verb)
+    {
+        var fixture = Path.Combine(RepoRoot(), "tests", "Fixtures", fixtureName);
+        var target = Path.Combine(work.FullName, "fixture");
+        Directory.CreateDirectory(target);
+        foreach (var file in Directory.GetFiles(fixture).Where(f => f.EndsWith(".cs", StringComparison.Ordinal) || f.EndsWith(".csproj", StringComparison.Ordinal)))
+            File.Copy(file, Path.Combine(target, Path.GetFileName(file)), overwrite: true);
+        var plan = new { evidence = EvidenceFile, steps = new[] { ProcessStep(verb, verb, $"fixture/{project}", "-c", "Release") } };
+        File.WriteAllText(Path.Combine(work.FullName, "plan.json"), JsonSerializer.Serialize(plan));
+        var log = new StringWriter();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+        var exit = await Program.RunAsync(["run", "plan.json"], new StringWriter(), log, work.FullName, new ProcessToolRunner(log), timeout.Token);
+        var manifest = JsonNode.Parse(File.ReadAllText(Path.Combine(work.FullName, EvidenceFile)))!;
+        return (exit, Assert.Single(manifest["steps"]!.AsArray())!.AsObject(), log.ToString(), fixture);
+    }
+
+    // Spec AC1: a real `dotnet test` of tests/Fixtures/FailingTests. Every planted failure (a test method whose
+    // body calls Assert.Fail) is listed with its fully qualified name and the source line of that assertion,
+    // both read from the fixture source; nothing else is listed.
+    [Fact]
+    public async Task FixtureTestFailureNamesEveryFailingTestAndAssertionLine()
+    {
+        var (exit, step, log, fixture) = await RunFixture("FailingTests", "FailingTests.csproj", "test");
+        Assert.True(exit != 0, log);
+        Assert.Equal("failed", step["result"]!.GetValue<string>());
+
+        var expected = new List<(string Name, string File, int Line)>();
+        foreach (var path in Directory.GetFiles(fixture, "*.cs").Order(StringComparer.Ordinal))
+        {
+            var lines = File.ReadAllLines(path);
+            string? ns = null, type = null, method = null;
+            for (var i = 0; i < lines.Length; i++)
+            {
+                if (Regex.Match(lines[i], @"^\s*namespace\s+([\w.]+)") is { Success: true } n) ns = n.Groups[1].Value;
+                if (Regex.Match(lines[i], @"\bclass\s+(\w+)") is { Success: true } c) type = c.Groups[1].Value;
+                if (Regex.Match(lines[i], @"\bvoid\s+(\w+)\s*\(") is { Success: true } m) method = m.Groups[1].Value;
+                if (lines[i].Contains("Assert.Fail(", StringComparison.Ordinal))
+                    expected.Add(((ns is null ? "" : ns + ".") + type + "." + method, "fixture/" + Path.GetFileName(path), i + 1));
+            }
+        }
+        Assert.NotEmpty(expected);
+
+        var failing = FailingTestsOf(step).Select(t => t!.AsObject())
+            .Select(t => (t["name"]!.GetValue<string>(), t["file"]!.GetValue<string>(), t["line"]!.GetValue<int>())).ToArray();
+        Assert.Equal(expected.OrderBy(e => e.Name, StringComparer.Ordinal), failing.OrderBy(e => e.Item1, StringComparer.Ordinal));
+        Assert.Equal(step["tests"]!["failed"]!.GetValue<int>(), failing.Length);
+        // The passing fixture test is not listed, and the existing summary wording is kept.
+        Assert.DoesNotContain("FixtureTests.Passes", step["failureDetail"]!.ToJsonString());
+        Assert.Matches(@"^\d+ of \d+ tests failed; 'dotnet test' exited with code \d+$", step["error"]!.GetValue<string>());
+    }
+
+    // Spec AC2: a real `dotnet build` of tests/Fixtures/CompileErrors, which has two compile errors. The evidence
+    // names the first one's file, line, CS code and message (the line is read from the fixture source), and the
+    // second error is absent from the failure detail.
+    [Fact]
+    public async Task BuildFailureNamesFirstCompilerError()
+    {
+        var (exit, step, log, fixture) = await RunFixture("CompileErrors", "CompileErrors.csproj", "build");
+        Assert.True(exit != 0, log);
+        Assert.Equal("failed", step["result"]!.GetValue<string>());
+
+        var source = File.ReadAllLines(Path.Combine(fixture, "PlantedErrors.cs"));
+        var firstLine = Array.FindIndex(source, l => l.Contains("=> undefinedName;", StringComparison.Ordinal)) + 1;
+        var secondLine = Array.FindIndex(source, l => l.Contains("=> \"not a number\";", StringComparison.Ordinal)) + 1;
+        Assert.True(firstLine > 0 && secondLine > firstLine);
+        // Both planted errors really occur in the tool's output.
+        Assert.Contains("error CS0103", step["output"]!.GetValue<string>());
+        Assert.Contains("error CS0029", step["output"]!.GetValue<string>());
+
+        var error = step["failureDetail"]!["compilerError"]!.AsObject();
+        Assert.Equal("fixture/PlantedErrors.cs", error["file"]!.GetValue<string>());
+        Assert.Equal(firstLine, error["line"]!.GetValue<int>());
+        Assert.Equal("CS0103", error["code"]!.GetValue<string>());
+        Assert.StartsWith("CS", error["code"]!.GetValue<string>());
+        Assert.Equal("The name 'undefinedName' does not exist in the current context", error["message"]!.GetValue<string>());
+        var detail = step["failureDetail"]!.ToJsonString();
+        Assert.DoesNotContain("CS0029", detail);
+        Assert.NotEqual(secondLine, error["line"]!.GetValue<int>());
+        Assert.Null(step["failureDetail"]!["failingTests"]);
+        Assert.Equal("'dotnet build' exited with code 1", step["error"]!.GetValue<string>());
+    }
+
     static string FailedTest(string name, string file, int line) => $"""
           Failed {name} [3 ms]
           Error Message:
@@ -60,7 +150,7 @@ public sealed class FailureEvidenceTests : IDisposable
 
     static JsonArray FailingTestsOf(JsonObject step) => step["failureDetail"]!["failingTests"]!.AsArray();
 
-    // AC1: one failing test; the evidence names it in full with the file:line of its stack frame.
+    // Supplementary parser case for spec AC1: one failing test; the evidence names it in full with the file:line of its stack frame.
     [Fact]
     public async Task DotnetTestFailureNamesTheTest()
     {
@@ -87,7 +177,7 @@ public sealed class FailureEvidenceTests : IDisposable
         Assert.Equal("1 of 1 tests failed; 'dotnet test' exited with code 1", step["error"]!.GetValue<string>());
     }
 
-    // AC2: 3 failing tests among 27; exactly those 3 names with their assertion lines, and no passing test name.
+    // Supplementary parser case for spec AC1/AC5: 3 failing tests among 27; exactly those 3 names with their assertion lines, and no passing test name.
     [Fact]
     public async Task DotnetTestFailureListsEveryFailingTest()
     {
@@ -129,9 +219,9 @@ public sealed class FailureEvidenceTests : IDisposable
         Assert.Equal("3 of 27 tests failed; 'dotnet test' exited with code 1", step["error"]!.GetValue<string>());
     }
 
-    // AC3: the first compiler error only: file, line, code and message.
+    // Supplementary parser case for spec AC2: planted build output with two errors; the first only.
     [Fact]
-    public async Task DotnetBuildFailureReportsFirstError()
+    public async Task PlantedBuildOutputReportsFirstErrorOnly()
     {
         var output = string.Join('\n',
             "  Determining projects to restore...",
@@ -165,7 +255,7 @@ public sealed class FailureEvidenceTests : IDisposable
         Assert.Equal(("src/A.cs", 3, "CS1002", "; expected"), (parsed.File, parsed.Line, parsed.Code, parsed.Message));
     }
 
-    // AC4: a passing step has no failure detail and keeps its fields; the echo example still matches docs/run-evidence.json.
+    // Spec AC3: a passing step has no failure detail and keeps its fields; the echo example still matches docs/run-evidence.json.
     [Fact]
     public async Task PassingStepHasNoFailureDetail()
     {
@@ -200,7 +290,7 @@ public sealed class FailureEvidenceTests : IDisposable
         Assert.DoesNotContain("failureDetail", stdout.ToString());
     }
 
-    // AC5: output with no recognisable test or compiler line keeps the existing error text and does not throw.
+    // Spec AC3/AC4: output with no recognisable test or compiler line keeps the existing error text and does not throw.
     [Fact]
     public async Task UnrecognisedOutputFallsBackToExistingError()
     {
@@ -232,7 +322,44 @@ public sealed class FailureEvidenceTests : IDisposable
         Assert.Null(FailureOutput.Parse("build", crash));
     }
 
-    // AC6: the schema documents failureDetail, and the existing EvidenceSchemaTests still pass.
+    // Spec AC4: the parser is a pure function of the captured text. Empty, truncated and non-diagnostic text
+    // gives no detail for both verbs, and the same text always gives the same detail.
+    [Fact]
+    public async Task ParserIsPureAndEmptyForNonDiagnosticText()
+    {
+        var inputs = new string?[]
+        {
+            null, "", "   ", "\r\n\r\n",                                       // empty
+            "  Failed Fieri.Tests.Sample.Fa", "  Failed  [", "src/A.cs(42,", "src/A.cs(42,9): err", "x.cs(: error CS", // truncated
+            "Build succeeded.\n    0 Warning(s)\n    0 Error(s)",            // non-diagnostic
+            "src/A.cs(1,1): warning CS0168: The variable 'x' is declared but never used",
+            "Passed!  - Failed:     0, Passed:     3, Skipped:     0, Total:     3",
+            "Unhandled exception. System.InvalidOperationException: crash\n   at Program.Main() in /p/Program.cs:line 3",
+        };
+        foreach (var text in inputs)
+            foreach (var verb in new[] { "test", "build" })
+            {
+                FailureDetail? detail = null;
+                Assert.Null(Record.Exception(() => detail = FailureOutput.Parse(verb, text, work.FullName)));
+                Assert.True(detail is null, $"'{verb}' detail for {text}: {detail?.ToJson().ToJsonString()}");
+            }
+
+        // Same text, same evidence: parsed twice directly, and through two whole runs.
+        var testOutput = FailedTest("A.B.Fails", "a.cs", 7) + "\n" + FailedTest("A.B.AlsoFails", "b.cs", 9);
+        const string buildOutput = "a.cs(1,2): error CS0103: m [p.csproj]\nb.cs(3,4): error CS0029: n [p.csproj]";
+        foreach (var (verb, text) in new[] { ("test", testOutput), ("build", buildOutput) })
+        {
+            var first = FailureOutput.Parse(verb, text, work.FullName)!.ToJson().ToJsonString();
+            Assert.Equal(first, FailureOutput.Parse(verb, text, work.FullName)!.ToJson().ToJsonString());
+            var counts = verb == "test" ? new TestCounts(2, 0, 2, 0) : null;
+            var (_, run1) = await RunStep(verb, new ProcessRunResult(1, counts, text));
+            var (_, run2) = await RunStep(verb, new ProcessRunResult(1, counts, text));
+            Assert.Equal(first, run1["failureDetail"]!.ToJsonString());
+            Assert.Equal(first, run2["failureDetail"]!.ToJsonString());
+        }
+    }
+
+    // Spec AC5/AC6: the schema documents failureDetail, and the existing EvidenceSchemaTests still pass.
     [Fact]
     public async Task SchemaDocumentsFailureDetail()
     {

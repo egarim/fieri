@@ -307,13 +307,19 @@ public sealed class ErrorLineEvidenceTests : IDisposable
             "Failed!  - Failed:     1, Passed:     1, Skipped:     0, Total:     2\n"));
     }
 
-    // AC1/AC3: a plan that runs `dotnet test tests/Fixtures/FailingTests/FailingTests.csproj -c Release` exits
-    // nonzero, and both the evidence and the CLI's stdout name the failing test (fully qualified) and the line
-    // of its assertion. The TRX is parsed by the production reader; VSTest itself is not started, because the
-    // sandbox that runs this suite refuses the test host's local socket. The real `dotnet build` test below
-    // still exercises the live process runner.
+    // AC1/AC3: a plan that runs `dotnet test tests/Fixtures/FailingTests/FailingTests.csproj -c Release` for real
+    // through Fieri.Process.Run and the trusted process runner (VSTest writes the TRX that ProcessToolRunner
+    // collects) exits nonzero, and both the evidence and the CLI's stdout name the failing test (fully qualified)
+    // and the line of its assertion.
     [Fact]
-    public async Task TestFailure_TrxNamesFailedTestAndAssertion()
+    public Task TestFailure_RecordsFailedTestAndAssertion() => TestFailureNamesTestAndAssertion(real: true);
+
+    // The same check with the VSTest-shaped TRX above replayed by a fake runner through the production reader
+    // (an extra, deterministic copy that does not start VSTest).
+    [Fact]
+    public Task TestFailure_TrxNamesFailedTestAndAssertion() => TestFailureNamesTestAndAssertion(real: false);
+
+    async Task TestFailureNamesTestAndAssertion(bool real)
     {
         CopyFixture("FailingTests");
         var plan = WritePlan(new
@@ -322,7 +328,7 @@ public sealed class ErrorLineEvidenceTests : IDisposable
             steps = new[] { ProcessStep("test", "test", "tests/Fixtures/FailingTests/FailingTests.csproj", "-c", "Release") },
         });
 
-        var (exit, stdout, stderr) = await RunFake(FailingFixtureRunner(), plan);
+        var (exit, stdout, stderr) = real ? await RunReal(plan) : await RunFake(FailingFixtureRunner(), plan);
         Assert.True(exit != 0, stderr);
 
         var entry = SingleStep(Manifest());

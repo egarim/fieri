@@ -277,8 +277,8 @@ public sealed class SelfCheckPlanTests : IDisposable
     }
 
     // A TRX in the exact shape VSTest writes for tests/Fixtures/FailingTests (one passing, one failing test).
-    // The production reader (TrxCounts) parses it, so these tests cover the same name and message path as a
-    // real run without starting VSTest, which the sandbox that runs this suite refuses (local socket denied).
+    // The production reader (TrxCounts) parses it. The *_Replayed tests use it as an extra, deterministic
+    // check of the name and message path; the tests without the suffix run the fixture for real.
     const string FailingFixtureTrx = """
         <TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
           <Results>
@@ -307,10 +307,10 @@ public sealed class SelfCheckPlanTests : IDisposable
             : new ProcessRunResult(0));
     }
 
-    // Writes the plan with the exact argv the criteria name. The planted fixture project (tests/Fixtures/
-    // FailingTests, not in Fieri.slnx) is copied to the temporary directory; the fake runner reports what a
-    // real `dotnet test` of it returns, parsed from a VSTest-shaped TRX by the production reader.
-    async Task<(int Exit, string Out, string Err)> RunFailingFixture(string stepId)
+    // Copies the planted failing fixture (tests/Fixtures/FailingTests, not in Fieri.slnx) to the temporary
+    // directory and runs `dotnet test` on it through a Fieri plan and Fieri.Process.Run: for real with the
+    // trusted process runner, or (replayed) with a fake runner that reports the VSTest-shaped TRX above.
+    async Task<(int Exit, string Out, string Err)> RunFailingFixture(string stepId, bool real)
     {
         var fixture = Path.Combine(RepoRoot(), "tests", "Fixtures", "FailingTests");
         var target = Path.Combine(work.FullName, "fixture");
@@ -322,15 +322,28 @@ public sealed class SelfCheckPlanTests : IDisposable
             evidence = EvidenceFile,
             steps = new[] { ProcessStep(stepId, "test", "fixture/FailingTests.csproj", "-c", "Release") },
         });
-        return await Run(FailingFixtureRunner(), plan);
+        if (!real)
+            return await Run(FailingFixtureRunner(), plan);
+        var stdout = new StringWriter();
+        var log = new StringWriter();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+        var exit = await Program.RunAsync(["run", plan], stdout, log, work.FullName, new ProcessToolRunner(log), timeout.Token);
+        return (exit, stdout.ToString(), log.ToString());
     }
 
-    // AC4: a test step whose tests fail names the step and exits nonzero.
+    // AC4: a real `dotnet test` through Fieri.Process.Run on a fixture project whose tests fail names the
+    // step and exits nonzero.
     [Fact]
-    public async Task FailingTest_NamesStep_AndExitsNonzero()
+    public Task FailingTest_NamesStep_AndExitsNonzero() => FailingTestNamesStep(real: true);
+
+    // The same check with the VSTest-shaped TRX replayed by a fake runner (an extra, deterministic copy).
+    [Fact]
+    public Task FailingTest_NamesStep_AndExitsNonzero_Replayed() => FailingTestNamesStep(real: false);
+
+    async Task FailingTestNamesStep(bool real)
     {
         const string failingStep = "fixture-tests";
-        var (exit, _, log) = await RunFailingFixture(failingStep);
+        var (exit, _, log) = await RunFailingFixture(failingStep, real);
 
         Assert.True(exit != 0, log);
         Assert.NotEqual(130, exit);
@@ -343,14 +356,20 @@ public sealed class SelfCheckPlanTests : IDisposable
         Assert.Contains("fieri: plan StepFailed: Step 'fixture-tests'", log);
     }
 
-    // T-FIE-11 AC1/AC2/AC3/AC5: the failed test step's evidence names the failing test by its fully
-    // qualified name with a non-empty assertion message capped at 200 characters, and the counts stay
-    // consistent with the list.
+    // T-FIE-11 AC1/AC2/AC3/AC5: the self-check executor runs the planted failing fixture for real; the failed
+    // test step's evidence names the failing test by its fully qualified name with a non-empty assertion message
+    // capped at 200 characters, and the counts stay consistent with the list.
     [Fact]
-    public async Task FailingFixture_EvidenceNamesFailingTest_WithCappedMessage()
+    public Task FailingFixture_EvidenceNamesFailingTest_WithCappedMessage() => FailingFixtureNamesTest(real: true);
+
+    // The same check with the VSTest-shaped TRX replayed by a fake runner (an extra, deterministic copy).
+    [Fact]
+    public Task FailingFixture_EvidenceNamesFailingTest_WithCappedMessage_Replayed() => FailingFixtureNamesTest(real: false);
+
+    async Task FailingFixtureNamesTest(bool real)
     {
         const string failingStep = "fixture-tests";
-        var (exit, _, log) = await RunFailingFixture(failingStep);
+        var (exit, _, log) = await RunFailingFixture(failingStep, real);
         Assert.True(exit != 0, log);
         Assert.NotEqual(130, exit);
 

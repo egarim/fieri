@@ -180,14 +180,16 @@ public sealed class WorkerProtocolTests
         }
     }
 
+    /// <summary>The real process launcher for `fieri worker`, counting every start.</summary>
     sealed class CountingLauncher : IWorkerProcessLauncher
     {
+        readonly ProcessWorkerLauncher inner = new(DotnetHost(), [CliDll(), "worker"], RepoRoot());
         public int Starts;
 
         public IWorkerProcess Start(WorkerConfiguration configuration)
         {
             Interlocked.Increment(ref Starts);
-            throw new InvalidOperationException("A disabled worker must not start a process.");
+            return inner.Start(configuration);
         }
     }
 
@@ -263,5 +265,28 @@ public sealed class WorkerProtocolTests
         Assert.Equal(1, executions);
         Assert.Null(manager.StartIfEnabled());
         Assert.Equal(0, launcher.Starts);
+    }
+
+    // The same launcher really starts a worker once a caller opts in, so the disabled result above
+    // is the configuration's doing, not a launcher that could never run.
+    [Fact]
+    public async Task EnabledManager_StartsARealWorkerProcess()
+    {
+        var launcher = new CountingLauncher();
+        var manager = new WorkerProcessManager(new WorkerConfiguration(Enabled: true, Token: "secret-token"), launcher);
+
+        using var worker = manager.StartIfEnabled();
+        Assert.NotNull(worker);
+        Assert.Equal(1, launcher.Starts);
+
+        await WorkerProtocol.WriteFrameAsync(worker.Input,
+            Encoding.UTF8.GetBytes("""{"id":"x","token":"secret-token","capability":"echo","arguments":{"message":"hi"}}"""));
+        var read = WorkerProtocol.ReadFrameAsync(worker.Output, WorkerProtocol.DefaultMaxMessageBytes).AsTask();
+        Assert.True(await Task.WhenAny(read, Task.Delay(TimeSpan.FromSeconds(30))) == read, "The launched worker did not answer.");
+        var frame = await read;
+        Assert.Equal(WorkerFrameStatus.Message, frame.Status);
+        using var response = JsonDocument.Parse(frame.Payload);
+        Assert.Equal("x", response.RootElement.GetProperty("id").GetString());
+        Assert.Equal("hi", response.RootElement.GetProperty("result").GetProperty("message").GetString());
     }
 }

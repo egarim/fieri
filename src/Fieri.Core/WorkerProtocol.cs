@@ -328,3 +328,78 @@ public sealed class WorkerProcessManager
     /// <summary>Returns a started worker, or null when the worker is disabled. Disabled never touches the launcher.</summary>
     public IWorkerProcess? StartIfEnabled() => Configuration.Enabled ? launcher.Start(Configuration) : null;
 }
+
+/// <summary>
+/// T-FIE-21: the real launcher. It starts a separate OS process running the worker protocol
+/// (for example <c>dotnet Fieri.Cli.dll worker --token &lt;token&gt;</c>) and exposes its
+/// stdin/stdout as framed streams. The session token is passed as the final <c>--token</c>
+/// argument. A separate process is not a sandbox (R-SEC1).
+/// </summary>
+public sealed class ProcessWorkerLauncher : IWorkerProcessLauncher
+{
+    readonly string fileName;
+    readonly IReadOnlyList<string> arguments;
+    readonly string? workingDirectory;
+
+    /// <param name="fileName">The executable to start, such as the dotnet host or the fieri apphost.</param>
+    /// <param name="arguments">Arguments before <c>--token</c>, ending with the <c>worker</c> command.</param>
+    public ProcessWorkerLauncher(string fileName, IEnumerable<string> arguments, string? workingDirectory = null)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(fileName);
+        this.fileName = fileName;
+        this.arguments = [.. arguments ?? throw new ArgumentNullException(nameof(arguments))];
+        this.workingDirectory = workingDirectory;
+    }
+
+    public IWorkerProcess Start(WorkerConfiguration configuration)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        configuration.Validate();
+        if (!configuration.Enabled)
+            throw new InvalidOperationException("The worker is disabled; enable it explicitly before starting a process.");
+
+        var start = new System.Diagnostics.ProcessStartInfo(fileName)
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        if (workingDirectory is not null) start.WorkingDirectory = workingDirectory;
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        start.ArgumentList.Add("--token");
+        start.ArgumentList.Add(configuration.Token);
+        start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+        start.Environment["DOTNET_NOLOGO"] = "1";
+
+        var process = new System.Diagnostics.Process { StartInfo = start };
+        process.ErrorDataReceived += (_, _) => { };
+        process.Start();
+        process.BeginErrorReadLine();
+        return new StartedWorkerProcess(process);
+    }
+
+    sealed class StartedWorkerProcess(System.Diagnostics.Process process) : IWorkerProcess
+    {
+        public Stream Input => process.StandardInput.BaseStream;
+        public Stream Output => process.StandardOutput.BaseStream;
+
+        public void Dispose()
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    try { process.StandardInput.Close(); } catch (IOException) { }
+                    if (!process.WaitForExit(2000))
+                    {
+                        process.Kill(entireProcessTree: true);
+                        process.WaitForExit(5000);
+                    }
+                }
+            }
+            catch (InvalidOperationException) { }
+            process.Dispose();
+        }
+    }
+}

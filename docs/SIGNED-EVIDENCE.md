@@ -78,7 +78,11 @@ key file cannot sign anything. The command then checks, in this order:
    was altered after signing. Either way no output is written.
 2. **Schema.** The evidence must validate against `docs/evidence-schema.json`: the required
    `schemaVersion` and `steps`, and every required step field. A missing or wrongly typed field is
-   refused with the schema error that names it.
+   refused with the schema error that names it. The check uses only the schema embedded in
+   Fieri.Core at build time (a byte-for-byte copy of `docs/evidence-schema.json` from the Fieri
+   source). A `docs/evidence-schema.json` in the working folder or any parent folder is ignored,
+   so the folder being checked cannot loosen the check, and there is no option or environment
+   variable to pick another schema file.
 3. **Plan hash.** The recorded `planHash` must equal the fingerprint recomputed from the plan named
    by the evidence's `plan` field, resolved inside the working directory. This is the same check
    `verify-evidence` makes.
@@ -105,7 +109,7 @@ write uses the same symlink-refusing sequence as run evidence. On any refusal th
 prints the reason on stderr, and writes no output file.
 
 **What the signature asserts.** Exactly the three checks above and nothing else: the evidence
-matched the published schema, its plan hash matched the plan it names, and every listed output hash
+matched the published schema built into Fieri.Core, its plan hash matched the plan it names, and every listed output hash
 matched the file on disk. The signed bytes record `"attestation": "host-checked"` and
 `"signerRole": "checker"`; the sign command records and checks **no signing policy**. The signature
 asserts those checks and nothing run: it does **not** assert that the plan ran on this host, that

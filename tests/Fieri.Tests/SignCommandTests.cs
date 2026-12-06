@@ -423,16 +423,13 @@ public sealed class SignCommandTests : IDisposable
     }
 
     // Security: the schema validator must fail closed. A schema that uses a keyword outside the
-    // enforced subset cannot be checked here, so signing is refused instead of asserting the check.
+    // enforced subset cannot be checked, so validation is refused instead of asserting the check.
+    // T-FIE-35: sign no longer reads a schema from the working folder, so the validator is given the
+    // schema directly; the schema built into Fieri.Core passes the same check.
     [Fact]
-    public async Task RefusesSchemaWithUnsupportedKeyword()
+    public void RefusesSchemaWithUnsupportedKeyword()
     {
-        WriteText(dir, "plan.json", EchoPlan);
-        WriteEvidence(dir, "unsigned.json", Evidence("plan.json", PlanHash(EchoPlan)));
-        var (keyPath, _) = WriteKey("checker.key");
-
-        Directory.CreateDirectory(Path.Combine(dir.FullName, "docs"));
-        WriteText(dir, "docs/evidence-schema.json", """
+        var schema = JsonNode.Parse("""
             {
               "type": "object",
               "required": ["schemaVersion", "steps"],
@@ -443,12 +440,85 @@ public sealed class SignCommandTests : IDisposable
             }
             """);
 
-        var result = await Cli(dir.FullName, "sign", "unsigned.json", "--key", keyPath, "--out", "out.json");
+        var ex = Assert.Throws<HostSigningException>(() =>
+            EvidenceSchema.Validate(schema, Evidence("plan.json", PlanHash(EchoPlan))));
 
-        Assert.Equal(1, result.Exit);
-        Assert.Contains("unsupported keyword", result.Err, StringComparison.Ordinal);
-        Assert.Contains("enum", result.Err, StringComparison.Ordinal);
-        Assert.False(File.Exists(Path.Combine(dir.FullName, "out.json")));
+        Assert.Contains("unsupported keyword", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("enum", ex.Message, StringComparison.Ordinal);
+        Assert.Empty(EvidenceSchema.Validate(EvidenceSchema.Embedded(), Evidence("plan.json", PlanHash(EchoPlan))));
+    }
+
+    // T-FIE-35: a schema file that accepts everything. If sign read it, any evidence would pass.
+    const string HostileSchema = "{}";
+
+    static JsonObject EvidenceWithoutSteps()
+    {
+        var evidence = Evidence("plan.json", PlanHash(EchoPlan));
+        evidence.Remove("steps");
+        return evidence;
+    }
+
+    // Signs the given evidence inside workDirectory with a fresh key kept outside it.
+    async Task<CliResult> SignIn(DirectoryInfo workDirectory, JsonObject evidence, string keyName)
+    {
+        WriteText(workDirectory, "plan.json", EchoPlan);
+        WriteEvidence(workDirectory, "unsigned.json", evidence);
+        var (keyPath, _) = WriteKey(keyName);
+        return await Cli(workDirectory.FullName, "sign", "unsigned.json", "--key", keyPath, "--out", "out.json");
+    }
+
+    // T-FIE-35 AC3: a hostile docs/evidence-schema.json in the working folder is ignored; evidence the
+    // built-in schema rejects is still refused with the same exit code and message as without it.
+    [Fact]
+    public async Task HostileSchemaInWorkingFolderIsIgnored()
+    {
+        Assert.Empty(EvidenceSchema.Validate(JsonNode.Parse(HostileSchema), EvidenceWithoutSteps()));
+        Assert.NotEmpty(EvidenceSchema.Validate(EvidenceSchema.Embedded(), EvidenceWithoutSteps()));
+
+        var clean = dir.CreateSubdirectory("clean");
+        var baseline = await SignIn(clean, EvidenceWithoutSteps(), "clean-checker.key");
+
+        var hostile = dir.CreateSubdirectory("hostile");
+        hostile.CreateSubdirectory("docs");
+        WriteText(hostile, "docs/evidence-schema.json", HostileSchema);
+        var result = await SignIn(hostile, EvidenceWithoutSteps(), "hostile-checker.key");
+
+        Assert.Equal(1, baseline.Exit);
+        Assert.Contains("schema", baseline.Err, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("steps", baseline.Err, StringComparison.Ordinal);
+        Assert.Equal(baseline.Exit, result.Exit);
+        Assert.Equal(baseline.Err, result.Err);
+        Assert.Equal(baseline.Out, result.Out);
+        Assert.False(File.Exists(Path.Combine(hostile.FullName, "out.json")));
+    }
+
+    // T-FIE-35 AC4: the same hostile file in a parent folder of the working folder changes nothing:
+    // rejected evidence is refused identically, and valid evidence still signs.
+    [Fact]
+    public async Task HostileSchemaInParentFolderIsIgnored()
+    {
+        var cleanWork = dir.CreateSubdirectory("clean").CreateSubdirectory("work");
+        var hostileRoot = dir.CreateSubdirectory("hostile");
+        hostileRoot.CreateSubdirectory("docs");
+        WriteText(hostileRoot, "docs/evidence-schema.json", HostileSchema);
+        var hostileWork = hostileRoot.CreateSubdirectory("work");
+
+        var baseline = await SignIn(cleanWork, EvidenceWithoutSteps(), "clean-checker.key");
+        var result = await SignIn(hostileWork, EvidenceWithoutSteps(), "hostile-checker.key");
+
+        Assert.Equal(1, baseline.Exit);
+        Assert.Contains("steps", baseline.Err, StringComparison.Ordinal);
+        Assert.Equal(baseline.Exit, result.Exit);
+        Assert.Equal(baseline.Err, result.Err);
+        Assert.Equal(baseline.Out, result.Out);
+        Assert.False(File.Exists(Path.Combine(hostileWork.FullName, "out.json")));
+
+        var validBaseline = await SignIn(cleanWork, Evidence("plan.json", PlanHash(EchoPlan)), "clean-valid.key");
+        var valid = await SignIn(hostileWork, Evidence("plan.json", PlanHash(EchoPlan)), "hostile-valid.key");
+        Assert.True(validBaseline.Exit == 0, validBaseline.Err);
+        Assert.True(valid.Exit == 0, valid.Err);
+        Assert.Equal(validBaseline.Err, valid.Err);
+        Assert.True(File.Exists(Path.Combine(hostileWork.FullName, "out.json")));
     }
 
     // AC7: the reviewer-facing document names the command, both attestation kinds, the checks the

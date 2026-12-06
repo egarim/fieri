@@ -5,7 +5,8 @@ using System.Text.Json.Nodes;
 namespace Fieri.Core;
 
 // T-FIE-31: the host signs evidence that was produced elsewhere after checking it, and runs nothing.
-// Three checks back the signature: the evidence validates against docs/evidence-schema.json, its
+// Three checks back the signature: the evidence validates against docs/evidence-schema.json as
+// embedded in Fieri.Core (T-FIE-35; never a copy found on disk), its
 // planHash matches the plan it names, and every listed output file still hashes to the recorded
 // value. Nothing from the plan is executed here; this file contains no process runner and no
 // capability invocation, only file reads and hashing.
@@ -27,7 +28,7 @@ public static class Attestation
 }
 
 /// <summary>
-/// Loads the published evidence schema and validates evidence against it. The validator implements
+/// Provides the published evidence schema built into Fieri.Core and validates evidence against it. The validator implements
 /// the draft 2020-12 subset that <c>docs/evidence-schema.json</c> uses: type, const, required,
 /// properties, items and minItems. It is local so the project keeps no new dependency.
 /// It fails closed: a schema that uses any keyword outside that subset is refused rather than
@@ -50,47 +51,36 @@ public static class EvidenceSchema
     };
 
     /// <summary>
-    /// Finds the schema to check against: first under the working directory, then by walking up from
-    /// the running assembly so a checkout or installed tool finds its own copy. Fails closed when the
-    /// schema cannot be found, because signing without the published shape check would assert more
-    /// than was checked.
+    /// T-FIE-35: the manifest resource name of <c>docs/evidence-schema.json</c>, which
+    /// Fieri.Core.csproj embeds at build time. The sign command checks against this built-in copy
+    /// only; a <c>docs/evidence-schema.json</c> in the working folder or any parent is never read,
+    /// so the folder being checked cannot loosen the check.
     /// </summary>
-    public static string Locate(string workingDirectory)
+    public const string ResourceName = "Fieri.Core.evidence-schema.json";
+
+    /// <summary>The exact bytes of the schema built into Fieri.Core.</summary>
+    public static byte[] EmbeddedBytes()
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
-        var candidates = new List<string> { Path.Combine(Path.GetFullPath(workingDirectory), RelativePath) };
-        foreach (var start in new[] { AppContext.BaseDirectory, Path.GetDirectoryName(typeof(EvidenceSchema).Assembly.Location) })
-        {
-            if (string.IsNullOrEmpty(start)) continue;
-            for (var dir = new DirectoryInfo(start); dir is not null; dir = dir.Parent)
-                candidates.Add(Path.Combine(dir.FullName, RelativePath));
-        }
-        foreach (var candidate in candidates)
-            if (File.Exists(candidate)) return candidate;
-        throw new HostSigningException(
-            $"the evidence schema '{RelativePath}' was not found under the working directory or the Fieri installation.");
+        using var stream = typeof(EvidenceSchema).Assembly.GetManifestResourceStream(ResourceName)
+            ?? throw new HostSigningException(
+                $"the evidence schema built into Fieri.Core ('{ResourceName}') is missing; refusing to sign.");
+        using var copy = new MemoryStream();
+        stream.CopyTo(copy);
+        return copy.ToArray();
     }
 
-    /// <summary>Loads the schema at <paramref name="schemaPath"/> and validates <paramref name="evidence"/>.</summary>
-    public static IReadOnlyList<string> Validate(JsonObject evidence, string schemaPath)
+    /// <summary>The schema built into Fieri.Core, parsed.</summary>
+    public static JsonNode Embedded()
     {
-        ArgumentNullException.ThrowIfNull(evidence);
-        string text;
-        try { text = File.ReadAllText(schemaPath); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        try
         {
-            throw new HostSigningException($"the evidence schema '{schemaPath}' could not be read: {ex.Message}");
+            return JsonNode.Parse(EmbeddedBytes())
+                ?? throw new HostSigningException("the evidence schema built into Fieri.Core is empty.");
         }
-        JsonNode? schema;
-        try { schema = JsonNode.Parse(text); }
         catch (JsonException ex)
         {
-            throw new HostSigningException($"the evidence schema '{schemaPath}' is not valid JSON: {ex.Message}");
+            throw new HostSigningException($"the evidence schema built into Fieri.Core is not valid JSON: {ex.Message}");
         }
-        ThrowIfUnsupported(schema, $"the evidence schema '{schemaPath}'");
-        var errors = new List<string>();
-        Walk(schema, evidence, "$", errors);
-        return errors;
     }
 
     /// <summary>Validates <paramref name="value"/> against an already parsed schema; returns every error.</summary>

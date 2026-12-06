@@ -172,6 +172,57 @@ public sealed class BwrapWorkerIsolationTests
         Assert.Throws<WorkerPolicyException>(() => BwrapPolicy.ToArguments(policy, "/usr/bin/prlimit", WorkerFile, WorkerArguments, ["relative/dir"]));
     }
 
+    // AC1 (policy guard, security review): a read-only path equal to or under the writable worker root
+    // would be writable inside the sandbox (the root's bind comes after it), so it is refused, both by
+    // the argv builder and by the starter, which then starts nothing.
+    [Fact]
+    public void Bwrap_argv_refuses_read_only_path_inside_worker_root()
+    {
+        if (OperatingSystem.IsWindows()) return; // POSIX paths are the rule here
+        using var root = new TempDirectory();
+        var policy = WorkerPolicy.Build(root.Path);
+        var inside = Path.Combine(policy.AllowedRoot, "install");
+        Directory.CreateDirectory(inside);
+
+        Assert.Equal(inside, Assert.Throws<WorkerPolicyException>(() =>
+            BwrapPolicy.ToArguments(policy, "/usr/bin/prlimit", WorkerFile, WorkerArguments, [inside])).OffendingPath);
+        Assert.Equal(policy.AllowedRoot, Assert.Throws<WorkerPolicyException>(() =>
+            BwrapPolicy.ToArguments(policy, "/usr/bin/prlimit", WorkerFile, WorkerArguments, [policy.AllowedRoot])).OffendingPath);
+        Assert.Throws<WorkerPolicyException>(() =>
+            BwrapPolicy.ToArguments(policy, "/usr/bin/prlimit", WorkerFile, WorkerArguments, [inside + "/"]));
+
+        // A link outside the root that points into it is refused too.
+        using var outside = new TempDirectory();
+        var link = Path.Combine(outside.Path, "link-to-root");
+        Directory.CreateSymbolicLink(link, inside);
+        Assert.Throws<WorkerPolicyException>(() =>
+            BwrapPolicy.ToArguments(policy, "/usr/bin/prlimit", WorkerFile, WorkerArguments, [link]));
+
+        // A sibling whose name only starts with the root's name is not under it and is accepted.
+        var sibling = policy.AllowedRoot + "-sibling";
+        var argv = BwrapPolicy.ToArguments(policy, "/usr/bin/prlimit", WorkerFile, WorkerArguments, [sibling]);
+        Assert.Contains(sibling, argv);
+
+        // Through the starter: the run is refused, nothing starts and there is no fallback.
+        var factory = new RecordingFactory();
+        using var tools = new TempDirectory();
+        var toolDirectory = FakeToolDirectory(tools, bwrap: true, prlimit: false);
+        var path = toolDirectory + Path.PathSeparator + "/usr/bin" + Path.PathSeparator + "/bin";
+        var sandbox = new BwrapSandbox(name => name == "PATH" ? path : null, () => true, [inside], factory.Create);
+        var plain = new CountingLauncher();
+        var mxc = new CountingMxcLocator();
+        var result = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, plain, mxc, WorkerFile, WorkerArguments, sandbox)
+            .Start(Enabled, root.Path);
+
+        Assert.False(result.Started);
+        Assert.Contains("WorkerIsolation=bwrap refused", result.Refusal);
+        if (sandbox.FindOnPath(BwrapSandbox.PrlimitName) is not null)
+            Assert.Contains("lies under it", result.Refusal);
+        Assert.Equal(0, factory.Calls);
+        Assert.Equal(0, plain.Calls);
+        Assert.Equal(0, mxc.Lookups);
+    }
+
     // AC2: bwrap absent from the probed PATH: a refusal naming bwrap, no worker process started (the
     // process factory is never called) and no unisolated run (plain launcher 0, MXC never consulted).
     [Fact]

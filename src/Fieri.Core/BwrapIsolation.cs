@@ -43,6 +43,14 @@ public static class BwrapPolicy
             var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
             if (full == "/")
                 throw new WorkerPolicyException(path, "The read-only path '/' would expose the whole host; it is refused.");
+            // A read-only path at or under the writable root would end up writable, because the root's
+            // bind comes after it. Such a path (e.g. the worker's own install directory, which the host
+            // later executes) is refused rather than left writable. Links are followed for the check.
+            string resolved;
+            try { resolved = Path.TrimEndingDirectorySeparator(ProcessPolicy.ResolveLinks(full)); }
+            catch (SymbolicLinkLoopException ex) { throw new WorkerPolicyException(path, $"The read-only path '{path}' could not be resolved: {ex.Message}"); }
+            if (IsSameOrUnder(full, root) || IsSameOrUnder(resolved, root))
+                throw new WorkerPolicyException(path, $"The read-only path '{path}' is the worker root '{root}' or lies under it, so it would be writable inside the sandbox; it is refused.");
             if (!extras.Contains(full, StringComparer.Ordinal)) extras.Add(full);
         }
 

@@ -19,6 +19,7 @@ This record follows the technical review of `egarim/fieri` and the source availa
 ### Not evidenced and must not be claimed
 
 - No OS-enforced sandbox or escape resistance.
+- `WorkerIsolation=bwrap` (T-FIE-32) is an opt-in bubblewrap sandbox for the worker on Linux. It is off by default, has no fallback (a missing bwrap or prlimit, or a non-Linux host, refuses the run), and stays off until an independent review. Its argv and refusals are tested with fakes; the sandbox tests against real bubblewrap (network, write outside the root, fork bomb) were not run where it was built, so it is not evidence of isolation. The writable worker root must be a dedicated directory, not a home directory: a root that is or contains `/home`, `/root`, `$HOME`, the user profile or any `/home/<user>` is refused (a subdirectory such as `~/work` is accepted), and extra read-only binds that are or contain a home directory are refused too, so the worker cannot read or change a user's secrets.
 - No independent verifier identity or authenticated review provenance.
 - No durable, approved and revocable skill store.
 - No effect-aware optimizer beyond identity behavior.

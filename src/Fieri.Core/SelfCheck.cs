@@ -764,6 +764,60 @@ public static class GitCommit
     }
 }
 
+/// <summary>
+/// T-FIE-33: the folder Fieri starts in (the CLI's working directory, the MCP server's start folder) is the work
+/// tree of <c>Fieri.Process.Run</c> test-runner steps (npm, node, python3), but only when the caller's policy lists
+/// exactly that folder in <see cref="RunPolicy.TrustedRepositories"/>. A subfolder or a parent of a listed entry is
+/// not trusted; there are no patterns. A plan with such a step is refused before any step runs when there is no
+/// policy or the start folder is not listed. This is a plan-execution check, not an OS boundary (R-SEC1).
+/// </summary>
+public static class StartFolderTrust
+{
+    /// <summary>True when any step of <paramref name="plan"/> is decided by <see cref="TestRunnerPolicy"/>.</summary>
+    public static bool NeedsWorkTree(Plan plan) =>
+        (plan?.Steps ?? []).Any(step => TestRunnerPolicy.IsRunnerStep(step));
+
+    /// <summary>The full path of <paramref name="startFolder"/> (links resolved, no trailing separator), or null when it cannot be resolved.</summary>
+    public static string? Normalize(string startFolder)
+    {
+        if (string.IsNullOrWhiteSpace(startFolder)) return null;
+        try { return Path.TrimEndingDirectorySeparator(ProcessPolicy.ResolveLinks(Path.GetFullPath(startFolder))); }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException) { return null; }
+    }
+
+    /// <summary>
+    /// The work tree to give <see cref="PlanExecutor.WorkTree"/>: the normalized start folder when it is exactly one of the
+    /// policy's trusted repositories, otherwise null (also when there is no policy).
+    /// </summary>
+    public static string? TrustedWorkTree(string startFolder, RunPolicy? policy)
+    {
+        if (policy is null) return null;
+        var root = Normalize(startFolder);
+        return root is not null && TestRunnerPolicy.IsTrusted(root, policy.TrustedRepositories) ? root : null;
+    }
+
+    /// <summary>
+    /// Null when <paramref name="plan"/> may run from <paramref name="startFolder"/>; otherwise the refusal text, which starts
+    /// with "Refused:" and the stable code <c>[untrusted-repository]</c>. Plans without a test-runner step are never refused here.
+    /// </summary>
+    public static string? Refusal(Plan plan, string startFolder, RunPolicy? policy)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        var step = (plan.Steps ?? []).FirstOrDefault(s => TestRunnerPolicy.IsRunnerStep(s));
+        if (step is null) return null;
+        var code = TestRunnerRefusal.CodeName(TestRunnerRefusalCode.UntrustedRepository);
+        if (policy is null)
+            return $"Refused: step '{step.Id}' ({step.Capability}) is refused: [{code}] there is no policy; npm, node and python3 run only in a start folder a policy lists in \"trustedRepositories\".";
+        if (TrustedWorkTree(startFolder, policy) is null)
+            return $"Refused: step '{step.Id}' ({step.Capability}) is refused: [{code}] the start folder '{Normalize(startFolder) ?? startFolder}' is not listed in the policy's \"trustedRepositories\"; only an exact entry is trusted.";
+        return null;
+    }
+
+    /// <summary>Evidence of a plan refused by <see cref="Refusal"/>: status PolicyDenied, no step result.</summary>
+    public static ExecutionEvidence Refused(Plan plan, string refusal) =>
+        new(PlanFingerprint.Compute(plan), [], ExecutionStatus.PolicyDenied, refusal);
+}
+
 /// <summary>Builds the structured evidence manifest of a typed plan run.</summary>
 public static class EvidenceManifest
 {

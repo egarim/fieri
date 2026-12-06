@@ -16,8 +16,13 @@ namespace Fieri.Mcp;
 /// </list>
 /// The policy comes from the command line and no message can widen it: an extra <c>policy</c> field in
 /// the call arguments is ignored. Nothing is written to stdout except JSON-RPC responses.
+/// T-FIE-33: the folder the server starts in (<paramref name="workingDirectory"/>) is the work tree of npm test,
+/// node --test and python3 -m unittest steps, only when the policy lists exactly that folder in
+/// <c>trustedRepositories</c>. With no policy, or an untrusted start folder, such a plan is refused with an error result
+/// before any step runs. With no policy every <c>run_plan</c> is refused. <paramref name="testRunner"/> starts the
+/// test runners (default <see cref="TestRunnerProcess"/>, logging to <paramref name="log"/>).
 /// </summary>
-public sealed class McpServer(RunPolicy policy, string workingDirectory, TextWriter log)
+public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWriter log, IProcessRunner? testRunner = null)
 {
     const int ParseError = -32700;
     const int InvalidRequest = -32600;
@@ -26,9 +31,10 @@ public sealed class McpServer(RunPolicy policy, string workingDirectory, TextWri
 
     static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: false);
 
-    readonly RunPolicy policy = policy ?? throw new ArgumentNullException(nameof(policy));
+    readonly RunPolicy? policy = policy;
     readonly string workingDirectory = Path.GetFullPath(workingDirectory ?? throw new ArgumentNullException(nameof(workingDirectory)));
     readonly TextWriter log = log ?? throw new ArgumentNullException(nameof(log));
+    readonly IProcessRunner? testRunner = testRunner;
 
     public async Task RunAsync(Stream input, Stream output, CancellationToken token = default)
     {
@@ -169,7 +175,20 @@ public sealed class McpServer(RunPolicy policy, string workingDirectory, TextWri
             return (true, ErrorText($"Invalid plan: {ex.Message}"));
         }
 
-        var registry = BuildRegistry();
+        // T-FIE-33: no policy, or an npm/node/python3 step from an untrusted start folder, runs nothing.
+        var workTree = StartFolderTrust.TrustedWorkTree(workingDirectory, policy);
+        var registry = BuildRegistry(workTree);
+        var untrusted = policy is null
+            ? StartFolderTrust.Refusal(plan, workingDirectory, null) ?? "Refused: there is no policy; run_plan runs nothing without the startup --policy."
+            : StartFolderTrust.Refusal(plan, workingDirectory, policy);
+        if (untrusted is not null)
+        {
+            var refusedManifest = EvidenceManifest.Build(
+                "mcp:run_plan", GitCommit.TryRead(workingDirectory), StartFolderTrust.Refused(plan, untrusted), registry, plan);
+            refusedManifest["status"] = "Refused";
+            return (true, refusedManifest.ToJsonString());
+        }
+
         // The plan's own rights still apply on top of the policy; they can only narrow it.
         EffectRights? rights = null;
         if (plan.Rights is { } declared)
@@ -181,7 +200,7 @@ public sealed class McpServer(RunPolicy policy, string workingDirectory, TextWri
         }
 
         // The policy is the one loaded from --policy at startup; arguments cannot replace or widen it.
-        var evidence = await new PlanExecutor(registry).ExecuteAsync(plan, null, rights, policy, token);
+        var evidence = await new PlanExecutor(registry) { WorkTree = workTree }.ExecuteAsync(plan, null, rights, policy, token);
         var manifest = EvidenceManifest.Build(
             "mcp:run_plan", GitCommit.TryRead(workingDirectory), evidence, registry, plan);
         // The published shape reports a policy refusal as "Refused"; no step has run.
@@ -226,13 +245,15 @@ public sealed class McpServer(RunPolicy policy, string workingDirectory, TextWri
             ? wrapped
             : arguments;
 
-    CapabilityRegistry BuildRegistry()
+    CapabilityRegistry BuildRegistry(string? workTree)
     {
         var registry = new CapabilityRegistry();
         var echo = new ObjectSchema(new SchemaField("message", SchemaType.String));
         registry.Register("echo", echo, echo, CapabilityEffect.None, (value, _) => ValueTask.FromResult(value.Clone()));
         // The process capability writes its captured output to stderr, never to the protocol stream.
-        ProcessCapability.Register(registry, new ProcessToolRunner(log), workingDirectory);
+        // T-FIE-33: test runners are registered only for a trusted start folder; their output also goes to the log.
+        ProcessCapability.Register(registry, new ProcessToolRunner(log), workingDirectory,
+            workTree is null ? null : policy!.TrustedRepositories, testRunner ?? new TestRunnerProcess(log));
         return registry;
     }
 

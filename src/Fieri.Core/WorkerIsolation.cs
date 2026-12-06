@@ -327,7 +327,7 @@ public sealed class IsolatedWorkerStarter(
             return new WorkerStartResult(null, "WorkerIsolation=bwrap refused: prlimit is absent (no executable 'prlimit' on an absolute PATH entry), so bwrap cannot apply the process and memory limits." + noFallback, policy);
 
         IReadOnlyList<string> arguments;
-        try { arguments = BwrapPolicy.ToArguments(policy, prlimit, workerFileName, workerArguments, sandbox.ReadOnlyPaths); }
+        try { arguments = BwrapPolicy.ToArguments(policy, prlimit, workerFileName, workerArguments, sandbox.ReadOnlyPaths, sandbox.HomeDirectories); }
         catch (WorkerPolicyException ex) { return new WorkerStartResult(null, $"WorkerIsolation=bwrap refused: {ex.Message}" + noFallback, policy); }
 
         return new WorkerStartResult(sandbox.CreateLauncher(bwrap, arguments).Start(configuration), null, policy);

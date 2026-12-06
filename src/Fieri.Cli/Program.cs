@@ -221,7 +221,9 @@ public static class Program
     }
 
     // T-FIE-32: the directories the worker command needs to read inside the bwrap sandbox: this CLI's
-    // own directory and the host's directory (both followed through links), e.g. a dotnet under $HOME.
+    // own directory and the host's directory (both followed through links), e.g. a dotnet in ~/.dotnet.
+    // BwrapPolicy.ToArguments refuses any of them that is or contains /home, /root or $HOME (for
+    // example a CLI or dotnet placed directly in the home directory), so the run is then refused.
     static string[] OwnWorkerReadOnlyPaths(string fileName)
     {
         var paths = new List<string> { Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory) };

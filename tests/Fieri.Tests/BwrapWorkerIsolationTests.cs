@@ -223,6 +223,66 @@ public sealed class BwrapWorkerIsolationTests
         Assert.Equal(0, mxc.Lookups);
     }
 
+    // AC1 (policy guard, security review round 2): a read-only path that is the home directory, or a
+    // directory containing it, would let the worker read and return secrets such as ~/.ssh, so it is
+    // refused by the argv builder and by the starter, which then starts nothing. /home, /root and any
+    // user's home under /home are refused too; a dedicated directory inside the home is accepted.
+    [Fact]
+    public void Bwrap_argv_refuses_read_only_path_equal_to_or_containing_home()
+    {
+        if (OperatingSystem.IsWindows()) return; // POSIX paths are the rule here
+        using var root = new TempDirectory();
+        var policy = WorkerPolicy.Build(root.Path);
+        using var host = new TempDirectory();
+        var home = Directory.CreateDirectory(Path.Combine(host.Path, "home-of-user")).FullName;
+        Directory.CreateDirectory(Path.Combine(home, ".ssh"));
+        var install = Directory.CreateDirectory(Path.Combine(home, "fieri-install")).FullName;
+
+        IReadOnlyList<string> Build(string readOnly) =>
+            BwrapPolicy.ToArguments(policy, "/usr/bin/prlimit", WorkerFile, WorkerArguments, [readOnly], [home]);
+
+        // Equal to the home directory, also with a trailing separator.
+        Assert.Equal(home, Assert.Throws<WorkerPolicyException>(() => Build(home)).OffendingPath);
+        Assert.Contains("home directory", Assert.Throws<WorkerPolicyException>(() => Build(home + "/")).Message);
+        // A directory that contains the home directory.
+        Assert.Equal(host.Path, Assert.Throws<WorkerPolicyException>(() => Build(host.Path)).OffendingPath);
+        // A link that points at the home directory.
+        using var outside = new TempDirectory();
+        var link = Path.Combine(outside.Path, "link-to-home");
+        Directory.CreateSymbolicLink(link, home);
+        Assert.Throws<WorkerPolicyException>(() => Build(link));
+        // /home, /root and a user's home under /home, whatever $HOME is.
+        foreach (var refused in new[] { "/home", "/root", "/home/someone" })
+            Assert.Equal(refused, Assert.Throws<WorkerPolicyException>(() => Build(refused)).OffendingPath);
+        // The host's real $HOME is protected without being passed.
+        var realHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (Path.IsPathFullyQualified(realHome) && realHome != "/")
+            Assert.Throws<WorkerPolicyException>(() =>
+                BwrapPolicy.ToArguments(policy, "/usr/bin/prlimit", WorkerFile, WorkerArguments, [realHome]));
+
+        // A dedicated install directory inside the home is not the home and is accepted.
+        Assert.Contains((install, install), Binds(Build(install), a => a is "--ro-bind"));
+
+        // Through the starter, with $HOME from the environment seam: refused, nothing starts, no fallback.
+        var factory = new RecordingFactory();
+        using var tools = new TempDirectory();
+        var toolDirectory = FakeToolDirectory(tools, bwrap: true, prlimit: false);
+        var path = toolDirectory + Path.PathSeparator + "/usr/bin" + Path.PathSeparator + "/bin";
+        var sandbox = new BwrapSandbox(name => name switch { "PATH" => path, "HOME" => home, _ => null }, () => true, [home], factory.Create);
+        var plain = new CountingLauncher();
+        var mxc = new CountingMxcLocator();
+        var result = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, plain, mxc, WorkerFile, WorkerArguments, sandbox)
+            .Start(Enabled, root.Path);
+
+        Assert.False(result.Started);
+        Assert.Contains("WorkerIsolation=bwrap refused", result.Refusal);
+        if (sandbox.FindOnPath(BwrapSandbox.PrlimitName) is not null)
+            Assert.Contains("home directory", result.Refusal);
+        Assert.Equal(0, factory.Calls);
+        Assert.Equal(0, plain.Calls);
+        Assert.Equal(0, mxc.Lookups);
+    }
+
     // AC2: bwrap absent from the probed PATH: a refusal naming bwrap, no worker process started (the
     // process factory is never called) and no unisolated run (plain launcher 0, MXC never consulted).
     [Fact]

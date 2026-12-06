@@ -16,7 +16,7 @@ public static class Program
 
     const string Usage =
         "Usage: fieri run [--policy policy.json] [--sign key] plan.json | " +
-        "fieri verify-evidence evidence.json | fieri review evidence.json --key reviewer.key | " +
+        "fieri verify-evidence [--trusted-keys keys.json] evidence.json | fieri public-key key | fieri review evidence.json --key reviewer.key | " +
         "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N] | " +
         "fieri skill add|approve|revoke|list ... | fieri worker --token <token>";
 
@@ -57,6 +57,8 @@ public static class Program
                 {
                     case "verify-evidence":
                         return await VerifyEvidenceAsync(args, stdout, stderr, workingDirectory, token);
+                    case "public-key":
+                        return await PublicKeyAsync(args, stdout, stderr, workingDirectory);
                     case "review":
                         return await ReviewAsync(args, stdout, stderr, workingDirectory, token);
                     case "run":
@@ -213,14 +215,44 @@ public static class Program
 
     // T-FIE-17: checks the Ed25519 signature over the canonical unsigned evidence, the recorded
     // environment (commit) and the plan fingerprint. The private key is never needed or printed.
+    // T-FIE-28: with "--trusted-keys <file>" (in any position) the signing public key must also be one
+    // of the listed keys, and the key id and owner that signed are reported. The list is loaded first,
+    // so a missing or malformed list refuses before any evidence is read.
     static async Task<int> VerifyEvidenceAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
     {
-        if (args.Length != 2)
+        string? trustedKeysPath = null, evidencePath = null;
+        for (var i = 1; i < args.Length; i++)
+        {
+            if (args[i] == "--trusted-keys" && trustedKeysPath is null && i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            {
+                trustedKeysPath = args[++i];
+                continue;
+            }
+            if (args[i].StartsWith("--", StringComparison.Ordinal) || evidencePath is not null)
+            {
+                await stderr.WriteLineAsync(Usage);
+                return 2;
+            }
+            evidencePath = args[i];
+        }
+        if (evidencePath is null)
         {
             await stderr.WriteLineAsync(Usage);
             return 2;
         }
-        var evidence = await ReadJsonObjectAsync(Path.Combine(workingDirectory, args[1]), "evidence", stderr, token);
+
+        TrustedKeys? trustedKeys = null;
+        if (trustedKeysPath is not null)
+        {
+            try { trustedKeys = TrustedKeys.Load(Path.Combine(workingDirectory, trustedKeysPath)); }
+            catch (TrustedKeysException ex)
+            {
+                await stderr.WriteLineAsync($"fieri: trusted keys refused: {ex.Message}");
+                return 1;
+            }
+        }
+
+        var evidence = await ReadJsonObjectAsync(Path.Combine(workingDirectory, evidencePath), "evidence", stderr, token);
         if (evidence is null) return 1;
         if (evidence["signature"] is not JsonObject)
         {
@@ -239,10 +271,21 @@ public static class Program
             return 1;
         }
 
-        if (!EvidenceSigning.TryVerify(evidence, out _, out _, out var signatureError))
+        if (!EvidenceSigning.TryVerify(evidence, out var signerPublicKey, out _, out var signatureError))
         {
             await stderr.WriteLineAsync($"fieri: signature mismatch: {signatureError}");
             return 1;
+        }
+
+        TrustedKey? knownSigner = null;
+        if (trustedKeys is not null)
+        {
+            knownSigner = trustedKeys.Find(signerPublicKey);
+            if (knownSigner is null)
+            {
+                await stderr.WriteLineAsync($"fieri: unknown key: no listed key in '{trustedKeysPath}' matches the key that signed the evidence.");
+                return 1;
+            }
         }
 
         if (await PlanFingerprintProblemAsync(evidence, workingDirectory, token) is { } planProblem)
@@ -252,7 +295,36 @@ public static class Program
         }
 
         await stdout.WriteLineAsync("fieri: signature OK");
+        if (knownSigner is not null)
+            await stdout.WriteLineAsync($"fieri: signed by known key '{knownSigner.KeyId}' (owner: {knownSigner.Owner})");
         await stdout.WriteLineAsync("fieri: plan fingerprint OK");
+        return 0;
+    }
+
+    // T-FIE-28: prints the base64 public key of a private key file (mode 600, as for --sign), so it can
+    // be listed in a trusted-keys file. Only the public half is ever written; the seed is cleared on dispose.
+    static async Task<int> PublicKeyAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory)
+    {
+        if (args.Length != 2 || args[1].StartsWith("--", StringComparison.Ordinal))
+        {
+            await stderr.WriteLineAsync(Usage);
+            return 2;
+        }
+        var path = Path.Combine(workingDirectory, args[1]);
+        if (!File.Exists(path))
+        {
+            await stderr.WriteLineAsync($"fieri: the key file '{args[1]}' was not found.");
+            return 1;
+        }
+        SigningKey key;
+        try { key = SigningKey.Load(path); }
+        catch (SigningKeyException ex)
+        {
+            await stderr.WriteLineAsync($"fieri: {ex.Message}");
+            return 1;
+        }
+        using (key)
+            await stdout.WriteLineAsync(key.PublicKeyBase64);
         return 0;
     }
 

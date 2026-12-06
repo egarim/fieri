@@ -16,6 +16,8 @@ public enum WorkerIsolation
     Default,
     /// <summary>Opt-in spike: the worker starts through an MXC launcher, or not at all.</summary>
     Mxc,
+    /// <summary>T-FIE-32, opt-in and off until independent review: the worker starts under bubblewrap on Linux, or not at all.</summary>
+    Bwrap,
 }
 
 public static class WorkerIsolationSetting
@@ -23,12 +25,13 @@ public static class WorkerIsolationSetting
     /// <summary>The environment variable that selects the mode, as in <c>FIERI_WORKER_ISOLATION=mxc</c>.</summary>
     public const string EnvironmentVariable = "FIERI_WORKER_ISOLATION";
 
-    /// <summary>Unset or empty means <see cref="WorkerIsolation.Default"/>; "default" and "mxc" are accepted; anything else throws.</summary>
+    /// <summary>Unset or empty means <see cref="WorkerIsolation.Default"/>; "default", "mxc" and "bwrap" are accepted; anything else throws.</summary>
     public static WorkerIsolation Parse(string? value) => value?.Trim().ToLowerInvariant() switch
     {
         null or "" or "default" => WorkerIsolation.Default,
         "mxc" => WorkerIsolation.Mxc,
-        _ => throw new ArgumentException($"Unknown WorkerIsolation '{value}'; expected 'default' or 'mxc'.", nameof(value)),
+        "bwrap" => WorkerIsolation.Bwrap,
+        _ => throw new ArgumentException($"Unknown WorkerIsolation '{value}'; expected 'default', 'mxc' or 'bwrap'.", nameof(value)),
     };
 }
 
@@ -157,7 +160,7 @@ public sealed class ExternalMxcLauncherLocator(Func<string, string?>? environmen
 
     // File.Exists alone accepts a file that cannot run. On Windows there is no execute bit; on Unix
     // the file must have at least one execute bit before the locator selects it.
-    static bool IsRunnableFile(string path)
+    internal static bool IsRunnableFile(string path)
     {
         if (!File.Exists(path)) return false;
         if (OperatingSystem.IsWindows()) return true;
@@ -267,13 +270,16 @@ public sealed record WorkerStartResult(IWorkerProcess? Worker, string? Refusal, 
 /// the plain launcher exactly as before and never looks for MXC. Mxc mode builds the worker policy,
 /// then finds a launcher; a bad root or a missing launcher is a refusal with no process started and
 /// no fallback to the plain launcher.
+/// T-FIE-32: Bwrap mode refuses on a non-Linux host, then builds the worker policy, then finds bwrap
+/// and prlimit; any refusal starts no process and falls back neither to the plain launcher nor to MXC.
 /// </summary>
 public sealed class IsolatedWorkerStarter(
     WorkerIsolation isolation,
     IWorkerProcessLauncher defaultLauncher,
     IMxcLauncherLocator mxcLocator,
     string workerFileName,
-    IReadOnlyList<string> workerArguments)
+    IReadOnlyList<string> workerArguments,
+    BwrapSandbox? bwrapSandbox = null)
 {
     public WorkerIsolation Isolation { get; } = isolation;
 
@@ -287,6 +293,9 @@ public sealed class IsolatedWorkerStarter(
         if (!configuration.Enabled)
             return new WorkerStartResult(null, "The worker is disabled; enable it explicitly before starting a process.", null);
 
+        if (Isolation == WorkerIsolation.Bwrap)
+            return StartBwrap(bwrapSandbox ?? new BwrapSandbox(), configuration, workerRoot, options, limits);
+
         WorkerPolicy policy;
         try { policy = WorkerPolicy.Build(workerRoot, options, limits); }
         catch (WorkerPolicyException ex) { return new WorkerStartResult(null, $"WorkerIsolation=mxc refused: {ex.Message}", null); }
@@ -298,5 +307,29 @@ public sealed class IsolatedWorkerStarter(
                 " or put 'mxc' on PATH). The worker was not started and Fieri does not fall back to an unisolated launch.", policy);
 
         return new WorkerStartResult(launcher.Start(MxcPolicy.ToJson(policy), workerFileName, workerArguments, configuration), null, policy);
+    }
+
+    WorkerStartResult StartBwrap(BwrapSandbox sandbox, WorkerConfiguration configuration, string workerRoot, WorkerExecutionOptions? options, WorkerProcessLimits? limits)
+    {
+        const string noFallback = " The worker was not started and Fieri does not fall back to an unisolated or MXC launch.";
+        if (!sandbox.IsLinuxHost)
+            return new WorkerStartResult(null, "WorkerIsolation=bwrap refused: the host is not Linux, and bubblewrap (bwrap) runs only on Linux." + noFallback, null);
+
+        WorkerPolicy policy;
+        try { policy = WorkerPolicy.Build(workerRoot, options, limits); }
+        catch (WorkerPolicyException ex) { return new WorkerStartResult(null, $"WorkerIsolation=bwrap refused: {ex.Message}", null); }
+
+        var bwrap = sandbox.FindOnPath(BwrapSandbox.BwrapName);
+        if (bwrap is null)
+            return new WorkerStartResult(null, "WorkerIsolation=bwrap refused: bwrap is absent (no executable 'bwrap' on an absolute PATH entry)." + noFallback, policy);
+        var prlimit = sandbox.FindOnPath(BwrapSandbox.PrlimitName);
+        if (prlimit is null)
+            return new WorkerStartResult(null, "WorkerIsolation=bwrap refused: prlimit is absent (no executable 'prlimit' on an absolute PATH entry), so bwrap cannot apply the process and memory limits." + noFallback, policy);
+
+        IReadOnlyList<string> arguments;
+        try { arguments = BwrapPolicy.ToArguments(policy, prlimit, workerFileName, workerArguments, sandbox.ReadOnlyPaths); }
+        catch (WorkerPolicyException ex) { return new WorkerStartResult(null, $"WorkerIsolation=bwrap refused: {ex.Message}" + noFallback, policy); }
+
+        return new WorkerStartResult(sandbox.CreateLauncher(bwrap, arguments).Start(configuration), null, policy);
     }
 }

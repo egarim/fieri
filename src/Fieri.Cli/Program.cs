@@ -26,7 +26,7 @@ public static class Program
         "fieri verify-evidence [--trusted-keys keys.json] evidence.json | fieri public-key key | fieri review evidence.json --key reviewer.key | " +
         "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N] | " +
         "fieri skill add|approve|revoke|list ... | fieri worker --token <token> | " +
-        "fieri worker-call [--worker-isolation default|mxc] [--root dir] message";
+        "fieri worker-call [--worker-isolation default|mxc|bwrap] [--root dir] message";
 
     // T-FIE-09: the checked-in self-check is the same restore/build/test sequence the acceptance gate
     // runs. It is kept in code so the command works in any checkout without an examples/ file.
@@ -153,9 +153,12 @@ public static class Program
     // unchanged default (a plain worker process). WorkerIsolation=mxc starts the worker only through
     // an MXC launcher found at runtime and refuses, exit code 3, when none is present. Neither mode is
     // verified OS-enforced isolation (R-SEC1); the worker runs only the trusted echo capability.
+    // T-FIE-32: WorkerIsolation=bwrap starts the worker under bubblewrap on Linux and refuses, exit
+    // code 3, when bwrap or prlimit is absent or the host is not Linux. It is opt-in, has no fallback
+    // and stays off until an independent review (docs/ARCHITECTURE.md).
     static async Task<int> WorkerCallAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
     {
-        const string usage = "Usage: fieri worker-call [--worker-isolation default|mxc] [--root dir] message";
+        const string usage = "Usage: fieri worker-call [--worker-isolation default|mxc|bwrap] [--root dir] message";
         string? isolationText = null, root = null, message = null;
         for (var i = 1; i < args.Length; i++)
         {
@@ -174,7 +177,8 @@ public static class Program
         var (fileName, arguments) = OwnWorkerCommand();
         var sessionToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         var configuration = new WorkerConfiguration(Enabled: true, Token: sessionToken);
-        var starter = new IsolatedWorkerStarter(isolation, new ProcessWorkerLauncher(fileName, arguments), new ExternalMxcLauncherLocator(), fileName, arguments);
+        var starter = new IsolatedWorkerStarter(isolation, new ProcessWorkerLauncher(fileName, arguments), new ExternalMxcLauncherLocator(), fileName, arguments,
+            new BwrapSandbox(readOnlyPaths: OwnWorkerReadOnlyPaths(fileName)));
         var started = starter.Start(configuration, Path.Combine(workingDirectory, root ?? "."));
         if (!started.Started)
         {
@@ -214,6 +218,20 @@ public static class Program
         return Path.GetFileNameWithoutExtension(host) == "dotnet"
             ? (host, [typeof(Program).Assembly.Location, "worker"])
             : (host, ["worker"]);
+    }
+
+    // T-FIE-32: the directories the worker command needs to read inside the bwrap sandbox: this CLI's
+    // own directory and the host's directory (both followed through links), e.g. a dotnet under $HOME.
+    static string[] OwnWorkerReadOnlyPaths(string fileName)
+    {
+        var paths = new List<string> { Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory) };
+        if (Path.IsPathFullyQualified(fileName))
+        {
+            paths.Add(Path.GetDirectoryName(fileName)!);
+            try { paths.Add(Path.GetDirectoryName(ProcessPolicy.ResolveLinks(fileName))!); }
+            catch (SymbolicLinkLoopException) { }
+        }
+        return [.. paths.Where(p => p.Length > 1).Distinct(StringComparer.Ordinal)];
     }
 
     // T-FIE-12: "run" accepts "--policy <file>", before or after the plan path.

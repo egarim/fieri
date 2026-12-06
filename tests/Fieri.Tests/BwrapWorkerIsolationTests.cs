@@ -283,6 +283,77 @@ public sealed class BwrapWorkerIsolationTests
         Assert.Equal(0, mxc.Lookups);
     }
 
+    // AC1 (policy guard, security review round 3): the writable worker root may not be, or contain, a
+    // home directory ($HOME, /home, /root, any /home/<user>, also through a link), because the worker
+    // could read, change and return ~/.ssh and similar secrets. Both the argv builder and the starter
+    // refuse it, and the starter then starts nothing. A dedicated directory inside the home (~/work)
+    // is accepted as the root.
+    [Fact]
+    public void Bwrap_refuses_worker_root_equal_to_or_containing_home()
+    {
+        if (OperatingSystem.IsWindows()) return; // POSIX paths are the rule here
+        using var host = new TempDirectory();
+        var home = Directory.CreateDirectory(Path.Combine(host.Path, "home-of-user")).FullName;
+        Directory.CreateDirectory(Path.Combine(home, ".ssh"));
+        var work = Directory.CreateDirectory(Path.Combine(home, "work")).FullName;
+        var policy = WorkerPolicy.Build(work);
+
+        IReadOnlyList<string> Build(string root) =>
+            BwrapPolicy.ToArguments(policy with { AllowedRoot = root }, "/usr/bin/prlimit", WorkerFile, WorkerArguments, [], [home]);
+
+        // Root = $HOME (the given home), root = a directory containing it, root = a link to it.
+        Assert.Equal(home, Assert.Throws<WorkerPolicyException>(() => Build(home)).OffendingPath);
+        Assert.Contains("home directory", Assert.Throws<WorkerPolicyException>(() => Build(home)).Message);
+        Assert.Equal(host.Path, Assert.Throws<WorkerPolicyException>(() => Build(host.Path)).OffendingPath);
+        using var outside = new TempDirectory();
+        var link = Path.Combine(outside.Path, "link-to-home");
+        Directory.CreateSymbolicLink(link, home);
+        Assert.Throws<WorkerPolicyException>(() => Build(link));
+        // Root = /home, /root, a user's home under /home, whatever $HOME is.
+        foreach (var refused in new[] { "/home", "/root", "/home/someone" })
+            Assert.Equal(refused, Assert.Throws<WorkerPolicyException>(() => Build(refused)).OffendingPath);
+        // The host's real $HOME is protected without being passed.
+        var realHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var hasRealHome = Path.IsPathFullyQualified(realHome) && realHome != "/" && Directory.Exists(realHome);
+        if (hasRealHome)
+            Assert.Throws<WorkerPolicyException>(() =>
+                BwrapPolicy.ToArguments(policy with { AllowedRoot = Path.TrimEndingDirectorySeparator(realHome) }, "/usr/bin/prlimit", WorkerFile, WorkerArguments));
+        Assert.Throws<WorkerPolicyException>(() => BwrapPolicy.CheckWritableRoot(home, [home]));
+
+        // A dedicated directory inside the home is not the home and is the one writable bind.
+        Assert.Equal([(work, work)], Binds(Build(work), IsWritableBind));
+        BwrapPolicy.CheckWritableRoot(work, [home]);
+
+        // Through the starter, with $HOME from the environment seam: refused, nothing starts, no
+        // fallback, whatever tools the host has on PATH.
+        using var tools = new TempDirectory();
+        var toolDirectory = FakeToolDirectory(tools, bwrap: true, prlimit: true);
+        var roots = new List<string> { home, host.Path };
+        // Only roots WorkerPolicy.Build accepts (existing, not through a link) reach the home check.
+        static bool Plain(string path) => Directory.Exists(path) && ProcessPolicy.ResolveLinks(path) == Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        if (Plain("/home")) roots.Add("/home");
+        if (hasRealHome && Plain(realHome)) roots.Add(realHome);
+        foreach (var root in roots)
+        {
+            var factory = new RecordingFactory();
+            var sandbox = new BwrapSandbox(name => name switch { "PATH" => toolDirectory, "HOME" => home, _ => null }, () => true, [], factory.Create);
+            var plain = new CountingLauncher();
+            var mxc = new CountingMxcLocator();
+            var result = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, plain, mxc, WorkerFile, WorkerArguments, sandbox)
+                .Start(Enabled, root);
+
+            Assert.False(result.Started, root);
+            Assert.Null(result.Worker);
+            Assert.Contains("WorkerIsolation=bwrap refused", result.Refusal);
+            Assert.Contains("home directory", result.Refusal);
+            Assert.Contains("does not fall back", result.Refusal);
+            Assert.Equal(0, factory.Calls);
+            Assert.Equal(0, factory.Launcher.Calls);
+            Assert.Equal(0, plain.Calls);
+            Assert.Equal(0, mxc.Lookups);
+        }
+    }
+
     // AC2: bwrap absent from the probed PATH: a refusal naming bwrap, no worker process started (the
     // process factory is never called) and no unisolated run (plain launcher 0, MXC never consulted).
     [Fact]

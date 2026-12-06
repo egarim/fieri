@@ -319,6 +319,11 @@ public sealed class IsolatedWorkerStarter(
         try { policy = WorkerPolicy.Build(workerRoot, options, limits); }
         catch (WorkerPolicyException ex) { return new WorkerStartResult(null, $"WorkerIsolation=bwrap refused: {ex.Message}", null); }
 
+        // The writable root is checked before PATH is probed, so a home-directory root is refused
+        // whatever tools the host has. ToArguments repeats the check.
+        try { BwrapPolicy.CheckWritableRoot(policy.AllowedRoot, sandbox.HomeDirectories); }
+        catch (WorkerPolicyException ex) { return new WorkerStartResult(null, $"WorkerIsolation=bwrap refused: {ex.Message}" + noFallback, policy); }
+
         var bwrap = sandbox.FindOnPath(BwrapSandbox.BwrapName);
         if (bwrap is null)
             return new WorkerStartResult(null, "WorkerIsolation=bwrap refused: bwrap is absent (no executable 'bwrap' on an absolute PATH entry)." + noFallback, policy);

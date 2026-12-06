@@ -4,8 +4,9 @@ namespace Fieri.Core;
 // Linux. The bwrap command line is built from WorkerPolicy only: no network, read-only system paths,
 // the worker root as the only writable bind, and process and memory limits applied by prlimit inside
 // the sandbox. Without bwrap, without prlimit, or on a non-Linux host the run is refused; there is no
-// fallback to the plain launcher or to MXC. Extra read-only paths may not be, or contain, a home
-// directory (/home, /root, $HOME, any /home/<user>), so the worker cannot read a user's secrets. The mode is off by default and stays off until an
+// fallback to the plain launcher or to MXC. Neither the writable worker root nor an extra read-only
+// path may be, or contain, a home directory (/home, /root, $HOME, any /home/<user>), so the worker
+// cannot read or change a user's secrets; the root must be a dedicated directory. The mode is off by default and stays off until an
 // independent review has verified it (R-SEC1). See docs/ARCHITECTURE.md.
 
 /// <summary>T-FIE-32: the bubblewrap command line Fieri derives from a <see cref="WorkerPolicy"/>.</summary>
@@ -33,14 +34,13 @@ public static class BwrapPolicy
         ArgumentNullException.ThrowIfNull(workerArguments);
 
         var root = policy.AllowedRoot;
-        if (root == "/" || SystemPaths.Any(system => IsSameOrUnder(system, root)))
-            throw new WorkerPolicyException(root, $"The worker root '{root}' is '/' or contains a system path; it cannot be the only writable bind.");
+        var homes = ProtectedHomes(homeDirectories);
+        CheckWritableRoot(root, homes);
 
         var prlimit = ProcessPolicy.ResolveLinks(prlimitPath);
         if (!SystemPaths.Any(system => IsSameOrUnder(prlimit, system)))
             throw new WorkerPolicyException(prlimitPath, $"prlimit at '{prlimitPath}' (resolved '{prlimit}') is not under a read-only system path, so it would not exist inside the sandbox.");
 
-        var homes = ProtectedHomes(homeDirectories);
         var extras = new List<string>();
         foreach (var path in readOnlyPaths ?? [])
         {
@@ -96,6 +96,36 @@ public static class BwrapPolicy
             "--", workerFileName]);
         arguments.AddRange(workerArguments);
         return arguments;
+    }
+
+    /// <summary>
+    /// Refuses a worker root that cannot be the one writable bind: '/', a root that contains a system
+    /// path, and a root that is or contains a home directory (/home, /root, $HOME, the user profile,
+    /// one of <paramref name="homeDirectories"/>, or any /home/&lt;user&gt;), as written and with links
+    /// followed. Bound read-write, such a root would let the worker read and change the user's secrets
+    /// (~/.ssh, credentials) and return them in its output. A dedicated directory inside a home, such
+    /// as ~/work, is not a home and is accepted.
+    /// </summary>
+    public static void CheckWritableRoot(string root, IEnumerable<string>? homeDirectories = null) =>
+        CheckWritableRoot(root, ProtectedHomes(homeDirectories));
+
+    static void CheckWritableRoot(string root, List<string> homes)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(root);
+        if (root == "/" || SystemPaths.Any(system => IsSameOrUnder(system, root)))
+            throw new WorkerPolicyException(root, $"The worker root '{root}' is '/' or contains a system path; it cannot be the only writable bind.");
+
+        var full = Path.IsPathFullyQualified(root) ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) : root;
+        string resolved;
+        try { resolved = Path.TrimEndingDirectorySeparator(ProcessPolicy.ResolveLinks(full)); }
+        catch (SymbolicLinkLoopException ex) { throw new WorkerPolicyException(root, $"The worker root '{root}' could not be resolved: {ex.Message}"); }
+        if (resolved == "/" || SystemPaths.Any(system => IsSameOrUnder(system, resolved)))
+            throw new WorkerPolicyException(root, $"The worker root '{root}' (resolved '{resolved}') is '/' or contains a system path; it cannot be the only writable bind.");
+        foreach (var home in homes)
+            if (IsSameOrUnder(home, full) || IsSameOrUnder(home, resolved))
+                throw new WorkerPolicyException(root, $"The worker root '{root}' is or contains the home directory '{home}', whose files the worker could read, change and return; it is refused. Use a dedicated directory as the worker root.");
+        if (IsHomeOfAnyUser(full) || IsHomeOfAnyUser(resolved))
+            throw new WorkerPolicyException(root, $"The worker root '{root}' is a user's home directory under /home, whose files the worker could read, change and return; it is refused. Use a dedicated directory as the worker root.");
     }
 
     /// <summary>/home, /root, $HOME, the user profile and the given homes, as written and with links followed.</summary>

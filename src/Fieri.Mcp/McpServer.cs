@@ -181,6 +181,8 @@ public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWr
         var untrusted = policy is null
             ? StartFolderTrust.Refusal(plan, workingDirectory, null) ?? "Refused: there is no policy; run_plan runs nothing without the startup --policy."
             : StartFolderTrust.Refusal(plan, workingDirectory, policy);
+        // T-FIE-34: a Fieri.Code.Apply step runs only when the startup --policy grants its Write effect on the start folder.
+        untrusted ??= CodeApplyCapability.PolicyRefusal(plan, workingDirectory, policy) is { } writeDenied ? $"Refused by --policy: {writeDenied}" : null;
         if (untrusted is not null)
         {
             var refusedManifest = EvidenceManifest.Build(
@@ -245,7 +247,8 @@ public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWr
             ? wrapped
             : arguments;
 
-    CapabilityRegistry BuildRegistry(string? workTree)
+    /// <summary>The run_plan capability registry: echo, Fieri.Process.Run and (T-FIE-34) Fieri.Code.Apply on the start folder.</summary>
+    public CapabilityRegistry BuildRegistry(string? workTree)
     {
         var registry = new CapabilityRegistry();
         var echo = new ObjectSchema(new SchemaField("message", SchemaType.String));
@@ -254,6 +257,7 @@ public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWr
         // T-FIE-33: test runners are registered only for a trusted start folder; their output also goes to the log.
         ProcessCapability.Register(registry, new ProcessToolRunner(log), workingDirectory,
             workTree is null ? null : policy!.TrustedRepositories, testRunner ?? new TestRunnerProcess(log));
+        CodeApplyCapability.Register(registry, workingDirectory);
         return registry;
     }
 

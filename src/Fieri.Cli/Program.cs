@@ -753,6 +753,20 @@ public static class Program
     // T-FIE-33: the start folder (workingDirectory) is the PlanExecutor's WorkTree only when the --policy lists exactly
     // that folder in "trustedRepositories". A plan with an npm, node or python3 step is refused before any step runs
     // when there is no policy or the start folder is not listed; the refusal is printed as a manifest with status "Refused".
+    /// <summary>
+    /// The capability registry of typed `fieri run` plans: Fieri.Process.Run, echo and (T-FIE-34) Fieri.Code.Apply on the
+    /// start folder <paramref name="root"/>. The MCP server's run_plan registers the same capabilities.
+    /// </summary>
+    public static CapabilityRegistry BuildTypedRegistry(string root, RunPolicy? policy, IProcessRunner processes, IProcessRunner testRunner)
+    {
+        var workTree = StartFolderTrust.TrustedWorkTree(root, policy);
+        var registry = new CapabilityRegistry();
+        ProcessCapability.Register(registry, processes, root, workTree is null ? null : policy!.TrustedRepositories, testRunner);
+        registry.Register("echo", EchoSchema, EchoSchema, CapabilityEffect.None, (value, _) => ValueTask.FromResult(value.Clone()));
+        CodeApplyCapability.Register(registry, root);
+        return registry;
+    }
+
     static async Task<int> RunTypedAsync(string planPath, Plan plan, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, IProcessRunner testRunner, CancellationToken token, RunPolicy? policy = null, SigningKey? signingKey = null)
     {
         var root = Path.GetFullPath(workingDirectory);
@@ -766,9 +780,7 @@ public static class Program
             }
         }
         var workTree = StartFolderTrust.TrustedWorkTree(root, policy);
-        var registry = new CapabilityRegistry();
-        ProcessCapability.Register(registry, processes, root, workTree is null ? null : policy!.TrustedRepositories, testRunner);
-        registry.Register("echo", EchoSchema, EchoSchema, CapabilityEffect.None, (value, _) => ValueTask.FromResult(value.Clone()));
+        var registry = BuildTypedRegistry(root, policy, processes, testRunner);
         // T-FIE-08: the plan declares its own rights. WriteRoot resolves against the plan's folder; a plan that
         // declares nothing may write only in its own folder and has no network. Effects are enforced in preflight.
         var planFolder = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(root, planPath))) ?? root;
@@ -787,6 +799,9 @@ public static class Program
             !policy.WriteRoots.Any(r => EffectRights.IsInside(r, Path.GetFullPath(Path.Combine(root, plan.Evidence))));
         if (refused is null && untrusted is null && evidenceOutsidePolicy)
             refused = $"the plan's evidence path '{plan.Evidence}' is not under any --policy write root [{string.Join(", ", policy!.WriteRoots)}].";
+        // T-FIE-34: a Fieri.Code.Apply step runs only when the --policy grants its Write effect on the start folder.
+        if (refused is null && untrusted is null && CodeApplyCapability.PolicyRefusal(plan, root, policy) is { } writeDenied)
+            refused = writeDenied;
         if (refused is not null)
         {
             await stderr.WriteLineAsync($"fieri: Refused by --policy: {refused}");

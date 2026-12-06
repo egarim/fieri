@@ -33,6 +33,13 @@ public sealed record ProcessRunResult(int ExitCode, TestCounts? TestCounts = nul
     // the T-FIE-11 shape above; the two features were developed in parallel.
     public ProcessRunResult(int ExitCode, TestCounts? TestCounts, string? Output)
         : this(ExitCode, TestCounts, null, Output) { }
+
+    /// <summary>
+    /// T-FIE-26: what the host read from the test step's TRX file(s); null when the runner reads no TRX
+    /// (then the evidence keeps its previous shape). It adds per-test evidence only and never changes the
+    /// result, exit code or error of the step.
+    /// </summary>
+    public TrxReport? Trx { get; init; }
 }
 
 /// <summary>Starts one allowed invocation. Tests may substitute a fake; the CLI uses <see cref="ProcessToolRunner"/>.</summary>
@@ -470,6 +477,13 @@ public static class ProcessCapability
                     }
                     : null,
             };
+            // T-FIE-26: additive and optional; every test by name and outcome, plus the TRX status.
+            if (invocation.IsTest && run.Trx is { } trx)
+            {
+                var tests = output["tests"]!.AsObject();
+                tests["results"] = trx.ResultsJson();
+                tests["trx"] = trx.StatusJson();
+            }
             var element = JsonSerializer.SerializeToElement(output);
             if (failure is not null)
             {
@@ -562,7 +576,8 @@ public static class TrxCounts
 
 /// <summary>
 /// Starts an invocation accepted by <see cref="ProcessPolicy"/> with <see cref="ProcessStartInfo.ArgumentList"/>
-/// (no shell). For <c>dotnet test</c> the host adds a TRX logger in a temporary directory to read test counts.
+/// (no shell). For <c>dotnet test</c> the host adds a TRX logger and a results directory inside the step's own
+/// output folder (T-FIE-26, <see cref="TestResultsLayout"/>), and reads every test from the TRX file(s).
 /// Child output is forwarded to <c>log</c>.
 /// </summary>
 public sealed class ProcessToolRunner(TextWriter log) : IProcessRunner
@@ -570,7 +585,8 @@ public sealed class ProcessToolRunner(TextWriter log) : IProcessRunner
     public async Task<ProcessRunResult> RunAsync(ProcessInvocation invocation, CancellationToken cancellationToken)
     {
         if (!ProcessPolicy.Commands.Contains(invocation.Command)) throw new ArgumentException($"Command '{invocation.Command}' is not allowed.");
-        string? results = invocation.IsTest ? Directory.CreateTempSubdirectory("fieri-self-check-").FullName : null;
+        // The step's own output folder: new for each test step, removed when the step ends.
+        string? stepOutput = invocation.IsTest ? Directory.CreateTempSubdirectory("fieri-step-").FullName : null;
         try
         {
             var start = new ProcessStartInfo(DotnetHost())
@@ -580,9 +596,7 @@ public sealed class ProcessToolRunner(TextWriter log) : IProcessRunner
                 RedirectStandardError = true,
                 UseShellExecute = false,
             };
-            foreach (var argument in invocation.Argv) start.ArgumentList.Add(argument);
-            if (results is not null)
-                foreach (var argument in new[] { "--logger", "trx", "--results-directory", results }) start.ArgumentList.Add(argument);
+            foreach (var argument in TestResultsLayout.BuildArguments(invocation, stepOutput)) start.ArgumentList.Add(argument);
             // No lingering MSBuild nodes or compiler servers that would hold the output pipes open.
             start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
             start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
@@ -614,21 +628,22 @@ public sealed class ProcessToolRunner(TextWriter log) : IProcessRunner
             lock (gate) captured = string.Join('\n', lines);
             TestCounts? counts = null;
             List<FailingTest>? failing = null;
-            if (results is not null)
+            TrxReport? trx = null;
+            if (stepOutput is not null)
             {
-                var files = Directory.GetFiles(results, "*.trx", SearchOption.AllDirectories);
-                if (files.Length > 0)
-                {
-                    var texts = files.Select(File.ReadAllText).ToArray();
-                    counts = TrxCounts.Sum(texts.Select(TrxCounts.Parse));
-                    failing = texts.SelectMany(TrxCounts.ParseFailures).ToList();
-                }
+                // T-FIE-26: a missing or unreadable TRX is stated in the evidence; reading never throws.
+                trx = TrxParser.ParseDirectory(TestResultsLayout.ResultsDirectory(stepOutput), invocation.WorkingDirectory);
+                counts = trx.Counts;
+                // T-FIE-11's failingTests keep their previous names; they are read only from TRX files that parsed.
+                if (counts is not null)
+                    failing = Directory.GetFiles(TestResultsLayout.ResultsDirectory(stepOutput), "*.trx", SearchOption.AllDirectories)
+                        .Order(StringComparer.Ordinal).SelectMany(f => TrxCounts.ParseFailures(File.ReadAllText(f))).ToList();
             }
-            return new ProcessRunResult(process.ExitCode, counts, failing, captured);
+            return new ProcessRunResult(process.ExitCode, counts, failing, captured) { Trx = trx };
         }
         finally
         {
-            if (results is not null) try { Directory.Delete(results, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            if (stepOutput is not null) try { Directory.Delete(stepOutput, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
     }
 

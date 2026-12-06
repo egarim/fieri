@@ -36,6 +36,37 @@
           }
         }
       }
+    },
+    "testResults": {
+      "description": "T-FIE-26: optional fields inside a dotnet test step's 'tests' object, present when the host read (or tried to read) the step's TRX file. The step command gets '--logger trx;LogFilePrefix=fieri' and '--results-directory <step output folder>/TestResults'. 'results' lists every test, one entry per test result (one per theory case, with the case parameters in the name); 'trx' states whether the TRX was read, missing ('no TRX results were produced') or unreadable (with a reason), the ResultSummary counters ('summary', skipped = total - executed), the totals counted from 'results' ('counted') and 'totalsMismatch' when they differ. These fields never change the step's command, argv, result, exitCode or error.",
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "outcome"],
+            "properties": {
+              "name": { "type": "string", "description": "Full test name as the TRX reports it, for example Ns.Class.Method or Ns.Class.Method(x: 1)." },
+              "outcome": { "type": "string", "description": "passed, failed or skipped (other TRX outcomes in lower case)." },
+              "message": { "type": ["string", "null"], "description": "First failure message, copied from the TRX ErrorInfo; null unless failed." },
+              "file": { "type": ["string", "null"], "description": "Source file of the test's own stack frame (relative to the working directory when inside it)." },
+              "line": { "type": ["integer", "null"] }
+            }
+          }
+        },
+        "trx": {
+          "type": "object",
+          "required": ["status", "totalsMismatch"],
+          "properties": {
+            "status": { "type": "string", "description": "read, missing or unreadable." },
+            "reason": { "type": ["string", "null"] },
+            "summary": { "type": ["object", "null"] },
+            "counted": { "type": "object" },
+            "totalsMismatch": { "type": "boolean" }
+          }
+        }
+      }
     }
   },
   "properties": {
@@ -57,7 +88,7 @@
     },
     "steps": {
       "type": "array",
-      "description": "One entry per plan step, in plan order. Every entry has a name and a result. A failed Fieri.Process.Run step may also carry failureDetail (see $defs/failureDetail).",
+      "description": "One entry per plan step, in plan order. Every entry has a name and a result. A failed Fieri.Process.Run step may also carry failureDetail (see $defs/failureDetail); a dotnet test step's tests object may carry results and trx (see $defs/testResults).",
       "items": {
         "type": "object",
         "required": ["name", "result"],

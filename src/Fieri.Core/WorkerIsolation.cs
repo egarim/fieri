@@ -1,0 +1,220 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace Fieri.Core;
+
+// T-FIE-30 spike: an opt-in WorkerIsolation=mxc mode that starts the worker through an external
+// Microsoft Execution Containers (MXC) launcher found at runtime. No MXC code, package or network
+// install is referenced. Nothing here has been verified to give OS-enforced isolation: this mode
+// only hands a policy to a launcher and refuses when no launcher is present (R-SEC1). The default
+// mode is unchanged and never looks for a launcher. See docs/MXC-SPIKE.md.
+
+/// <summary>How the worker process is started.</summary>
+public enum WorkerIsolation
+{
+    /// <summary>Unchanged behaviour: the worker starts as a plain process through <see cref="IWorkerProcessLauncher"/>.</summary>
+    Default,
+    /// <summary>Opt-in spike: the worker starts through an MXC launcher, or not at all.</summary>
+    Mxc,
+}
+
+public static class WorkerIsolationSetting
+{
+    /// <summary>The environment variable that selects the mode, as in <c>FIERI_WORKER_ISOLATION=mxc</c>.</summary>
+    public const string EnvironmentVariable = "FIERI_WORKER_ISOLATION";
+
+    /// <summary>Unset or empty means <see cref="WorkerIsolation.Default"/>; "default" and "mxc" are accepted; anything else throws.</summary>
+    public static WorkerIsolation Parse(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        null or "" or "default" => WorkerIsolation.Default,
+        "mxc" => WorkerIsolation.Mxc,
+        _ => throw new ArgumentException($"Unknown WorkerIsolation '{value}'; expected 'default' or 'mxc'.", nameof(value)),
+    };
+}
+
+/// <summary>Process limits Fieri asks the isolation layer to apply to the worker.</summary>
+public sealed record WorkerProcessLimits(int MaxProcesses, long MaxMemoryBytes)
+{
+    public static WorkerProcessLimits Default { get; } = new(64, 512L * 1024 * 1024);
+}
+
+/// <summary>Thrown when a worker policy cannot be built; the message names the offending path.</summary>
+public sealed class WorkerPolicyException(string path, string message) : Exception(message)
+{
+    public string OffendingPath { get; } = path;
+}
+
+/// <summary>
+/// T-FIE-30: the worker policy Fieri builds itself. The MXC launcher's JSON policy is derived from
+/// this object only (<see cref="MxcPolicy.ToJson"/>), so the launcher never sees a value Fieri did
+/// not decide. Building it refuses a root with ".." segments or one that resolves through a link.
+/// </summary>
+public sealed record WorkerPolicy(string AllowedRoot, WorkerProcessLimits Limits, TimeSpan Timeout)
+{
+    public static WorkerPolicy Build(string workerRoot, WorkerExecutionOptions? options = null, WorkerProcessLimits? limits = null)
+    {
+        if (string.IsNullOrWhiteSpace(workerRoot) || workerRoot.Contains('\0'))
+            throw new WorkerPolicyException(workerRoot ?? string.Empty, "The worker root must be a non-empty path.");
+        if (workerRoot.Split('/', '\\').Contains(".."))
+            throw new WorkerPolicyException(workerRoot, $"The worker root '{workerRoot}' contains a '..' segment; it is refused.");
+
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workerRoot));
+        string resolved;
+        try { resolved = Path.TrimEndingDirectorySeparator(ProcessPolicy.ResolveLinks(full)); }
+        catch (SymbolicLinkLoopException ex) { throw new WorkerPolicyException(workerRoot, $"The worker root '{workerRoot}' could not be resolved: {ex.Message}"); }
+        if (!string.Equals(resolved, full, StringComparison.Ordinal))
+            throw new WorkerPolicyException(workerRoot, $"The worker root '{workerRoot}' resolves through a symbolic link (to '{resolved}'); it is refused.");
+        if (!Directory.Exists(full))
+            throw new WorkerPolicyException(workerRoot, $"The worker root '{workerRoot}' is not an existing directory.");
+
+        var effectiveLimits = limits ?? WorkerProcessLimits.Default;
+        if (effectiveLimits.MaxProcesses <= 0 || effectiveLimits.MaxMemoryBytes <= 0)
+            throw new ArgumentOutOfRangeException(nameof(limits), "Worker process limits must be positive.");
+        return new WorkerPolicy(full, effectiveLimits, WorkerExecutionOptions.ResolveTimeout(null, options));
+    }
+}
+
+/// <summary>
+/// T-FIE-30: the JSON policy Fieri hands to an MXC launcher. The shape is Fieri's own proposal and is
+/// unverified against any real MXC release (docs/MXC-SPIKE.md).
+/// </summary>
+public static class MxcPolicy
+{
+    public const int SchemaVersion = 1;
+
+    public static string ToJson(WorkerPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        var json = new JsonObject
+        {
+            ["version"] = SchemaVersion,
+            ["filesystem"] = new JsonObject
+            {
+                ["allowedRoots"] = new JsonArray(new JsonObject { ["path"] = policy.AllowedRoot, ["access"] = "readwrite" }),
+                ["denyOther"] = true,
+            },
+            ["network"] = new JsonObject { ["allow"] = false },
+            ["process"] = new JsonObject
+            {
+                ["maxProcesses"] = policy.Limits.MaxProcesses,
+                ["maxMemoryBytes"] = policy.Limits.MaxMemoryBytes,
+            },
+            ["timeoutMs"] = (long)policy.Timeout.TotalMilliseconds,
+        };
+        return json.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+    }
+}
+
+/// <summary>An MXC launcher able to start the worker command inside a process container under a JSON policy.</summary>
+public interface IMxcLauncher
+{
+    IWorkerProcess Start(string policyJson, string fileName, IReadOnlyList<string> arguments, WorkerConfiguration configuration);
+}
+
+/// <summary>Finds an MXC launcher at runtime; null when none is present.</summary>
+public interface IMxcLauncherLocator
+{
+    IMxcLauncher? Find();
+}
+
+/// <summary>
+/// Looks for an MXC launcher executable: the path in <c>FIERI_MXC_LAUNCHER</c>, else an executable
+/// named <c>mxc</c> on PATH. Both the name and the command line are unverified guesses (docs/MXC-SPIKE.md).
+/// </summary>
+public sealed class ExternalMxcLauncherLocator(Func<string, string?>? environment = null) : IMxcLauncherLocator
+{
+    public const string LauncherVariable = "FIERI_MXC_LAUNCHER";
+    readonly Func<string, string?> environment = environment ?? Environment.GetEnvironmentVariable;
+
+    public IMxcLauncher? Find()
+    {
+        var configured = environment(LauncherVariable);
+        if (!string.IsNullOrWhiteSpace(configured))
+            return File.Exists(configured) ? new ExternalMxcLauncher(Path.GetFullPath(configured)) : null;
+
+        foreach (var directory in (environment("PATH") ?? string.Empty).Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            foreach (var name in OperatingSystem.IsWindows() ? new[] { "mxc.exe" } : new[] { "mxc" })
+            {
+                var candidate = Path.Combine(directory, name);
+                if (File.Exists(candidate)) return new ExternalMxcLauncher(candidate);
+            }
+        }
+        return null;
+    }
+}
+
+/// <summary>
+/// Runs <c>&lt;launcher&gt; run --policy &lt;file&gt; -- &lt;worker command&gt; --token &lt;token&gt;</c>.
+/// The command line is an unverified guess at an MXC CLI; no real MXC run has exercised it.
+/// </summary>
+public sealed class ExternalMxcLauncher(string launcherPath) : IMxcLauncher
+{
+    public string LauncherPath { get; } = launcherPath;
+
+    public IWorkerProcess Start(string policyJson, string fileName, IReadOnlyList<string> arguments, WorkerConfiguration configuration)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        configuration.Validate();
+        var policyFile = Path.Combine(Path.GetTempPath(), $"fieri-mxc-policy-{Guid.NewGuid():N}.json");
+        File.WriteAllText(policyFile, policyJson);
+        var launcher = new ProcessWorkerLauncher(LauncherPath, ["run", "--policy", policyFile, "--", fileName, .. arguments]);
+        return new PolicyFileOwner(launcher.Start(configuration), policyFile);
+    }
+
+    sealed class PolicyFileOwner(IWorkerProcess inner, string policyFile) : IWorkerProcess
+    {
+        public Stream Input => inner.Input;
+        public Stream Output => inner.Output;
+        public void Dispose()
+        {
+            inner.Dispose();
+            try { File.Delete(policyFile); } catch (IOException) { }
+        }
+    }
+}
+
+/// <summary>The outcome of <see cref="IsolatedWorkerStarter.Start"/>: a started worker, or a refusal and no process.</summary>
+public sealed record WorkerStartResult(IWorkerProcess? Worker, string? Refusal, WorkerPolicy? Policy)
+{
+    public bool Started => Worker is not null;
+}
+
+/// <summary>
+/// T-FIE-30: starts the worker in the selected <see cref="WorkerIsolation"/> mode. Default mode calls
+/// the plain launcher exactly as before and never looks for MXC. Mxc mode builds the worker policy,
+/// then finds a launcher; a bad root or a missing launcher is a refusal with no process started and
+/// no fallback to the plain launcher.
+/// </summary>
+public sealed class IsolatedWorkerStarter(
+    WorkerIsolation isolation,
+    IWorkerProcessLauncher defaultLauncher,
+    IMxcLauncherLocator mxcLocator,
+    string workerFileName,
+    IReadOnlyList<string> workerArguments)
+{
+    public WorkerIsolation Isolation { get; } = isolation;
+
+    public WorkerStartResult Start(WorkerConfiguration configuration, string workerRoot, WorkerExecutionOptions? options = null, WorkerProcessLimits? limits = null)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        if (Isolation == WorkerIsolation.Default)
+            return new WorkerStartResult(defaultLauncher.Start(configuration), null, null);
+
+        configuration.Validate();
+        if (!configuration.Enabled)
+            return new WorkerStartResult(null, "The worker is disabled; enable it explicitly before starting a process.", null);
+
+        WorkerPolicy policy;
+        try { policy = WorkerPolicy.Build(workerRoot, options, limits); }
+        catch (WorkerPolicyException ex) { return new WorkerStartResult(null, $"WorkerIsolation=mxc refused: {ex.Message}", null); }
+
+        var launcher = mxcLocator.Find();
+        if (launcher is null)
+            return new WorkerStartResult(null,
+                "WorkerIsolation=mxc refused: MXC is absent (no MXC launcher was found; set " + ExternalMxcLauncherLocator.LauncherVariable +
+                " or put 'mxc' on PATH). The worker was not started and Fieri does not fall back to an unisolated launch.", policy);
+
+        return new WorkerStartResult(launcher.Start(MxcPolicy.ToJson(policy), workerFileName, workerArguments, configuration), null, policy);
+    }
+}

@@ -54,12 +54,17 @@ public static class Program
         RunAsync(args, stdout, stderr, workingDirectory, new ProcessToolRunner(stderr), token);
 
     // Same as above with an injectable process runner for Fieri.Process.Run (tests may use a fake).
-    public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token = default)
+    public static Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token = default) =>
+        RunAsync(args, stdout, stderr, workingDirectory, processes, new TestRunnerProcess(stderr), token);
+
+    // T-FIE-33: as above, with an injectable runner for npm test, node --test and python3 -m unittest steps, which
+    // run only in a start folder the policy trusts (the default runner is TestRunnerProcess, logging to stderr).
+    public static async Task<int> RunAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, IProcessRunner testRunner, CancellationToken token = default)
     {
         try
         {
             if (args.Length == 1 && args[0] == "self-check")
-                return await RunTypedAsync("self-check", PlanCodec.Parse(SelfCheckPlan), stdout, stderr, workingDirectory, processes, token);
+                return await RunTypedAsync("self-check", PlanCodec.Parse(SelfCheckPlan), stdout, stderr, workingDirectory, processes, testRunner, token);
             if (args.Length > 0)
             {
                 switch (args[0])
@@ -79,7 +84,7 @@ public static class Program
                     case "review":
                         return await ReviewAsync(args, stdout, stderr, workingDirectory, token);
                     case "run":
-                        return await RunCommandAsync(args, stdout, stderr, workingDirectory, processes, token);
+                        return await RunCommandAsync(args, stdout, stderr, workingDirectory, processes, testRunner, token);
                     case "analyze":
                         return await AnalyzeAsync(args, stdout, stderr, workingDirectory, token);
                     case "bench":
@@ -242,7 +247,7 @@ public static class Program
     // T-FIE-12: "run" accepts "--policy <file>", before or after the plan path.
     // T-FIE-17: "run" also accepts "--sign <keyfile>", in any position. The key is loaded (and its
     // mode 600 requirement enforced) before the plan is read, so a bad key runs nothing.
-    static async Task<int> RunCommandAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token)
+    static async Task<int> RunCommandAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, IProcessRunner testRunner, CancellationToken token)
     {
         string? policyPath = null, signPath = null, planPath = null;
         for (var i = 1; i < args.Length; i++)
@@ -302,7 +307,7 @@ public static class Program
         var blocking = new AnalysisPipeline([new DuplicateIdAnalyzer()]).Analyze(plan);
         if (blocking.Any(f => f.Blocking)) { await stdout.WriteLineAsync(JsonSerializer.Serialize(blocking, Json)); return 1; }
         // T-FIE-08: every plan, echo included, runs on the registry-backed PlanExecutor.
-        return await RunTypedAsync(planPath, plan, stdout, stderr, workingDirectory, processes, token, policy, signingKey);
+        return await RunTypedAsync(planPath, plan, stdout, stderr, workingDirectory, processes, testRunner, token, policy, signingKey);
     }
 
     static async Task<int> AnalyzeAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
@@ -745,7 +750,10 @@ public static class Program
     // produce an evidence manifest (stdout, and the plan's "evidence" path when it declares one).
     // T-FIE-09: a declared evidence path that is a symbolic link is refused before anything runs.
     // T-FIE-17: with a signing key the manifest carries a top-level "signature"; unsigned output is unchanged.
-    static async Task<int> RunTypedAsync(string planPath, Plan plan, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token, RunPolicy? policy = null, SigningKey? signingKey = null)
+    // T-FIE-33: the start folder (workingDirectory) is the PlanExecutor's WorkTree only when the --policy lists exactly
+    // that folder in "trustedRepositories". A plan with an npm, node or python3 step is refused before any step runs
+    // when there is no policy or the start folder is not listed; the refusal is printed as a manifest with status "Refused".
+    static async Task<int> RunTypedAsync(string planPath, Plan plan, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, IProcessRunner testRunner, CancellationToken token, RunPolicy? policy = null, SigningKey? signingKey = null)
     {
         var root = Path.GetFullPath(workingDirectory);
         if (plan.Evidence is not null)
@@ -757,8 +765,9 @@ public static class Program
                 return 1;
             }
         }
+        var workTree = StartFolderTrust.TrustedWorkTree(root, policy);
         var registry = new CapabilityRegistry();
-        ProcessCapability.Register(registry, processes, root);
+        ProcessCapability.Register(registry, processes, root, workTree is null ? null : policy!.TrustedRepositories, testRunner);
         registry.Register("echo", EchoSchema, EchoSchema, CapabilityEffect.None, (value, _) => ValueTask.FromResult(value.Clone()));
         // T-FIE-08: the plan declares its own rights. WriteRoot resolves against the plan's folder; a plan that
         // declares nothing may write only in its own folder and has no network. Effects are enforced in preflight.
@@ -766,22 +775,30 @@ public static class Program
         var rights = new EffectRights(
             plan.Rights?.WriteRoot is { } writeRoot ? Path.GetFullPath(Path.Combine(planFolder, writeRoot)) : planFolder,
             plan.Rights?.Network ?? false);
+        // T-FIE-33: an npm, node or python3 step with no policy or from an untrusted start folder is refused before
+        // anything else runs; the refusal still produces a manifest (status "Refused", no step run).
+        var untrusted = StartFolderTrust.Refusal(plan, root, policy);
         // T-FIE-12: the caller's policy is checked for the whole plan first, so its refusal is the one reported.
-        var refused = policy?.FirstViolation(plan, registry, rights.WriteRoot);
+        // T-FIE-33: test-runner steps are checked against the trusted start folder.
+        var refused = policy is null || untrusted is not null ? null : (plan.Steps ?? []).Where(s => s is not null)
+            .Select(s => policy.Violation(s, registry.Describe(s.Capability), rights.WriteRoot, workTree)).FirstOrDefault(v => v is not null);
         // The evidence file the plan asks for is a write too: it must be under a policy write root.
-        if (refused is null && policy is not null && plan.Evidence is not null &&
-            !policy.WriteRoots.Any(r => EffectRights.IsInside(r, Path.GetFullPath(Path.Combine(root, plan.Evidence)))))
-            refused = $"the plan's evidence path '{plan.Evidence}' is not under any --policy write root [{string.Join(", ", policy.WriteRoots)}].";
+        var evidenceOutsidePolicy = policy is not null && plan.Evidence is not null &&
+            !policy.WriteRoots.Any(r => EffectRights.IsInside(r, Path.GetFullPath(Path.Combine(root, plan.Evidence))));
+        if (refused is null && untrusted is null && evidenceOutsidePolicy)
+            refused = $"the plan's evidence path '{plan.Evidence}' is not under any --policy write root [{string.Join(", ", policy!.WriteRoots)}].";
         if (refused is not null)
         {
             await stderr.WriteLineAsync($"fieri: Refused by --policy: {refused}");
             return 1;
         }
         // The process allow-list is checked for the whole plan before any step starts.
-        var evidence = ProcessCapability.Preflight(plan, root) is { } rejected
+        var evidence = untrusted is not null
+            ? StartFolderTrust.Refused(plan, untrusted)
+            : ProcessCapability.Preflight(plan, root, workTree is null ? null : policy!.TrustedRepositories) is { } rejected
             ? new ExecutionEvidence(PlanFingerprint.Compute(plan), [], ExecutionStatus.InvalidInput, rejected)
-            : await new PlanExecutor(registry).ExecuteAsync(plan, null, rights, policy, token);
-        if (evidence.Status is ExecutionStatus.EffectDenied or ExecutionStatus.PolicyDenied)
+            : await new PlanExecutor(registry) { WorkTree = workTree }.ExecuteAsync(plan, null, rights, policy, token);
+        if (untrusted is null && evidence.Status is (ExecutionStatus.EffectDenied or ExecutionStatus.PolicyDenied))
         {
             // Refused before any step ran: a diagnostic and no step evidence.
             await stderr.WriteLineAsync($"fieri: {evidence.Error}");
@@ -790,10 +807,12 @@ public static class Program
         var commit = GitCommit.TryRead(root);
         if (commit is null) await stderr.WriteLineAsync("fieri: warning: the current git commit could not be read; evidence commit is null.");
         var manifest = EvidenceManifest.Build(planPath, commit, evidence, registry, plan);
+        if (untrusted is not null) manifest["status"] = "Refused";
         if (signingKey is not null) EvidenceSigning.Sign(manifest, signingKey);
         var manifestText = manifest.ToJsonString(IndentedJson);
         await stdout.WriteLineAsync(manifestText);
-        if (plan.Evidence is not null)
+        // A refused plan's manifest is written only where the policy (if any) allows the evidence write.
+        if (plan.Evidence is not null && !(untrusted is not null && evidenceOutsidePolicy))
         {
             // The path is checked again at write time; a link planted during the run is refused.
             var written = await EvidencePathPolicy.WriteAsync(root, plan.Evidence, manifestText + "\n", CancellationToken.None);

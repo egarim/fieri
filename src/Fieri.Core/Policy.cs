@@ -15,6 +15,15 @@ public sealed record RunPolicy(
     IReadOnlyList<string> AllowedCapabilities, IReadOnlyList<string> WriteRoots, bool Network,
     bool TrustedRepository = false, bool AllowTestFilter = false)
 {
+    /// <summary>
+    /// T-FIE-29: the owner-maintained list of repository roots (absolute paths) in which <c>Fieri.Process.Run</c> may run
+    /// <c>npm test</c>, <c>node --test &lt;files&gt;</c> and <c>python3 -m unittest &lt;modules&gt;</c>. Optional property
+    /// <c>"trustedRepositories"</c> of the policy file; relative entries resolve against the policy file's folder. Empty by
+    /// default, so no repository is trusted until the owner adds it, and trust is never inferred from package.json,
+    /// pyproject or any other file. The runtime never writes this list.
+    /// </summary>
+    public IReadOnlyList<string> TrustedRepositories { get; init; } = [];
+
     /// <summary>Policy files larger than this are refused.</summary>
     public const int MaxBytes = 64 * 1024;
 
@@ -55,7 +64,7 @@ public sealed record RunPolicy(
         {
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object) throw new ArgumentException("a policy must be a JSON object.");
-            string[]? capabilities = null, roots = null;
+            string[]? capabilities = null, roots = null, trusted = null;
             bool? network = null, trustedRepository = null, allowTestFilter = null;
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var property in root.EnumerateObject())
@@ -68,19 +77,23 @@ public sealed record RunPolicy(
                     case "network": network = Boolean(property); break;
                     case "trustedRepository": trustedRepository = Boolean(property); break;
                     case "allowTestFilter": allowTestFilter = Boolean(property); break;
-                    default: throw new ArgumentException($"unknown property '{property.Name}'; a policy has only 'allowedCapabilities', 'writeRoots', 'network', 'trustedRepository' and 'allowTestFilter'.");
+                    case "trustedRepositories": trusted = Strings(property); break;
+                    default: throw new ArgumentException($"unknown property '{property.Name}'; a policy has only 'allowedCapabilities', 'writeRoots', 'network', 'trustedRepository', 'allowTestFilter' and 'trustedRepositories'.");
                 }
             }
             if (capabilities is null) throw new ArgumentException("missing required property 'allowedCapabilities'.");
             if (roots is null) throw new ArgumentException("missing required property 'writeRoots'.");
             if (network is null) throw new ArgumentException("missing required property 'network'.");
-            var resolved = roots.Select(r =>
+            string[] Resolve(string[] paths, string what) => paths.Select(r =>
             {
                 try { return Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(baseDirectory, r))); }
                 catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-                { throw new ArgumentException($"write root '{r}' is not a valid path: {ex.Message}"); }
+                { throw new ArgumentException($"{what} '{r}' is not a valid path: {ex.Message}"); }
             }).ToArray();
-            return new RunPolicy(capabilities, resolved, network.Value, trustedRepository ?? false, allowTestFilter ?? false);
+            return new RunPolicy(capabilities, Resolve(roots, "write root"), network.Value, trustedRepository ?? false, allowTestFilter ?? false)
+            {
+                TrustedRepositories = Resolve(trusted ?? [], "trusted repository"),
+            };
         }
     }
 
@@ -108,7 +121,16 @@ public sealed record RunPolicy(
     /// Returns null when the step is within the policy, otherwise the refusal text. Relative declared writes
     /// resolve against <paramref name="writeBase"/> (the plan's write root); with no base they are refused.
     /// </summary>
-    public string? Violation(Step step, CapabilityDescriptor? descriptor, string? writeBase)
+    public string? Violation(Step step, CapabilityDescriptor? descriptor, string? writeBase) =>
+        Violation(step, descriptor, writeBase, null);
+
+    /// <summary>
+    /// T-FIE-29: as above; in addition a <c>Fieri.Process.Run</c> step that names npm, node, python3 or a shell is
+    /// checked against <see cref="TestRunnerPolicy"/>: <paramref name="workTree"/> must be listed in
+    /// <see cref="TrustedRepositories"/> and the request must be one of the three allowed forms. The refusal text
+    /// starts with the stable refusal code in brackets.
+    /// </summary>
+    public string? Violation(Step step, CapabilityDescriptor? descriptor, string? writeBase, string? workTree)
     {
         ArgumentNullException.ThrowIfNull(step);
         if (!AllowedCapabilities.Contains(step.Capability, StringComparer.Ordinal))
@@ -149,6 +171,9 @@ public sealed record RunPolicy(
             if (absolute is null || !WriteRoots.Any(root => EffectRights.IsInside(root, absolute)))
                 return $"step '{step.Id}' ({step.Capability}) writes '{path}', which is not under any --policy write root [{string.Join(", ", WriteRoots)}].";
         }
+        if (TestRunnerPolicy.IsRunnerStep(step) &&
+            TestRunnerPolicy.Evaluate(step.Arguments, workTree, TrustedRepositories) is { Refusal: { } refusal })
+            return $"step '{step.Id}' ({step.Capability}) is refused: {refusal}";
         return null;
     }
 
@@ -158,6 +183,8 @@ public sealed record RunPolicy(
     {
         argv = [];
         if (step.Capability != ProcessCapability.Name || step.Arguments.ValueKind != JsonValueKind.Object) return false;
+        // T-FIE-29: `npm test` also has argv ["test"]; test runners are decided by TestRunnerPolicy, not the dotnet filter.
+        if (TestRunnerPolicy.IsRunnerStep(step.Arguments)) return false;
         if (!step.Arguments.TryGetProperty("argv", out var value) || value.ValueKind != JsonValueKind.Array) return false;
         var items = new List<string>();
         foreach (var item in value.EnumerateArray())

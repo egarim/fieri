@@ -48,7 +48,7 @@
             "required": ["name", "outcome"],
             "properties": {
               "name": { "type": "string", "description": "Full test name as the TRX reports it, for example Ns.Class.Method or Ns.Class.Method(x: 1)." },
-              "outcome": { "type": "string", "description": "passed, failed or skipped (other TRX outcomes in lower case)." },
+              "outcome": { "type": "string", "description": "passed, failed or skipped (other TRX outcomes in lower case). T-FIE-29: npm test, node --test and python3 -m unittest steps also carry tests.results, read from TAP or unittest output, where outcome is passed, failed, errored (unittest ERROR) or skipped." },
               "message": { "type": ["string", "null"], "description": "First failure message, copied from the TRX ErrorInfo; null unless failed." },
               "file": { "type": ["string", "null"], "description": "Source file of the test's own stack frame (relative to the working directory when inside it)." },
               "line": { "type": ["integer", "null"] }

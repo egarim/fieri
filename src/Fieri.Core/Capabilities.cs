@@ -263,6 +263,13 @@ public sealed class PlanExecutor(CapabilityRegistry registry, WorkerProcessManag
 {
     private readonly CapabilityRegistry registry = registry ?? throw new ArgumentNullException(nameof(registry));
 
+    /// <summary>
+    /// T-FIE-29: the work tree <c>Fieri.Process.Run</c> runs in. A step naming npm, node, python3 or a shell is refused
+    /// in preflight (<see cref="ExecutionStatus.PolicyDenied"/>, no step run) unless a policy lists this root in its
+    /// trusted repositories and the request is one of the allowed forms.
+    /// </summary>
+    public string? WorkTree { get; init; }
+
     public Task<ExecutionEvidence> ExecuteAsync(
         Plan plan, IReadOnlySet<string>? authorizationGrants = null, CancellationToken cancellationToken = default) =>
         ExecuteAsync(plan, authorizationGrants, null, cancellationToken);
@@ -303,11 +310,14 @@ public sealed class PlanExecutor(CapabilityRegistry registry, WorkerProcessManag
             var step = steps[i];
             if (step is null || string.IsNullOrWhiteSpace(step.Id) || !ids.Add(step.Id))
                 return Done(ExecutionStatus.InvalidPlan, $"Step {i} has a missing or duplicate ID.");
-            if (policy is not null && policy.Violation(step, registry.Describe(step.Capability), rights?.WriteRoot) is { } refused)
+            if (policy is not null && policy.Violation(step, registry.Describe(step.Capability), rights?.WriteRoot, WorkTree) is { } refused)
                 return Done(ExecutionStatus.PolicyDenied, $"Refused by --policy: {refused}");
             // T-FIE-24: the test filter is opt-in, so a run without any --policy refuses it too.
             if (policy is null && ProcessPolicy.IsFilteredTestStep(step))
                 return Done(ExecutionStatus.PolicyDenied, $"Refused: step '{step.Id}' ({step.Capability}) uses a test filter, which requires a --policy that declares the repository trusted and allows the test filter.");
+            // T-FIE-29: npm, node and python3 run only in a repository a policy lists as trusted.
+            if (policy is null && TestRunnerPolicy.IsRunnerStep(step))
+                return Done(ExecutionStatus.PolicyDenied, $"Refused: step '{step.Id}' ({step.Capability}) is refused: {TestRunnerPolicy.Evaluate(step.Arguments, WorkTree, (IReadOnlyList<string>?)null).Refusal}");
             if (!registry.TryGet(step.Capability, out var capability))
                 return Done(ExecutionStatus.UnknownCapability, $"Step '{step.Id}' uses unknown capability '{step.Capability}'.");
             if (capability.Descriptor.RequiresAuthorization && !grants.Contains(step.Capability))

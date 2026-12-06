@@ -434,25 +434,52 @@ public static class ProcessCapability
     /// Checks every Fieri.Process.Run step of a plan against <see cref="ProcessPolicy"/> before any step runs.
     /// Returns null when all are allowed, otherwise an error naming the first rejected step.
     /// </summary>
-    public static string? Preflight(Plan plan, string workingDirectory)
+    public static string? Preflight(Plan plan, string workingDirectory) => Preflight(plan, workingDirectory, null);
+
+    /// <summary>
+    /// T-FIE-29: like <see cref="Preflight(Plan, string)"/>; with <paramref name="trustedRepositories"/>, a step naming npm,
+    /// node, python3 or a shell is checked against <see cref="TestRunnerPolicy"/> instead. With a null list those steps
+    /// are refused exactly as before (only dotnet is allowed).
+    /// </summary>
+    public static string? Preflight(Plan plan, string workingDirectory, IReadOnlyList<string>? trustedRepositories)
     {
         ArgumentNullException.ThrowIfNull(plan);
         foreach (var step in plan.Steps)
         {
             if (step.Capability != Name) continue;
+            if (trustedRepositories is not null && TestRunnerPolicy.IsRunnerStep(step.Arguments))
+            {
+                if (TestRunnerPolicy.Evaluate(step.Arguments, workingDirectory, trustedRepositories).Refusal is { } refusal)
+                    return $"Step '{step.Id}' ({Name}) is not allowed: {refusal}";
+                continue;
+            }
             try { ProcessPolicy.Check(step.Arguments, workingDirectory); }
             catch (ArgumentException ex) { return $"Step '{step.Id}' ({Name}) is not allowed: {ex.Message}"; }
         }
         return null;
     }
 
-    public static void Register(CapabilityRegistry registry, IProcessRunner runner, string workingDirectory)
+    public static void Register(CapabilityRegistry registry, IProcessRunner runner, string workingDirectory) =>
+        Register(registry, runner, workingDirectory, null, null);
+
+    /// <summary>
+    /// T-FIE-29: registers <c>Fieri.Process.Run</c> so that, besides dotnet, it runs <c>npm test</c>,
+    /// <c>node --test &lt;files&gt;</c> and <c>python3 -m unittest &lt;modules&gt;</c> when the work tree is one of
+    /// <paramref name="trustedRepositories"/>. Those are started by <paramref name="testRunner"/> (default
+    /// <see cref="TestRunnerProcess"/>); a refused request throws before any process starts. With a null list
+    /// nothing changes: only dotnet is allowed.
+    /// </summary>
+    public static void Register(CapabilityRegistry registry, IProcessRunner runner, string workingDirectory,
+        IReadOnlyList<string>? trustedRepositories, IProcessRunner? testRunner = null)
     {
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(runner);
         var root = Path.GetFullPath(workingDirectory);
+        var trusted = trustedRepositories?.ToArray();
         registry.Register(Name, InputSchema, OutputSchema, CapabilityEffect.Process, async (input, token) =>
         {
+            if (trusted is not null && TestRunnerPolicy.IsRunnerStep(input))
+                return await RunTestRunner(input, root, trusted, testRunner ?? new TestRunnerProcess(TextWriter.Null), token);
             var invocation = ProcessPolicy.Check(input, root);
             var run = await runner.RunAsync(invocation, token);
             var counts = run.TestCounts;
@@ -497,6 +524,37 @@ public static class ProcessCapability
             }
             return element;
         }, version: Version);
+    }
+
+    // T-FIE-29: the evidence of npm test, node --test and python3 -m unittest. tests.results lists every test read
+    // from the runner's TAP or unittest output by name and outcome (passed, failed, errored or skipped).
+    static async Task<JsonElement> RunTestRunner(JsonElement input, string root, IReadOnlyList<string> trusted, IProcessRunner testRunner, CancellationToken token)
+    {
+        var check = TestRunnerPolicy.Evaluate(input, root, trusted);
+        if (check.Refusal is { } refusal) throw new ArgumentException(refusal.ToString());
+        var invocation = check.Invocation!;
+        var run = await testRunner.RunAsync(invocation, token);
+        var results = TestRunnerResults.Read(invocation.Command, run.Output);
+        var counts = results.Counts;
+        var failure = TestRunnerStep.Failure(invocation, run, results);
+        var failing = new JsonArray();
+        foreach (var test in results.Tests.Where(t => t.Outcome is TestOutcomes.Failed or TestOutcomes.Errored))
+            failing.Add(new JsonObject { ["testName"] = test.Name, ["message"] = "" });
+        var output = new JsonObject
+        {
+            ["result"] = failure is null ? Passed : Failed,
+            ["exitCode"] = run.ExitCode,
+            ["testCount"] = counts.Total,
+            ["tests"] = new JsonObject
+            {
+                ["total"] = counts.Total, ["passed"] = counts.Passed, ["failed"] = counts.Failed, ["skipped"] = counts.Skipped,
+                ["failingTests"] = failing,
+                ["results"] = results.ResultsJson(),
+            },
+        };
+        var element = JsonSerializer.SerializeToElement(output);
+        if (failure is not null) throw new CapabilityFailureException(element, failure, null, run.Output, null);
+        return element;
     }
 
     static JsonArray FailingTestsJson(IReadOnlyList<FailingTest>? failing)
@@ -788,9 +846,13 @@ public static class EvidenceManifest
         argv.GetArrayLength() > 0 && argv[0].ValueKind == JsonValueKind.String &&
         argv[0].GetString() is "restore" or "build";
 
+    // T-FIE-29: npm test, node --test and python3 -m unittest steps carry tests like dotnet test does.
     static bool IsTest(Step step) =>
-        step.Arguments.ValueKind == JsonValueKind.Object && step.Arguments.TryGetProperty("argv", out var argv) &&
-        argv.ValueKind == JsonValueKind.Array && argv.GetArrayLength() > 0 && argv[0].ValueKind == JsonValueKind.String && argv[0].GetString() == "test";
+        (step.Arguments.ValueKind == JsonValueKind.Object && step.Arguments.TryGetProperty("argv", out var argv) &&
+        argv.ValueKind == JsonValueKind.Array && argv.GetArrayLength() > 0 && argv[0].ValueKind == JsonValueKind.String && argv[0].GetString() == "test") ||
+        (step.Capability == ProcessCapability.Name && step.Arguments.ValueKind == JsonValueKind.Object &&
+         step.Arguments.TryGetProperty("command", out var command) && command.ValueKind == JsonValueKind.String &&
+         TestRunnerPolicy.Runners.Contains(command.GetString()!));
 
     static string? Text(JsonElement value, string name) =>
         value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;

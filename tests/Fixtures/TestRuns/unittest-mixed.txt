@@ -1,0 +1,30 @@
+test_ok (tests.test_sample.OtherTests.test_ok) ... ok
+test_add (tests.test_sample.SampleTests.test_add) ... ok
+test_doc (tests.test_sample.SampleTests.test_doc)
+Checks the docstring line. ... ok
+test_error (tests.test_sample.SampleTests.test_error) ... ERROR
+test_fail (tests.test_sample.SampleTests.test_fail) ... FAIL
+test_skip (tests.test_sample.SampleTests.test_skip) ... skipped 'not ready'
+
+======================================================================
+ERROR: test_error (tests.test_sample.SampleTests.test_error)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/work/sample/tests/test_sample.py", line 5, in test_error
+    def test_error(self): raise RuntimeError("boom")
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: boom
+
+======================================================================
+FAIL: test_fail (tests.test_sample.SampleTests.test_fail)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/work/sample/tests/test_sample.py", line 4, in test_fail
+    def test_fail(self): self.assertEqual(1, 2)
+                         ^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 2
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.001s
+
+FAILED (failures=1, errors=1, skipped=1)

@@ -57,6 +57,29 @@ The policy must set `allowTestFilter` to true **and** declare `trustedRepository
 
 This is an allow-list check in the trusted host, not an OS boundary. It does not relax R-SEC1: the step still runs only the repository's own reviewed tests, in a project that must resolve inside the working directory. It does not make untrusted or external code safe to run, and it adds no sandbox, no resource limit and no new isolation. Arbitrary code still runs only under independently verified OS-enforced isolation, which does not exist here.
 
+### Node and Python test steps (T-FIE-29)
+
+Besides the `dotnet` allow-list, `Fieri.Process.Run` accepts exactly three test-runner forms, and only in a work tree that the owner listed in the policy's optional `trustedRepositories` (absolute paths, or paths relative to the policy file's folder):
+
+```json
+{
+  "allowedCapabilities": ["Fieri.Process.Run"],
+  "writeRoots": ["."],
+  "network": false,
+  "trustedRepositories": ["/home/me/src/my-node-app"]
+}
+```
+
+- `npm test` — exactly that, nothing more (`npm run`, `npm exec`, `npm install` and extra arguments are refused).
+- `node --test <files>` — one or more relative `.js`, `.mjs` or `.cjs` files that exist inside the work tree (after resolving symbolic links); the only extra option is `--test-reporter=tap`.
+- `python3 -m unittest <modules>` — one or more dotted module names such as `tests.test_sample`; the only extra options are `-v` and `--verbose`.
+
+The list is empty by default, so no repository is trusted until the owner adds it; a subdirectory of a listed root is not trusted, and trust is never inferred from `package.json` or any other file. `TestRunnerPolicy` (in `src/Fieri.Core/TestRunners.cs`) turns an accepted request into an executable plus an argument array; `TestRunnerProcess` starts it directly with `ProcessStartInfo.ArgumentList` and `UseShellExecute = false` (no shell), adds `--test-reporter=tap` for node and `-v` for python3, and removes `NODE_OPTIONS`, `PYTHONSTARTUP` and `PYTHONINSPECT` from the child environment. Every other command (shells such as `sh -c`, other runners, a path instead of a bare name) and every inline-code option (`node -e/-p/--eval/--require/--import/--loader`, `python3 -c`) is refused, as are absolute paths, `..`, missing test files, control characters, whitespace and shell metacharacters (`;`, `&`, `|`, `$`, backtick, redirections, quotes) inside an argument. Each refusal has a stable code (`shell-not-allowed`, `command-not-allowed`, `untrusted-repository`, `inline-code`, `npm-command-not-allowed`, `argument-not-allowed`, `control-character`, `shell-metacharacter`, `absolute-path`, `path-outside-work-tree`, `invalid-test-file`, `test-file-not-found`, `invalid-module-name`, `missing-arguments`, `invalid-input`) written in brackets before the plain reason, and happens in preflight (`RunPolicy.Violation` with `PlanExecutor.WorkTree`) before any step runs; the capability handler checks again before its runner is called. Without a policy these steps are refused.
+
+`TapResultParser` reads TAP (`ok` passed, `not ok` failed, `# SKIP`/`# TODO` skipped; YAML diagnostic blocks are skipped and node `describe` suites are not counted as tests). `UnittestResultParser` reads `unittest -v` output into dotted names with outcome passed, failed, errored or skipped, plus the `Ran N tests` count. The step's `tests.results` lists every test as `{name, outcome}`; `TestRunnerStep` returns the same as a `ProcessRunStepEvidence` with status Completed, Failed or Refused (a refused step has its code, its reason and an empty tests array).
+
+This is a plan-execution allow-list in the trusted host, not an OS boundary, and it does not relax R-SEC1: the repository's own test code (and, for `npm test`, its `test` script, which npm runs through its own shell) runs with the host's rights, which is why the owner must list the repository. It adds no sandbox and no isolation, and it does not install Node, npm or Python or fetch packages. The `fieri run` CLI and the MCP server do not pass a trusted list yet, so through them these steps are still refused exactly as before; the API is `ProcessCapability.Register(..., trustedRepositories, testRunner)` with `PlanExecutor { WorkTree = ... }`.
+
 ## Trust model
 
 The trusted host may execute only registered capabilities that are explicitly allowed for a plan. The executor validates the complete plan before invoking the first capability, so a later denied step cannot follow an earlier side effect. Capability metadata is descriptive and does not grant permission.

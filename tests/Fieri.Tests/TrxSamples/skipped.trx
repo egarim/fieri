@@ -1,0 +1,70 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TestRun id="bc8885a0-fb37-449f-8ede-05ff6f9f1874" name="@7558676739b2 2026-12-06 05:38:17" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Times creation="2026-12-06T05:38:17.3807686+00:00" queuing="2026-12-06T05:38:17.3807693+00:00" start="2026-12-06T05:38:16.8003279+00:00" finish="2026-12-06T05:38:17.3878172+00:00" />
+  <TestSettings name="default" id="7fa12dae-790b-465b-8b8c-a5657a841189">
+    <Deployment runDeploymentRoot="_7558676739b2_2026-12-06_05_38_17" />
+  </TestSettings>
+  <Results>
+    <UnitTestResult executionId="a0ece843-4be0-4f24-ad17-85274eeebf92" testId="624b9d98-3a8f-b19b-daff-842719a79ca6" testName="Sample.Skipped.FeatureTests.NeedsGpu" computerName="7558676739b2" duration="00:00:00.0010000" startTime="2026-12-06T05:38:17.2449660+00:00" endTime="2026-12-06T05:38:17.2461775+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="NotExecuted" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="a0ece843-4be0-4f24-ad17-85274eeebf92">
+      <Output>
+        <ErrorInfo>
+          <Message>Not supported on this platform</Message>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+    <UnitTestResult executionId="123a4afb-b5f6-4107-8a5f-fc1dc823f754" testId="cd7917b4-a8d9-19da-f5f4-06981fa2797f" testName="Sample.Skipped.FeatureTests.Works" computerName="7558676739b2" duration="00:00:00.0029387" startTime="2026-12-06T05:38:17.2539626+00:00" endTime="2026-12-06T05:38:17.2547087+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="123a4afb-b5f6-4107-8a5f-fc1dc823f754" />
+    <UnitTestResult executionId="b1601c15-2355-42cd-92e9-07c0379b19fe" testId="a401ab89-9d1f-59d0-06ff-5812358d6af5" testName="Sample.Skipped.FeatureTests.NeedsNetwork" computerName="7558676739b2" duration="00:00:00.0010000" startTime="2026-12-06T05:38:17.2559295+00:00" endTime="2026-12-06T05:38:17.2559571+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="NotExecuted" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="b1601c15-2355-42cd-92e9-07c0379b19fe">
+      <Output>
+        <ErrorInfo>
+          <Message>Waiting for the network adapter</Message>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+  </Results>
+  <TestDefinitions>
+    <UnitTest name="Sample.Skipped.FeatureTests.Works" storage="/tmp/trxgen-klgd/skipped/bin/debug/net10.0/sample.skipped.dll" id="cd7917b4-a8d9-19da-f5f4-06981fa2797f">
+      <Execution id="123a4afb-b5f6-4107-8a5f-fc1dc823f754" />
+      <TestMethod codeBase="/tmp/trxgen-KLGd/Skipped/bin/Debug/net10.0/Sample.Skipped.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="Sample.Skipped.FeatureTests" name="Works" />
+    </UnitTest>
+    <UnitTest name="Sample.Skipped.FeatureTests.NeedsNetwork" storage="/tmp/trxgen-klgd/skipped/bin/debug/net10.0/sample.skipped.dll" id="a401ab89-9d1f-59d0-06ff-5812358d6af5">
+      <Execution id="b1601c15-2355-42cd-92e9-07c0379b19fe" />
+      <TestMethod codeBase="/tmp/trxgen-KLGd/Skipped/bin/Debug/net10.0/Sample.Skipped.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="Sample.Skipped.FeatureTests" name="NeedsNetwork" />
+    </UnitTest>
+    <UnitTest name="Sample.Skipped.FeatureTests.NeedsGpu" storage="/tmp/trxgen-klgd/skipped/bin/debug/net10.0/sample.skipped.dll" id="624b9d98-3a8f-b19b-daff-842719a79ca6">
+      <Execution id="a0ece843-4be0-4f24-ad17-85274eeebf92" />
+      <TestMethod codeBase="/tmp/trxgen-KLGd/Skipped/bin/Debug/net10.0/Sample.Skipped.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="Sample.Skipped.FeatureTests" name="NeedsGpu" />
+    </UnitTest>
+  </TestDefinitions>
+  <TestEntries>
+    <TestEntry testId="624b9d98-3a8f-b19b-daff-842719a79ca6" executionId="a0ece843-4be0-4f24-ad17-85274eeebf92" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestEntry testId="cd7917b4-a8d9-19da-f5f4-06981fa2797f" executionId="123a4afb-b5f6-4107-8a5f-fc1dc823f754" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestEntry testId="a401ab89-9d1f-59d0-06ff-5812358d6af5" executionId="b1601c15-2355-42cd-92e9-07c0379b19fe" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+  </TestEntries>
+  <TestLists>
+    <TestList name="Results Not in a List" id="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestList name="All Loaded Results" id="19431567-8539-422a-85d7-44ee4e166bda" />
+  </TestLists>
+  <ResultSummary outcome="Completed">
+    <Counters total="3" executed="1" passed="1" failed="0" error="0" timeout="0" aborted="0" inconclusive="0" passedButRunAborted="0" notRunnable="0" notExecuted="0" disconnected="0" warning="0" completed="0" inProgress="0" pending="0" />
+    <Output>
+      <StdOut>[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter v3.1.1+bf6400fd51 (64-bit .NET 10.0.15)
+[xUnit.net 00:00:00.04]   Discovering: Sample.Skipped
+[xUnit.net 00:00:00.07]   Discovered:  Sample.Skipped
+[xUnit.net 00:00:00.08]   Starting:    Sample.Skipped
+[xUnit.net 00:00:00.10]       Not supported on this platform
+[xUnit.net 00:00:00.11]       Waiting for the network adapter
+[xUnit.net 00:00:00.11]   Finished:    Sample.Skipped
+Test 'Sample.Skipped.FeatureTests.NeedsGpu' was skipped in the test run.
+Test 'Sample.Skipped.FeatureTests.NeedsNetwork' was skipped in the test run.
+</StdOut>
+    </Output>
+    <RunInfos>
+      <RunInfo computerName="7558676739b2" outcome="Warning" timestamp="2026-12-06T05:38:17.2475567+00:00">
+        <Text>[xUnit.net 00:00:00.10]     Sample.Skipped.FeatureTests.NeedsGpu [SKIP]</Text>
+      </RunInfo>
+      <RunInfo computerName="7558676739b2" outcome="Warning" timestamp="2026-12-06T05:38:17.2562577+00:00">
+        <Text>[xUnit.net 00:00:00.11]     Sample.Skipped.FeatureTests.NeedsNetwork [SKIP]</Text>
+      </RunInfo>
+    </RunInfos>
+  </ResultSummary>
+</TestRun>

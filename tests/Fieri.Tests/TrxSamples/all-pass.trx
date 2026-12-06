@@ -1,0 +1,46 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TestRun id="139610c2-1120-4434-9de9-82262a11f595" name="@7558676739b2 2026-12-06 05:38:12" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Times creation="2026-12-06T05:38:12.8670689+00:00" queuing="2026-12-06T05:38:12.8670701+00:00" start="2026-12-06T05:38:12.2491213+00:00" finish="2026-12-06T05:38:12.8758471+00:00" />
+  <TestSettings name="default" id="cbec0e90-adb8-406f-bf0b-a22a0b7489c5">
+    <Deployment runDeploymentRoot="_7558676739b2_2026-12-06_05_38_12" />
+  </TestSettings>
+  <Results>
+    <UnitTestResult executionId="3c62bdb3-c19f-47ca-a23e-59f19d763901" testId="a96d4c83-bf34-3d9d-1f27-a38cedd1fdc9" testName="Sample.AllPass.MathTests.Adds" computerName="7558676739b2" duration="00:00:00.0000531" startTime="2026-12-06T05:38:12.7258248+00:00" endTime="2026-12-06T05:38:12.7258821+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="3c62bdb3-c19f-47ca-a23e-59f19d763901" />
+    <UnitTestResult executionId="a749fd94-667c-4be4-8339-d6bc14a81281" testId="52ac432e-09c8-13f2-c399-8aa8c3139da0" testName="Sample.AllPass.MathTests.Multiplies" computerName="7558676739b2" duration="00:00:00.0035989" startTime="2026-12-06T05:38:12.7112040+00:00" endTime="2026-12-06T05:38:12.7191599+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="a749fd94-667c-4be4-8339-d6bc14a81281" />
+    <UnitTestResult executionId="81964f73-4d46-42bd-8b51-f8340268ed95" testId="53f919f1-77e3-489f-c6bf-09117a3746d8" testName="Sample.AllPass.MathTests.Subtracts" computerName="7558676739b2" duration="00:00:00.0000282" startTime="2026-12-06T05:38:12.7261919+00:00" endTime="2026-12-06T05:38:12.7262315+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="81964f73-4d46-42bd-8b51-f8340268ed95" />
+  </Results>
+  <TestDefinitions>
+    <UnitTest name="Sample.AllPass.MathTests.Multiplies" storage="/tmp/trxgen-klgd/allpass/bin/debug/net10.0/sample.allpass.dll" id="52ac432e-09c8-13f2-c399-8aa8c3139da0">
+      <Execution id="a749fd94-667c-4be4-8339-d6bc14a81281" />
+      <TestMethod codeBase="/tmp/trxgen-KLGd/AllPass/bin/Debug/net10.0/Sample.AllPass.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="Sample.AllPass.MathTests" name="Multiplies" />
+    </UnitTest>
+    <UnitTest name="Sample.AllPass.MathTests.Adds" storage="/tmp/trxgen-klgd/allpass/bin/debug/net10.0/sample.allpass.dll" id="a96d4c83-bf34-3d9d-1f27-a38cedd1fdc9">
+      <Execution id="3c62bdb3-c19f-47ca-a23e-59f19d763901" />
+      <TestMethod codeBase="/tmp/trxgen-KLGd/AllPass/bin/Debug/net10.0/Sample.AllPass.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="Sample.AllPass.MathTests" name="Adds" />
+    </UnitTest>
+    <UnitTest name="Sample.AllPass.MathTests.Subtracts" storage="/tmp/trxgen-klgd/allpass/bin/debug/net10.0/sample.allpass.dll" id="53f919f1-77e3-489f-c6bf-09117a3746d8">
+      <Execution id="81964f73-4d46-42bd-8b51-f8340268ed95" />
+      <TestMethod codeBase="/tmp/trxgen-KLGd/AllPass/bin/Debug/net10.0/Sample.AllPass.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="Sample.AllPass.MathTests" name="Subtracts" />
+    </UnitTest>
+  </TestDefinitions>
+  <TestEntries>
+    <TestEntry testId="a96d4c83-bf34-3d9d-1f27-a38cedd1fdc9" executionId="3c62bdb3-c19f-47ca-a23e-59f19d763901" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestEntry testId="52ac432e-09c8-13f2-c399-8aa8c3139da0" executionId="a749fd94-667c-4be4-8339-d6bc14a81281" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestEntry testId="53f919f1-77e3-489f-c6bf-09117a3746d8" executionId="81964f73-4d46-42bd-8b51-f8340268ed95" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+  </TestEntries>
+  <TestLists>
+    <TestList name="Results Not in a List" id="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestList name="All Loaded Results" id="19431567-8539-422a-85d7-44ee4e166bda" />
+  </TestLists>
+  <ResultSummary outcome="Completed">
+    <Counters total="3" executed="3" passed="3" failed="0" error="0" timeout="0" aborted="0" inconclusive="0" passedButRunAborted="0" notRunnable="0" notExecuted="0" disconnected="0" warning="0" completed="0" inProgress="0" pending="0" />
+    <Output>
+      <StdOut>[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter v3.1.1+bf6400fd51 (64-bit .NET 10.0.15)
+[xUnit.net 00:00:00.06]   Discovering: Sample.AllPass
+[xUnit.net 00:00:00.09]   Discovered:  Sample.AllPass
+[xUnit.net 00:00:00.10]   Starting:    Sample.AllPass
+[xUnit.net 00:00:00.13]   Finished:    Sample.AllPass
+</StdOut>
+    </Output>
+  </ResultSummary>
+</TestRun>

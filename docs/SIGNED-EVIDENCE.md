@@ -1,9 +1,20 @@
 # Signed evidence and independent reviews
 
-A Fieri run can sign its evidence, and a second party can sign a review of that evidence with a
-different key. This document is the contract for the three commands and for the key files they use.
-Unsigned runs are unchanged: `fieri run plan.json` prints exactly the same manifest as before and
-has no `signature` member.
+A Fieri run can sign its evidence, a checker can sign evidence that was produced elsewhere after
+checking it, and a second party can sign a review of that evidence with a different key. This
+document is the contract for these commands and for the key files they use. Unsigned runs are
+unchanged: `fieri run plan.json` prints exactly the same manifest as before and has no `signature`
+member.
+
+Two attestations are distinguished:
+
+- **host-run** — a Fieri host ran the plan and signed the evidence it produced (`fieri run --sign`).
+  Evidence signed before this distinction existed carries no `attestation` field and is treated as
+  host-run.
+- **host-checked** — the host did **not** run anything. It took unsigned evidence made elsewhere,
+  checked it (schema, plan hash and output hashes, below) and signed what it checked
+  (`fieri sign`). The signature says only that those checks passed; it is not evidence that the plan
+  ran on this host.
 
 ## Key files
 
@@ -53,6 +64,53 @@ whole signature object with another key's self-consistent signature is also refu
 The key is loaded and its permissions checked before the plan is read, so an unsafe key file cannot
 cause a step to run.
 
+## `fieri sign <evidence.json> --key <keyfile> [--out <signed.json>]`
+
+T-FIE-31: this signs evidence that was **produced elsewhere** after checking it. It never runs a
+plan step, a capability or any untrusted C#. The only access to the plan is reading the file named
+by the evidence's `plan` field to recompute its fingerprint.
+
+The key is loaded (and its mode-600 requirement enforced) before the evidence is read, so an unsafe
+key file cannot sign anything. The command then checks, in this order:
+
+1. **Not already signed.** Evidence that already carries a verifying `signature` is refused as
+   `already signed`. Evidence that carries a signature that no longer verifies is refused because it
+   was altered after signing. Either way no output is written.
+2. **Schema.** The evidence must validate against `docs/evidence-schema.json`: the required
+   `schemaVersion` and `steps`, and every required step field. A missing or wrongly typed field is
+   refused with the schema error that names it.
+3. **Plan hash.** The recorded `planHash` must equal the fingerprint recomputed from the plan named
+   by the evidence's `plan` field, resolved inside the working directory. This is the same check
+   `verify-evidence` makes.
+4. **Output hashes.** If the evidence lists output files, each listed file must still hash to the
+   recorded value. The optional top-level `outputs` array is:
+
+   ```json
+   "outputs": [
+     { "path": "build/app.dll", "sha256": "<64 lowercase hex characters>" }
+   ]
+   ```
+
+   Each `path` is relative to the working directory, like `plan`. A missing file, a file that
+   resolves outside the working directory, or a SHA-256 that differs from the recorded value is
+   refused as `output hash mismatch`. When the evidence lists no outputs there is nothing to check
+   here; output hashes are checked against listed output files when present.
+
+After every check passes, the command adds `"attestation": "host-checked"` and
+`"signerRole": "checker"` to the evidence, signs the canonical JSON of all other fields with the
+given key (the same Ed25519 signature and canonicalization as `run --sign`), and writes the signed
+evidence. The signed payload never records `host-run`: this host did not run the plan. The output
+goes to the `--out` path, or next to the input as `<name>.signed.json` when `--out` is omitted. The
+write uses the same symlink-refusing sequence as run evidence. On any refusal the command exits `1`,
+prints the reason on stderr, and writes no output file.
+
+**What the signature asserts.** Exactly the three checks above and nothing else: the evidence
+matched the published schema, its plan hash matched the plan it names, and every listed output hash
+matched the file on disk. The signed bytes record `"attestation": "host-checked"` and
+`"signerRole": "checker"`; the sign command records and checks **no signing policy**. The signature
+asserts those checks and nothing run: it does **not** assert that the plan ran on this host, that
+the plan's effects were observed, or that the evidence is true beyond those checks.
+
 ## `fieri verify-evidence <signed-evidence.json>`
 
 Verification needs only the public key carried by the evidence. It checks, in this order:
@@ -66,12 +124,24 @@ Verification needs only the public key carried by the evidence. It checks, in th
    `plan` field, resolved inside the working directory. A difference is reported as
    `plan fingerprint mismatch`.
 
-On success it exits `0` and prints:
+The `attestation` field is part of the signed bytes. On success it exits `0` and prints the
+attestation kind next to the other confirmations:
 
 ```text
 fieri: signature OK
+fieri: attestation: host-checked
 fieri: plan fingerprint OK
 ```
+
+Evidence with no `attestation` field (the legacy `run --sign` path) is reported as `host-run`. A
+present `attestation` must be a non-empty string equal to `host-run` or `host-checked`; any other
+value (a number, an empty string or `null`) is refused with a reason naming the malformed
+attestation, so bad evidence fails closed instead of being reported as `host-run`. With
+`--require host-run` the command refuses evidence whose attestation is `host-checked`, exits `1` and
+states why (`attestation required host-run: this evidence is host-checked; the host checked evidence
+made elsewhere and did not run the plan.`). This lets a caller who needs a run on this host reject a
+signature that only records checks. `--require` accepts only `host-run`; any other value is a usage
+error.
 
 On any failure it exits `1`, prints a diagnostic on stderr, and prints no `OK` confirmation. The
 evidence is never re-signed or modified.

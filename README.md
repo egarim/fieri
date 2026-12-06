@@ -117,16 +117,18 @@ The factory uses this plan as a self-check gate. A task is finished only when `d
 
 ## Signed evidence and independent reviews
 
-A run can sign the evidence it produces, and a different key can sign a review of that evidence. Three commands form the contract:
+A run can sign the evidence it produces, a host can sign evidence made elsewhere after checking it, and a different key can sign a review of that evidence. These commands form the contract:
 
 ```sh
 fieri run --sign run.key examples/echo.json
-fieri verify-evidence evidence.json
+fieri sign unsigned-evidence.json --key checker.key --out signed.json
+fieri verify-evidence [--require host-run] evidence.json
 fieri review evidence.json --key reviewer.key
 ```
 
 - `fieri run --sign <keyfile> <plan.json>` keeps the manifest exactly as it is for an unsigned run and adds a signed top-level `signer` public key and a top-level `signature` object: the Ed25519 algorithm, the public key, and a base64 signature. The signature covers the **canonical JSON** of every other evidence field — object keys sorted lexicographically, arrays in order, no insignificant whitespace — so any change to the evidence, including `planHash` or `commit`, invalidates it. Unsigned runs have neither member and are unchanged.
-- `fieri verify-evidence <signed-evidence.json>` needs only the public key the evidence carries. It reports `environment mismatch` when the recorded commit differs from the current checkout, `signature mismatch` when the Ed25519 signature does not verify (for example after tampering or when a different key's signature was substituted), and `plan fingerprint mismatch` when `planHash` does not match the plan named by the evidence. On success it prints `signature OK` and `plan fingerprint OK` and exits `0`.
+- `fieri sign <evidence.json> --key <keyfile> [--out <signed.json>]` signs evidence produced elsewhere **after checking it, running nothing**. It refuses evidence that is already signed or was altered after signing, evidence that fails `docs/evidence-schema.json`, a `planHash` that does not match the plan it names, and a listed output file whose SHA-256 differs from the recorded value. It then adds `"attestation": "host-checked"` and `"signerRole": "checker"` and signs the result. The signature asserts only those checks: the publication shape, the plan hash and the output hashes matched, and nothing ran on this host. It never records `host-run`.
+- `fieri verify-evidence <signed-evidence.json>` needs only the public key the evidence carries. It reports `environment mismatch` when the recorded commit differs from the current checkout, `signature mismatch` when the Ed25519 signature does not verify (for example after tampering or when a different key's signature was substituted), and `plan fingerprint mismatch` when `planHash` does not match the plan named by the evidence. It prints the attestation kind (`host-checked`, or `host-run` for legacy run evidence). With `--require host-run` it refuses host-checked evidence. On success it prints `signature OK`, the attestation and `plan fingerprint OK` and exits `0`.
 - `fieri review <signed-evidence.json> --key <reviewer.key>` verifies the evidence signature and signs an attestation with the reviewer's key, writing it next to the evidence as `<name>.review.json` (for example `evidence.review.json`). The review file carries the evidence identity, the reviewer's public key, and a signature over the canonical review content. Using the same key that signed the run is refused as `self-review refused`, and no review file is created or modified.
 
 Keys are Ed25519 private key files with Unix mode **600** (owner read and write only). A file with looser permissions is refused with a diagnostic that names mode 600, and the plan does not run for `run --sign`. The file may hold a base64 32-byte seed, 64 hex characters, or a PKCS#8 Ed25519 key in PEM or DER form. Fieri never generates or distributes keys and never prints private key material. Signing and verification use only .NET built-in cryptography and implement Ed25519 as specified by RFC 8032.

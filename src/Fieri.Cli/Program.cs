@@ -25,7 +25,8 @@ public static class Program
         "Usage: fieri run [--policy policy.json] [--sign key] plan.json | " +
         "fieri verify-evidence [--trusted-keys keys.json] evidence.json | fieri public-key key | fieri review evidence.json --key reviewer.key | " +
         "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N] | " +
-        "fieri skill add|approve|revoke|list ... | fieri worker --token <token>";
+        "fieri skill add|approve|revoke|list ... | fieri worker --token <token> | " +
+        "fieri worker-call [--worker-isolation default|mxc] [--root dir] message";
 
     // T-FIE-09: the checked-in self-check is the same restore/build/test sequence the acceptance gate
     // runs. It is kept in code so the command works in any checkout without an examples/ file.
@@ -84,6 +85,8 @@ public static class Program
                         return await SkillCommand.RunAsync(args, stdout, stderr, workingDirectory, token);
                     case "worker":
                         return await WorkerAsync(args, stderr, token);
+                    case "worker-call":
+                        return await WorkerCallAsync(args, stdout, stderr, workingDirectory, token);
                 }
             }
             await stderr.WriteLineAsync(Usage);
@@ -143,6 +146,74 @@ public static class Program
             return 0;
         }
         catch (OperationCanceledException) { return 130; }
+    }
+
+    // T-FIE-30: "worker-call" starts a worker, sends it one echo request and prints the answer. The
+    // isolation mode comes from --worker-isolation, else FIERI_WORKER_ISOLATION; unset is the
+    // unchanged default (a plain worker process). WorkerIsolation=mxc starts the worker only through
+    // an MXC launcher found at runtime and refuses, exit code 3, when none is present. Neither mode is
+    // verified OS-enforced isolation (R-SEC1); the worker runs only the trusted echo capability.
+    static async Task<int> WorkerCallAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
+    {
+        const string usage = "Usage: fieri worker-call [--worker-isolation default|mxc] [--root dir] message";
+        string? isolationText = null, root = null, message = null;
+        for (var i = 1; i < args.Length; i++)
+        {
+            if (args[i] == "--worker-isolation" && i + 1 < args.Length && isolationText is null) { isolationText = args[++i]; continue; }
+            if (args[i] == "--root" && i + 1 < args.Length && root is null) { root = args[++i]; continue; }
+            if (!args[i].StartsWith("--", StringComparison.Ordinal) && message is null) { message = args[i]; continue; }
+            await stderr.WriteLineAsync(usage);
+            return 2;
+        }
+        if (message is null) { await stderr.WriteLineAsync(usage); return 2; }
+
+        WorkerIsolation isolation;
+        try { isolation = WorkerIsolationSetting.Parse(isolationText ?? Environment.GetEnvironmentVariable(WorkerIsolationSetting.EnvironmentVariable)); }
+        catch (ArgumentException ex) { await stderr.WriteLineAsync($"fieri worker-call: {ex.Message}"); await stderr.WriteLineAsync(usage); return 2; }
+
+        var (fileName, arguments) = OwnWorkerCommand();
+        var sessionToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        var configuration = new WorkerConfiguration(Enabled: true, Token: sessionToken);
+        var starter = new IsolatedWorkerStarter(isolation, new ProcessWorkerLauncher(fileName, arguments), new ExternalMxcLauncherLocator(), fileName, arguments);
+        var started = starter.Start(configuration, Path.Combine(workingDirectory, root ?? "."));
+        if (!started.Started)
+        {
+            await stderr.WriteLineAsync($"fieri worker-call: {started.Refusal}");
+            return 3;
+        }
+
+        using var worker = started.Worker!;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(started.Policy?.Timeout ?? WorkerExecutionOptions.DefaultCallTimeout);
+        var request = new JsonObject { ["id"] = 1, ["token"] = sessionToken, ["capability"] = "echo", ["arguments"] = new JsonObject { ["message"] = message } };
+        try
+        {
+            await WorkerProtocol.WriteFrameAsync(worker.Input, System.Text.Encoding.UTF8.GetBytes(request.ToJsonString()), cancellationToken: deadline.Token);
+            await worker.Input.FlushAsync(deadline.Token);
+            var frame = await WorkerProtocol.ReadFrameAsync(worker.Output, WorkerProtocol.DefaultMaxMessageBytes, deadline.Token);
+            if (!frame.IsMessage)
+            {
+                await stderr.WriteLineAsync($"fieri worker-call: the worker gave no response ({frame.Error ?? frame.Status.ToString()}).");
+                return 1;
+            }
+            await stdout.WriteLineAsync(System.Text.Encoding.UTF8.GetString(frame.Payload));
+            return 0;
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            await stderr.WriteLineAsync("fieri worker-call: the worker call timed out.");
+            return 1;
+        }
+    }
+
+    // The command that runs this CLI's own "worker": through the dotnet host with Fieri.Cli.dll, or
+    // through the apphost (for example the installed .NET tool).
+    static (string FileName, string[] Arguments) OwnWorkerCommand()
+    {
+        var host = Environment.ProcessPath ?? "dotnet";
+        return Path.GetFileNameWithoutExtension(host) == "dotnet"
+            ? (host, [typeof(Program).Assembly.Location, "worker"])
+            : (host, ["worker"]);
     }
 
     // T-FIE-12: "run" accepts "--policy <file>", before or after the plan path.

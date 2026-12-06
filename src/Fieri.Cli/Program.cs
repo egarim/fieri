@@ -1,5 +1,6 @@
 using Fieri.Core;
 using Fieri.Compiler;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -13,6 +14,12 @@ public static class Program
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
     internal static readonly ObjectSchema EchoSchema = new(new SchemaField("message", SchemaType.String));
+
+    // T-FIE-25: the Version property from Directory.Build.props. The SDK may append "+<commit>"
+    // to the informational version, so only the part before the plus is reported.
+    internal static string ProductVersion =>
+        (typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0")
+        .Split('+')[0];
 
     const string Usage =
         "Usage: fieri run [--policy policy.json] [--sign key] plan.json | " +
@@ -55,6 +62,12 @@ public static class Program
             {
                 switch (args[0])
                 {
+                    // T-FIE-25: an installed tool reports the package version, without the
+                    // build metadata suffix the SDK may append to the informational version.
+                    case "--version":
+                    case "-v":
+                        await stdout.WriteLineAsync(ProductVersion);
+                        return 0;
                     case "verify-evidence":
                         return await VerifyEvidenceAsync(args, stdout, stderr, workingDirectory, token);
                     case "review":

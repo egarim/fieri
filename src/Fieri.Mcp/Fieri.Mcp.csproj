@@ -1,6 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <!-- T-FIE-25: installable with `dotnet tool install Fieri.Mcp`, run as `fieri-mcp`. -->
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>fieri-mcp</ToolCommandName>
+    <PackageId>Fieri.Mcp</PackageId>
+    <Description>Fieri Model Context Protocol adapter: a stdio JSON-RPC server over the Fieri runtime.</Description>
+    <Authors>Jose Manuel Ojeda</Authors>
+    <Company>Jose Manuel Ojeda</Company>
+    <PackageLicenseExpression>AGPL-3.0-only</PackageLicenseExpression>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Fieri.Core/Fieri.Core.csproj" />

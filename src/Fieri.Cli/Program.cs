@@ -23,7 +23,8 @@ public static class Program
 
     const string Usage =
         "Usage: fieri run [--policy policy.json] [--sign key] plan.json | " +
-        "fieri verify-evidence [--trusted-keys keys.json] evidence.json | fieri public-key key | fieri review evidence.json --key reviewer.key | " +
+        "fieri verify-evidence [--trusted-keys keys.json] [--require host-run] evidence.json | " +
+        "fieri sign evidence.json --key key [--out signed.json] | fieri public-key key | fieri review evidence.json --key reviewer.key | " +
         "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N] | " +
         "fieri skill add|approve|revoke|list ... | fieri worker --token <token> | " +
         "fieri worker-call [--worker-isolation default|mxc] [--root dir] message";
@@ -71,6 +72,8 @@ public static class Program
                         return 0;
                     case "verify-evidence":
                         return await VerifyEvidenceAsync(args, stdout, stderr, workingDirectory, token);
+                    case "sign":
+                        return await SignCommandAsync(args, stdout, stderr, workingDirectory, token);
                     case "public-key":
                         return await PublicKeyAsync(args, stdout, stderr, workingDirectory);
                     case "review":
@@ -302,14 +305,21 @@ public static class Program
     // T-FIE-28: with "--trusted-keys <file>" (in any position) the signing public key must also be one
     // of the listed keys, and the key id and owner that signed are reported. The list is loaded first,
     // so a missing or malformed list refuses before any evidence is read.
+    // T-FIE-31: with "--require host-run" evidence whose attestation is "host-checked" is refused; the
+    // attestation kind is always printed, and legacy run evidence with no field is treated as host-run.
     static async Task<int> VerifyEvidenceAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
     {
-        string? trustedKeysPath = null, evidencePath = null;
+        string? trustedKeysPath = null, evidencePath = null, requiredAttestation = null;
         for (var i = 1; i < args.Length; i++)
         {
             if (args[i] == "--trusted-keys" && trustedKeysPath is null && i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
             {
                 trustedKeysPath = args[++i];
+                continue;
+            }
+            if (args[i] == "--require" && requiredAttestation is null && i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            {
+                requiredAttestation = args[++i];
                 continue;
             }
             if (args[i].StartsWith("--", StringComparison.Ordinal) || evidencePath is not null)
@@ -321,6 +331,12 @@ public static class Program
         }
         if (evidencePath is null)
         {
+            await stderr.WriteLineAsync(Usage);
+            return 2;
+        }
+        if (requiredAttestation is not null && requiredAttestation != Attestation.HostRun)
+        {
+            await stderr.WriteLineAsync($"fieri: --require accepts only 'host-run'; found '{requiredAttestation}'.");
             await stderr.WriteLineAsync(Usage);
             return 2;
         }
@@ -361,6 +377,18 @@ public static class Program
             return 1;
         }
 
+        // T-FIE-31: the attestation is part of the signed bytes, so it is read only after the
+        // signature verifies. Evidence with no attestation field is the legacy run path: host-run.
+        var attestation = StringField(evidence, "attestation");
+        if (string.IsNullOrWhiteSpace(attestation)) attestation = Attestation.HostRun;
+        if (requiredAttestation is not null && attestation != requiredAttestation)
+        {
+            await stderr.WriteLineAsync(attestation == Attestation.HostChecked
+                ? "fieri: attestation required host-run: this evidence is host-checked; the host checked evidence made elsewhere and did not run the plan."
+                : $"fieri: attestation required {requiredAttestation}: the evidence records '{attestation}'.");
+            return 1;
+        }
+
         TrustedKey? knownSigner = null;
         if (trustedKeys is not null)
         {
@@ -381,8 +409,112 @@ public static class Program
         await stdout.WriteLineAsync("fieri: signature OK");
         if (knownSigner is not null)
             await stdout.WriteLineAsync($"fieri: signed by known key '{knownSigner.KeyId}' (owner: {knownSigner.Owner})");
+        await stdout.WriteLineAsync($"fieri: attestation: {attestation}");
         await stdout.WriteLineAsync("fieri: plan fingerprint OK");
         return 0;
+    }
+
+    // T-FIE-31: "sign" takes unsigned evidence produced elsewhere and a private key file, checks the
+    // evidence against docs/evidence-schema.json, its planHash and every listed output file hash, then
+    // signs it with attestation "host-checked" and signerRole "checker". It never runs a plan step:
+    // the only plan access is reading the named file to recompute its fingerprint.
+    static async Task<int> SignCommandAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
+    {
+        string? evidenceArg = null, keyArg = null, outArg = null;
+        for (var i = 1; i < args.Length; i++)
+        {
+            if (args[i] == "--key" || args[i] == "--out")
+            {
+                var option = args[i];
+                if (++i >= args.Length || args[i].StartsWith("--", StringComparison.Ordinal))
+                {
+                    await stderr.WriteLineAsync(Usage);
+                    return 2;
+                }
+                if (option == "--key") keyArg = args[i];
+                else outArg = args[i];
+                continue;
+            }
+            if (args[i].StartsWith("--", StringComparison.Ordinal) || evidenceArg is not null)
+            {
+                await stderr.WriteLineAsync(Usage);
+                return 2;
+            }
+            evidenceArg = args[i];
+        }
+        if (evidenceArg is null || keyArg is null)
+        {
+            await stderr.WriteLineAsync(Usage);
+            return 2;
+        }
+
+        var evidencePath = Path.GetFullPath(Path.Combine(workingDirectory, evidenceArg));
+
+        // The key is loaded and its mode-600 requirement enforced before the evidence is read, so an
+        // unsafe key file refuses without signing anything.
+        SigningKey signingKey;
+        try { signingKey = SigningKey.Load(Path.Combine(workingDirectory, keyArg)); }
+        catch (SigningKeyException ex)
+        {
+            await stderr.WriteLineAsync($"fieri: {ex.Message}");
+            return 1;
+        }
+
+        using (signingKey)
+        {
+            try
+            {
+                var evidence = await ReadJsonObjectAsync(evidencePath, "evidence", stderr, token);
+                if (evidence is null) return 1;
+
+                // Already signed, or altered after signing: either way nothing is written.
+                if (evidence.ContainsKey("signature"))
+                {
+                    if (EvidenceSigning.TryVerify(evidence, out _, out _, out _))
+                        throw new HostSigningException("the evidence is already signed.");
+                    throw new HostSigningException("the evidence signature does not verify: it was altered after signing.");
+                }
+
+                var schemaPath = EvidenceSchema.Locate(workingDirectory);
+                var schemaErrors = EvidenceSchema.Validate(evidence, schemaPath);
+                if (schemaErrors.Count > 0)
+                    throw new HostSigningException(
+                        $"the evidence does not match docs/evidence-schema.json: {schemaErrors[0]}");
+
+                if (await PlanFingerprintProblemAsync(evidence, workingDirectory, token) is { } planProblem)
+                    throw new HostSigningException(planProblem);
+
+                await EvidenceOutputHashes.VerifyAsync(evidence, workingDirectory, token);
+
+                // Every check has passed; only now are the attestation fields added and the bytes signed.
+                // The output never records "host-run": this host did not run the plan.
+                evidence["attestation"] = Attestation.HostChecked;
+                evidence["signerRole"] = Attestation.CheckerRole;
+                EvidenceSigning.Sign(evidence, signingKey);
+
+                var outputPath = outArg is not null
+                    ? Path.GetFullPath(Path.Combine(workingDirectory, outArg))
+                    : DefaultSignedPath(evidencePath);
+                if (string.Equals(Path.GetFullPath(outputPath), Path.GetFullPath(evidencePath), StringComparison.Ordinal))
+                    throw new HostSigningException("the signed output would overwrite the unsigned evidence; choose another path.");
+
+                await SignedEvidenceFile.WriteAsync(outputPath, evidence.ToJsonString(IndentedJson) + "\n", token);
+                await stdout.WriteLineAsync($"fieri: signed evidence written: {outputPath}");
+                return 0;
+            }
+            catch (HostSigningException ex)
+            {
+                await stderr.WriteLineAsync($"fieri: sign refused: {ex.Message}");
+                return 1;
+            }
+        }
+    }
+
+    static string DefaultSignedPath(string evidenceFullPath)
+    {
+        var name = Path.GetFileName(evidenceFullPath);
+        var stem = name.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ? name[..^".json".Length] : name;
+        return Path.Combine(Path.GetDirectoryName(evidenceFullPath) ?? ".", stem + ".signed.json");
     }
 
     // T-FIE-28: prints the base64 public key of a private key file (mode 600, as for --sign), so it can

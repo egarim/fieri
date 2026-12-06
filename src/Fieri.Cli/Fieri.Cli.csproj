@@ -1,1 +1,17 @@
-<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="../Fieri.Core/Fieri.Core.csproj"/><ProjectReference Include="../Fieri.Compiler/Fieri.Compiler.csproj"/></ItemGroup></Project>
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- T-FIE-25: installable with `dotnet tool install Fieri.Cli`, run as `fieri`. -->
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>fieri</ToolCommandName>
+    <PackageId>Fieri.Cli</PackageId>
+    <Description>Fieri command-line runtime: checks plans, runs capabilities and returns evidence.</Description>
+    <Authors>Jose Manuel Ojeda</Authors>
+    <Company>Jose Manuel Ojeda</Company>
+    <PackageLicenseExpression>AGPL-3.0-only</PackageLicenseExpression>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Fieri.Core/Fieri.Core.csproj" />
+    <ProjectReference Include="../Fieri.Compiler/Fieri.Compiler.csproj" />
+  </ItemGroup>
+</Project>

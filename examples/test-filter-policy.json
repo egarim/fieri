@@ -1,0 +1,7 @@
+{
+  "allowedCapabilities": ["Fieri.Process.Run"],
+  "writeRoots": ["."],
+  "network": false,
+  "trustedRepository": true,
+  "allowTestFilter": true
+}

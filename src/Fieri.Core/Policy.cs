@@ -7,8 +7,13 @@ namespace Fieri.Core;
 /// <see cref="AllowedCapabilities"/>, every declared write must resolve inside one of <see cref="WriteRoots"/>
 /// (absolute paths), and no step may use the network unless <see cref="Network"/> is true. The plan's own
 /// rights (T-FIE-08) still apply on top. This is a plan-execution check, not an OS boundary (R-SEC1).
+/// T-FIE-24: <see cref="TrustedRepository"/> and <see cref="AllowTestFilter"/> are opt-in and both false
+/// by default. Only a policy that sets both may run a filtered <c>dotnet test</c> step, and then only
+/// with one of the four filter forms <see cref="ProcessPolicy.TestFilterForms"/> lists.
 /// </summary>
-public sealed record RunPolicy(IReadOnlyList<string> AllowedCapabilities, IReadOnlyList<string> WriteRoots, bool Network)
+public sealed record RunPolicy(
+    IReadOnlyList<string> AllowedCapabilities, IReadOnlyList<string> WriteRoots, bool Network,
+    bool TrustedRepository = false, bool AllowTestFilter = false)
 {
     /// <summary>Policy files larger than this are refused.</summary>
     public const int MaxBytes = 64 * 1024;
@@ -51,7 +56,7 @@ public sealed record RunPolicy(IReadOnlyList<string> AllowedCapabilities, IReadO
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object) throw new ArgumentException("a policy must be a JSON object.");
             string[]? capabilities = null, roots = null;
-            bool? network = null;
+            bool? network = null, trustedRepository = null, allowTestFilter = null;
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var property in root.EnumerateObject())
             {
@@ -60,12 +65,10 @@ public sealed record RunPolicy(IReadOnlyList<string> AllowedCapabilities, IReadO
                 {
                     case "allowedCapabilities": capabilities = Strings(property); break;
                     case "writeRoots": roots = Strings(property); break;
-                    case "network":
-                        if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                            throw new ArgumentException("'network' must be true or false.");
-                        network = property.Value.GetBoolean();
-                        break;
-                    default: throw new ArgumentException($"unknown property '{property.Name}'; a policy has only 'allowedCapabilities', 'writeRoots' and 'network'.");
+                    case "network": network = Boolean(property); break;
+                    case "trustedRepository": trustedRepository = Boolean(property); break;
+                    case "allowTestFilter": allowTestFilter = Boolean(property); break;
+                    default: throw new ArgumentException($"unknown property '{property.Name}'; a policy has only 'allowedCapabilities', 'writeRoots', 'network', 'trustedRepository' and 'allowTestFilter'.");
                 }
             }
             if (capabilities is null) throw new ArgumentException("missing required property 'allowedCapabilities'.");
@@ -77,8 +80,15 @@ public sealed record RunPolicy(IReadOnlyList<string> AllowedCapabilities, IReadO
                 catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
                 { throw new ArgumentException($"write root '{r}' is not a valid path: {ex.Message}"); }
             }).ToArray();
-            return new RunPolicy(capabilities, resolved, network.Value);
+            return new RunPolicy(capabilities, resolved, network.Value, trustedRepository ?? false, allowTestFilter ?? false);
         }
+    }
+
+    static bool Boolean(JsonProperty property)
+    {
+        if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new ArgumentException($"'{property.Name}' must be true or false.");
+        return property.Value.GetBoolean();
     }
 
     static string[] Strings(JsonProperty property)
@@ -103,6 +113,25 @@ public sealed record RunPolicy(IReadOnlyList<string> AllowedCapabilities, IReadO
         ArgumentNullException.ThrowIfNull(step);
         if (!AllowedCapabilities.Contains(step.Capability, StringComparer.Ordinal))
             return $"step '{step.Id}' uses capability '{step.Capability}', which is not in the --policy allowedCapabilities [{string.Join(", ", AllowedCapabilities)}].";
+        // T-FIE-24: the test filter is opt-in. A policy without the allowance refuses it, a policy that
+        // allows it must also declare the repository trusted, and the step must have exactly one filter
+        // value in one of the four forms. Refusal happens here, before the runner is invoked.
+        if (IsTestStep(step, out var testArgv))
+        {
+            var hasFilter = testArgv.Any(ProcessPolicy.IsTestFilterArgument);
+            if (!AllowTestFilter)
+            {
+                if (hasFilter)
+                    return $"step '{step.Id}' ({step.Capability}) uses a test filter, but the --policy does not allow one; set \"allowTestFilter\": true and \"trustedRepository\": true. Allowed filter forms are {ProcessPolicy.TestFilterForms}.";
+            }
+            else
+            {
+                if (!TrustedRepository)
+                    return $"step '{step.Id}' ({step.Capability}) uses a test filter, but the repository must be declared trusted by the --policy (\"trustedRepository\": true) before a test filter is allowed.";
+                if (ProcessPolicy.TestFilterViolation(testArgv) is { } filterError)
+                    return $"step '{step.Id}' ({step.Capability}) is refused: {filterError}";
+            }
+        }
         if (!Network && (descriptor?.Effect == CapabilityEffect.Network || step.Effects?.Network == true))
             return $"step '{step.Id}' ({step.Capability}) requests network access, but network is disabled by policy (--policy \"network\": false).";
         foreach (var path in step.Effects?.Writes ?? [])
@@ -121,6 +150,24 @@ public sealed record RunPolicy(IReadOnlyList<string> AllowedCapabilities, IReadO
                 return $"step '{step.Id}' ({step.Capability}) writes '{path}', which is not under any --policy write root [{string.Join(", ", WriteRoots)}].";
         }
         return null;
+    }
+
+    // T-FIE-24: a Fieri.Process.Run step whose verb is "test". The arguments were schema-checked by the
+    // executor, but RunPolicy may be asked about a step directly, so a malformed argv is not a test step.
+    static bool IsTestStep(Step step, out IReadOnlyList<string> argv)
+    {
+        argv = [];
+        if (step.Capability != ProcessCapability.Name || step.Arguments.ValueKind != JsonValueKind.Object) return false;
+        if (!step.Arguments.TryGetProperty("argv", out var value) || value.ValueKind != JsonValueKind.Array) return false;
+        var items = new List<string>();
+        foreach (var item in value.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String) return false;
+            items.Add(item.GetString()!);
+        }
+        if (items.Count == 0 || items[0] != "test") return false;
+        argv = items;
+        return true;
     }
 
     /// <summary>The first policy violation in the plan, or null. Unknown capabilities are checked by name only.</summary>

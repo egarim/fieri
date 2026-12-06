@@ -124,3 +124,64 @@ should be trusted: verification uses the public key embedded in the file, and th
 registry or trust anchor in the runtime. A review is an attestation that a second key signed the
 evidence identity above; it is not authentication of a person, and it does not approve the run.
 Deciding which keys to trust remains with the caller.
+
+## Known keys: `fieri verify-evidence --trusted-keys <keys.json> <signed-evidence.json>`
+
+T-FIE-28 adds a local trust anchor that the caller supplies. With `--trusted-keys` (before or
+after the evidence path), evidence is accepted only when its Ed25519 signature verifies **and** the
+key that signed it is listed in the trusted-keys file. Without the option, `verify-evidence` behaves
+exactly as described above.
+
+The trusted-keys file is JSON, either an object with a `keys` array or the array itself. Each entry
+names a registered computer by key id, its base64 32-byte Ed25519 public key, and the owner's name:
+
+```json
+{
+  "keys": [
+    { "keyId": "alpha", "publicKey": "<base64 of the 32-byte public key>", "owner": "Ada Lovelace" }
+  ]
+}
+```
+
+The file holds public keys only. Fieri reads it and never writes, extends or distributes it, and the
+runtime cannot add its own key to it; deciding which computers are listed stays with the user.
+
+The list is loaded before the evidence is read. Each of these refuses with exit `1`, a plain reason
+on stderr (`trusted keys refused: ...`), and no evidence is accepted:
+
+- the file does not exist (`was not found`),
+- the file is not valid JSON (`is not valid JSON`),
+- it is not an array or an object with a `keys` array, or it lists no keys,
+- an entry has no `keyId` or `owner`, or its `publicKey` is not a base64 32-byte Ed25519 key,
+- a key id or a public key is listed twice.
+
+One bad entry refuses the whole list, so a partly valid file never accepts evidence.
+
+With a valid list the checks of the plain command run in the same order, and the signer check runs
+right after the signature check:
+
+- Evidence altered after signing (one byte is enough) is refused as `signature mismatch: the Ed25519
+  signature does not verify ...`, and no key is named as the signer.
+- Evidence whose signature verifies but whose key is not listed is refused as
+  `unknown key: no listed key in '<keys.json>' matches the key that signed the evidence.`, and no
+  key is named as the signer.
+
+On success it exits `0` and names the listed key and its owner:
+
+```text
+fieri: signature OK
+fieri: signed by known key 'alpha' (owner: Ada Lovelace)
+fieri: plan fingerprint OK
+```
+
+## `fieri public-key <keyfile>`
+
+Prints the base64 32-byte Ed25519 public key of a private key file, and nothing else, so it can be
+copied into a trusted-keys file. The key file must meet the same rules as for `--sign` (mode 600,
+same accepted formats). The seed is held only in memory and is never printed. A missing key file
+(`was not found`) or a file that holds no supported key (`is not a supported Ed25519 private key`)
+is refused with exit `1`, a reason on stderr and nothing on stdout.
+
+With `--trusted-keys`, the limitation in the previous section is narrowed: a wholly re-signed file
+is still internally valid, but it is refused unless the key that re-signed it is one the user listed.
+A listed key shows which registered computer signed; it still does not approve the run.

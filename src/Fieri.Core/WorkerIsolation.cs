@@ -185,20 +185,73 @@ public sealed class ExternalMxcLauncher(string launcherPath) : IMxcLauncher
     {
         ArgumentNullException.ThrowIfNull(configuration);
         configuration.Validate();
-        var policyFile = Path.Combine(Path.GetTempPath(), $"fieri-mxc-policy-{Guid.NewGuid():N}.json");
-        File.WriteAllText(policyFile, policyJson);
-        var launcher = new ProcessWorkerLauncher(LauncherPath, ["run", "--policy", policyFile, "--", fileName, .. arguments]);
-        return new PolicyFileOwner(launcher.Start(configuration), policyFile);
+        ArgumentNullException.ThrowIfNull(policyJson);
+        ArgumentNullException.ThrowIfNull(fileName);
+        ArgumentNullException.ThrowIfNull(arguments);
+        var policyDirectory = CreatePrivateDirectory();
+        try
+        {
+            var policyFile = WritePrivatePolicyFile(policyDirectory, policyJson);
+            var launcher = new ProcessWorkerLauncher(LauncherPath, ["run", "--policy", policyFile, "--", fileName, .. arguments]);
+            return new PolicyFileOwner(launcher.Start(configuration), policyDirectory);
+        }
+        catch
+        {
+            DeletePolicyDirectory(policyDirectory);
+            throw;
+        }
     }
 
-    sealed class PolicyFileOwner(IWorkerProcess inner, string policyFile) : IWorkerProcess
+    /// <summary>
+    /// Creates a fresh directory under the temp path that only the current user can open
+    /// (mode 0700 on Unix), so other local users cannot read the policy written inside it.
+    /// </summary>
+    internal static string CreatePrivateDirectory()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"fieri-mxc-{Guid.NewGuid():N}");
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(path);
+        }
+        else
+        {
+            Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        return path;
+    }
+
+    /// <summary>Writes the policy as a new owner-only file (mode 0600 on Unix); never overwrites.</summary>
+    internal static string WritePrivatePolicyFile(string directory, string policyJson)
+    {
+        var policyFile = Path.Combine(directory, "policy.json");
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows())
+        {
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+        using (var stream = new FileStream(policyFile, options))
+        using (var writer = new StreamWriter(stream))
+        {
+            writer.Write(policyJson);
+        }
+        return policyFile;
+    }
+
+    internal static void DeletePolicyDirectory(string policyDirectory)
+    {
+        try { Directory.Delete(policyDirectory, recursive: true); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    sealed class PolicyFileOwner(IWorkerProcess inner, string policyDirectory) : IWorkerProcess
     {
         public Stream Input => inner.Input;
         public Stream Output => inner.Output;
         public void Dispose()
         {
-            inner.Dispose();
-            try { File.Delete(policyFile); } catch (IOException) { }
+            try { inner.Dispose(); }
+            finally { DeletePolicyDirectory(policyDirectory); }
         }
     }
 }

@@ -33,6 +33,12 @@ C# by any path, including this one (R-SEC1).
 - `IsolatedWorkerStarter` (in `src/Fieri.Core/WorkerIsolation.cs`) builds the `WorkerPolicy` first,
   then looks for a launcher, then passes `MxcPolicy.ToJson(policy)` to it. A refusal at any step
   starts no process.
+- `ExternalMxcLauncher` writes that JSON to `policy.json` inside a fresh `fieri-mxc-<guid>`
+  directory under the temp path. On Unix the directory is created with mode 0700 and the file with
+  mode 0600, so other local users cannot read the worker's allowed root. The directory is deleted
+  when the worker is disposed, and also when the launcher fails to start. Proven by
+  `External_launcher_writes_policy_owner_only_and_removes_it` and
+  `External_launcher_removes_policy_when_start_fails` (with a fake shell-script launcher, not MXC).
 
 ## Policy Fieri emits
 

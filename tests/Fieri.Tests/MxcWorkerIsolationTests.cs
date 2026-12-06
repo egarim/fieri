@@ -263,4 +263,57 @@ public sealed class MxcWorkerIsolationTests
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
     }
+
+    static string[] PolicyDirectories() =>
+        Directory.GetDirectories(Path.GetTempPath(), "fieri-mxc-*");
+
+    // Security: the policy file the external launcher reads holds the worker's allowed root. It is
+    // written owner-only (0600) inside an owner-only directory (0700), so other local users on a
+    // shared temp directory cannot read it, and it is removed when the worker is disposed.
+    [Fact]
+    public void External_launcher_writes_policy_owner_only_and_removes_it()
+    {
+        if (OperatingSystem.IsWindows()) return; // Unix permission bits are the rule here
+
+        using var temp = new TempDirectory();
+        var report = Path.Combine(temp.Path, "modes.txt");
+        var launcherPath = Path.Combine(temp.Path, "mxc");
+        // Arguments: run --policy <file> -- <worker> ... ; $3 is the policy file.
+        File.WriteAllText(launcherPath,
+            "#!/bin/sh\n" +
+            $"stat -c '%a' \"$3\" > '{report}'\n" +
+            $"stat -c '%a' \"$(dirname \"$3\")\" >> '{report}'\n" +
+            $"cat \"$3\" >> '{report}'\n" +
+            $"echo >> '{report}'\n" +
+            $"dirname \"$3\" >> '{report}'\n");
+        File.SetUnixFileMode(launcherPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        const string policyJson = "{\"t-fie-30\":true}";
+        var worker = new ExternalMxcLauncher(launcherPath).Start(policyJson, WorkerFile, WorkerArguments, Enabled);
+        worker.Output.CopyTo(Stream.Null); // the fake launcher exits once it has written the report
+        var lines = File.ReadAllLines(report);
+        worker.Dispose();
+
+        Assert.Equal("600", lines[0]);
+        Assert.Equal("700", lines[1]);
+        Assert.Equal(policyJson, lines[2]);
+        Assert.False(Directory.Exists(lines[3]), $"policy directory {lines[3]} was left behind after dispose");
+    }
+
+    // Security: when the launcher start throws after the policy file was written (here because the
+    // worker configuration is disabled), the policy is deleted before the exception reaches the
+    // caller, so failed launches leave nothing behind.
+    [Fact]
+    public void External_launcher_removes_policy_when_start_fails()
+    {
+        using var temp = new TempDirectory();
+        var launcher = Path.Combine(temp.Path, "mxc");
+        var before = PolicyDirectories();
+
+        Assert.Throws<InvalidOperationException>(() =>
+            new ExternalMxcLauncher(launcher).Start("{}", WorkerFile, WorkerArguments, new WorkerConfiguration(false, "t-fie-30")));
+
+        var leftBehind = PolicyDirectories().Except(before).ToArray();
+        Assert.True(leftBehind.Length == 0, $"policy left behind: {string.Join(", ", leftBehind)}");
+    }
 }

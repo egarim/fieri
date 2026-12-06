@@ -305,6 +305,9 @@ public sealed class PlanExecutor(CapabilityRegistry registry, WorkerProcessManag
                 return Done(ExecutionStatus.InvalidPlan, $"Step {i} has a missing or duplicate ID.");
             if (policy is not null && policy.Violation(step, registry.Describe(step.Capability), rights?.WriteRoot) is { } refused)
                 return Done(ExecutionStatus.PolicyDenied, $"Refused by --policy: {refused}");
+            // T-FIE-24: the test filter is opt-in, so a run without any --policy refuses it too.
+            if (policy is null && ProcessPolicy.IsFilteredTestStep(step))
+                return Done(ExecutionStatus.PolicyDenied, $"Refused: step '{step.Id}' ({step.Capability}) uses a test filter, which requires a --policy that declares the repository trusted and allows the test filter.");
             if (!registry.TryGet(step.Capability, out var capability))
                 return Done(ExecutionStatus.UnknownCapability, $"Step '{step.Id}' uses unknown capability '{step.Capability}'.");
             if (capability.Descriptor.RequiresAuthorization && !grants.Contains(step.Capability))

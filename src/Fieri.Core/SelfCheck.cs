@@ -60,6 +60,80 @@ public static class ProcessPolicy
     static readonly HashSet<string> Verbosities = new(StringComparer.Ordinal) { "q", "quiet", "m", "minimal", "n", "normal" };
     static readonly Regex ConfigurationName = new("^[A-Za-z][A-Za-z0-9_]{0,63}$", RegexOptions.CultureInvariant);
     static readonly Regex ProjectPath = new(@"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,255}\.(slnx|sln|csproj)$", RegexOptions.CultureInvariant);
+    static readonly Regex TestFilterName = new("^[A-Za-z0-9_.]+$", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// T-FIE-24: the only filter values a policy may allow. The name part of every form is
+    /// <c>[A-Za-z0-9_.]+</c>; anything outside these four forms is refused.
+    /// </summary>
+    public const string TestFilterForms =
+        "Category!=Name, Category=Name, FullyQualifiedName~Name and FullyQualifiedName=Ns.Class.Method";
+
+    static readonly string[] TestFilterPrefixes =
+        ["Category!=", "Category=", "FullyQualifiedName~", "FullyQualifiedName="];
+
+    /// <summary>True when <paramref name="argument"/> is the filter option, either as a separate argument or joined with '='.</summary>
+    public static bool IsTestFilterArgument(string argument) =>
+        argument == "--filter" || argument.StartsWith("--filter=", StringComparison.Ordinal);
+
+    /// <summary>
+    /// T-FIE-24: true when <paramref name="step"/> is a <see cref="ProcessCapability.Name"/> step whose verb
+    /// is <c>test</c> and whose arguments include a filter option. Such a step needs a policy that opts in.
+    /// </summary>
+    public static bool IsFilteredTestStep(Step? step)
+    {
+        if (step?.Capability != ProcessCapability.Name || step.Arguments.ValueKind != JsonValueKind.Object) return false;
+        if (!step.Arguments.TryGetProperty("argv", out var argv) || argv.ValueKind != JsonValueKind.Array || argv.GetArrayLength() == 0) return false;
+        if (argv[0].ValueKind != JsonValueKind.String || argv[0].GetString() != "test") return false;
+        return argv.EnumerateArray().Any(item => item.ValueKind == JsonValueKind.String && IsTestFilterArgument(item.GetString()!));
+    }
+
+    /// <summary>True when <paramref name="value"/> is one of the four allowed test-filter forms.</summary>
+    public static bool IsAllowedTestFilterValue(string value)
+    {
+        foreach (var prefix in TestFilterPrefixes)
+            if (value.StartsWith(prefix, StringComparison.Ordinal))
+                return TestFilterName.IsMatch(value[prefix.Length..]);
+        return false;
+    }
+
+    /// <summary>
+    /// T-FIE-24: checks the exact shape of a filtered <c>dotnet test</c> invocation: the verb, the project,
+    /// exactly one <c>--filter</c> and its value, and nothing else. Returns null when it is acceptable,
+    /// otherwise a plain reason naming the offending argument or value and the four allowed forms.
+    /// </summary>
+    public static string? TestFilterViolation(IReadOnlyList<string> argv)
+    {
+        ArgumentNullException.ThrowIfNull(argv);
+        if (argv.Count == 0 || argv[0] != "test")
+            return "a test filter is allowed only for 'dotnet test'.";
+        var joined = argv.FirstOrDefault(a => a.StartsWith("--filter=", StringComparison.Ordinal));
+        if (joined is not null)
+            return $"the joined form '{joined}' is not allowed; write '--filter' and its value as two arguments.";
+        var filterIndexes = new List<int>();
+        for (var i = 0; i < argv.Count; i++)
+            if (argv[i] == "--filter") filterIndexes.Add(i);
+        if (filterIndexes.Count == 0)
+            return $"a test step must have exactly one --filter argument; allowed filter forms are {TestFilterForms}.";
+        if (filterIndexes.Count > 1)
+            return $"a test step must have exactly one --filter argument, but it has {filterIndexes.Count}; allowed filter forms are {TestFilterForms}.";
+        var index = filterIndexes[0];
+        if (index + 1 >= argv.Count)
+            return "the --filter argument is missing its value.";
+        var value = argv[index + 1];
+        if (value.StartsWith("-", StringComparison.Ordinal))
+            return $"the filter value '{value}' is not allowed: a filter value may not start with '-'.";
+        if (!IsAllowedTestFilterValue(value))
+            return $"the filter value '{value}' is not allowed; allowed filter forms are {TestFilterForms}.";
+        for (var i = 0; i < argv.Count; i++)
+        {
+            if (i is 0 or 1 || i == index || i == index + 1) continue;
+            return $"the test filter step may not add other arguments; '{argv[i]}' is not allowed.";
+        }
+        if (index != 2 || argv.Count != 4)
+            return $"the test filter step must be exactly 'dotnet test <project> --filter <value>'; allowed filter forms are {TestFilterForms}.";
+        return null;
+    }
 
     /// <summary>Returns the accepted invocation, or throws <see cref="ArgumentException"/> naming the first violation.</summary>
     public static ProcessInvocation Check(JsonElement input, string workingDirectory)
@@ -82,6 +156,13 @@ public static class ProcessPolicy
         if (!Verbs.Contains(argv[0])) throw new ArgumentException($"Verb '{argv[0]}' is not allowed; allowed: {string.Join(", ", Verbs)}.");
         var project = CheckProject(root, argv[1]);
         if (!project.Allowed) throw new ArgumentException(project.Error);
+        // T-FIE-24: a filtered test step has exactly the shape "test <project> --filter <value>";
+        // no other argument may accompany it. A policy decides whether this shape may run.
+        if (argv[0] == "test" && argv.Any(IsTestFilterArgument))
+        {
+            if (TestFilterViolation(argv) is { } filterError) throw new ArgumentException(filterError);
+            return new ProcessInvocation(command, argv.ToArray(), root);
+        }
         for (var i = 2; i < argv.Count; i++)
         {
             var arg = argv[i];

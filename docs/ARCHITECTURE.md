@@ -32,6 +32,31 @@ Processes are started through the internal `WorkerProcessTree`, which `ProcessWo
 
 When a `Fieri.Process.Run` step fails, `FailureOutput.Parse` (in `src/Fieri.Core/FailureEvidence.cs`) reads the tool's captured output. For `dotnet test` it lists every failing test's full name with the file and line of its assertion frame; for `dotnet build` it takes the first compiler error's file, line, column, code and message. The result is written as the step's `failureDetail` (documented in `docs/evidence-schema.json` under `$defs/failureDetail`). It is additive: the step's `error` text and other fields are unchanged, and when the output names no test or compiler error the field is absent and `error` remains the explanation. The parser only reads text; it runs nothing.
 
+### Process test filter (T-FIE-24)
+
+A `fieri run --policy` file may opt in to one filtered `dotnet test` step. Two optional booleans, both false by default, control it:
+
+```json
+{
+  "allowedCapabilities": ["Fieri.Process.Run"],
+  "writeRoots": ["."],
+  "network": false,
+  "trustedRepository": true,
+  "allowTestFilter": true
+}
+```
+
+The policy must set `allowTestFilter` to true **and** declare `trustedRepository` true. A policy that allows the filter but does not declare the repository trusted refuses the step with a reason saying the repository must be declared trusted. A policy without `allowTestFilter` refuses any test filter, and a run without any `--policy` refuses one too: the allowance is opt-in. With the allowance, a `dotnet test` step must be exactly `dotnet test <project> --filter <value>`: exactly one `--filter`, no other arguments (`--logger`, `--configuration`, `--settings`, `--no-build`, `--blame`, a bare `--` or a second positional argument are all refused), and the value must be one of four forms:
+
+- `Category!=Name`
+- `Category=Name`
+- `FullyQualifiedName~Name`
+- `FullyQualifiedName=Ns.Class.Method`
+
+`Name` matches `[A-Za-z0-9_.]+`. Values outside those forms — for example `Category!=Live&Category=Unit`, `Name~Foo`, `Category=Live|Category=Unit`, an empty `Category=`, `FullyQualifiedName~Fieri Tests` or `FullyQualifiedName~A;B` — are refused before the process runner is invoked, and the reason names the step, the offending value and the four forms. The joined `--filter=value` form, a filter value starting with `-`, no filter, and more than one filter are refused too. `examples/test-filter.json` and `examples/test-filter-policy.json` show an authorized plan.
+
+This is an allow-list check in the trusted host, not an OS boundary. It does not relax R-SEC1: the step still runs only the repository's own reviewed tests, in a project that must resolve inside the working directory. It does not make untrusted or external code safe to run, and it adds no sandbox, no resource limit and no new isolation. Arbitrary code still runs only under independently verified OS-enforced isolation, which does not exist here.
+
 ## Trust model
 
 The trusted host may execute only registered capabilities that are explicitly allowed for a plan. The executor validates the complete plan before invoking the first capability, so a later denied step cannot follow an earlier side effect. Capability metadata is descriptive and does not grant permission.

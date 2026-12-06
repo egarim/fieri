@@ -1,0 +1,12 @@
+{
+  "steps": [
+    {
+      "id": "unit-tests",
+      "capability": "Fieri.Process.Run",
+      "arguments": {
+        "command": "dotnet",
+        "argv": ["test", "Fieri.slnx", "--filter", "Category=Unit"]
+      }
+    }
+  ]
+}

@@ -338,6 +338,82 @@ public sealed class CodeApplyTests : IDisposable
         Assert.False(File.Exists(Path.Combine(repo, "added.txt")));
     }
 
+    [Fact]
+    public void Rollback_restores_only_the_patch_paths_and_keeps_concurrent_work()
+    {
+        // A smudge filter on hello.txt runs while the patch is written and creates an unrelated untracked file and
+        // edits an unrelated tracked file, standing in for a concurrent edit during the write window. The commit then
+        // fails (no identity); the rollback must undo the patch but leave that other work alone.
+        File.WriteAllText(Path.Combine(repo, ".gitattributes"), "hello.txt filter=probe\n");
+        Git("add", ".gitattributes");
+        Git("commit", "-q", "-m", "attributes");
+        Git("config", "filter.probe.clean", "cat");
+        Git("config", "filter.probe.smudge", "sh -c \"echo concurrent > concurrent.txt; echo edited > real/inside.txt; cat\"");
+        Git("config", "user.useConfigOnly", "true");
+        Git("config", "user.name", "");
+        Git("config", "user.email", "");
+        var main = MainCommit();
+
+        var result = Apply(GoodPatch, "agent/change-concurrent");
+        Assert.False(result.Applied);
+        Assert.Equal(CodeApplyCodes.CommitFailed, result.Code);
+        Assert.DoesNotContain("INCOMPLETELY", result.Message);
+        Assert.Equal("refs/heads/main", Git("symbolic-ref", "HEAD").Trim());
+        Assert.Equal(main, MainCommit());
+        Assert.DoesNotContain(Branches(), b => b.StartsWith("refs/heads/agent/change-", StringComparison.Ordinal));
+        Assert.Equal(Original, File.ReadAllText(Path.Combine(repo, "hello.txt")));
+        Assert.False(File.Exists(Path.Combine(repo, "added.txt")));
+        // The concurrent work outside the patch's paths survives the rollback.
+        Assert.Equal("concurrent\n", File.ReadAllText(Path.Combine(repo, "concurrent.txt")));
+        Assert.Equal("edited\n", File.ReadAllText(Path.Combine(repo, "real", "inside.txt")));
+        Assert.Equal(" M real/inside.txt\n?? concurrent.txt\n", Git("status", "--porcelain=v1", "--untracked-files=all"));
+    }
+
+    [Fact]
+    public void Rollback_removes_directories_the_patch_created()
+    {
+        Git("config", "user.useConfigOnly", "true");
+        Git("config", "user.name", "");
+        Git("config", "user.email", "");
+        var before = Take();
+        var result = Apply(NewFilePatch("deep/nested/new.txt"), "agent/change-dirs");
+        Assert.False(result.Applied);
+        Assert.Equal(CodeApplyCodes.CommitFailed, result.Code);
+        Assert.DoesNotContain("INCOMPLETELY", result.Message);
+        Assert.False(Directory.Exists(Path.Combine(repo, "deep")));
+        Assert.Equal(before, Take());
+    }
+
+    [Fact]
+    public void Start_folder_below_the_repository_top_level_is_refused()
+    {
+        // The policy grants the start folder; writing the enclosing repository would go outside that grant.
+        var before = Take();
+        var result = CodeApply.Apply(Path.Combine(repo, "real"), new CodeApplyRequest(GoodPatch, "", "Apply approved change", false));
+        Assert.False(result.Applied);
+        Assert.Equal(CodeApplyCodes.NotRepositoryRoot, result.Code);
+        Assert.Null(result.Commit);
+        Assert.Equal(before, Take());
+    }
+
+    [Fact]
+    public async Task Executor_refuses_apply_from_a_subfolder_granted_by_the_policy()
+    {
+        var sub = Path.Combine(repo, "real");
+        var registry = new CapabilityRegistry();
+        CodeApplyCapability.Register(registry, sub);
+        var policy = RunPolicy.Parse(PolicyJson([CodeApplyCapability.Name], sub), sub);
+        var plan = PlanCodec.Parse(ApplyPlan().Replace(JsonEncodedText.Encode(repo).ToString(), JsonEncodedText.Encode(sub).ToString()));
+        Assert.Null(CodeApplyCapability.PolicyRefusal(plan, sub, policy));
+        var before = Take();
+        var evidence = await new PlanExecutor(registry).ExecuteAsync(plan, null, null, policy);
+        Assert.NotEqual(ExecutionStatus.Completed, evidence.Status);
+        if (evidence.Steps.Count > 0)
+            Assert.Contains("[not-repository-root]", Assert.Single(evidence.Steps).Error);
+        Assert.DoesNotContain(Branches(), b => b.StartsWith("refs/heads/agent/change-", StringComparison.Ordinal));
+        Assert.Equal(before, Take());
+    }
+
     // ---- Policy and registration ----
 
     const string ApplyPlanTemplate = """

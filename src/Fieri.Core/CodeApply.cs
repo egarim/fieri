@@ -10,7 +10,9 @@ namespace Fieri.Core;
 // fetches or touches a remote, never moves main or any other existing branch, and never approves, generates
 // or scores a patch (R-NOREG1): approval happens before the plan is run, outside this capability.
 // Every check runs before anything is written; a refusal changes nothing, and a failure after the first write
-// (branch, apply or commit) is rolled back so HEAD, the branch list, the index and the working tree are as before.
+// (branch, apply or commit) is rolled back so HEAD, the branch list, and the index and work tree of the patch's paths
+// are as before; nothing outside the patch's paths is reset. The start folder must be the repository top level, so the
+// folder the policy grants and the folder written are the same.
 // Git runs as a separate process with an argument list (no shell). This is not a security boundary (R-SEC1).
 
 /// <summary>The outcome of one <see cref="CodeApply.Apply"/> call. <see cref="Pushed"/> is always false.</summary>
@@ -34,6 +36,7 @@ public static class CodeApplyCodes
     public const string InvalidPatch = "invalid-patch";
     public const string InvalidMessage = "invalid-message";
     public const string NotARepository = "not-a-repository";
+    public const string NotRepositoryRoot = "not-repository-root";
     public const string DetachedHead = "detached-head";
     public const string PathParent = "path-parent";
     public const string PathAbsolute = "path-absolute";
@@ -93,6 +96,12 @@ public static class CodeApply
         var top = git.Run(cancellationToken, "rev-parse", "--show-toplevel");
         if (top.Exit != 0 || string.IsNullOrWhiteSpace(top.Out))
             return Refuse(CodeApplyCodes.NotARepository, $"'{repository}' is not inside a git work tree.", branch);
+        // The policy grants the Write effect for the start folder, so the start folder must be the repository's top
+        // level: otherwise the branch, the commit and the patch paths would land in an ancestor the policy did not grant.
+        var prefix = git.Run(cancellationToken, "rev-parse", "--show-prefix");
+        if (prefix.Exit != 0 || prefix.Out.Trim().Length > 0)
+            return Refuse(CodeApplyCodes.NotRepositoryRoot,
+                $"'{repository}' is not the top level of its git repository ('{top.Out.Trim()}'); Fieri.Code.Apply writes only a repository whose top level is the start folder.", branch);
         git.UseRoot(top.Out.Trim());
         var headRef = git.Run(cancellationToken, "symbolic-ref", "-q", "HEAD");
         if (headRef.Exit != 0)
@@ -120,8 +129,11 @@ public static class CodeApply
         if (numstat.Exit != 0)
             return Refuse(CodeApplyCodes.InvalidPatch, $"git cannot read the patch: {FirstLine(numstat.Err)}", branch, baseCommit);
         foreach (var path in NumstatPaths(numstat.Out))
+        {
             if (PathRefusal(git.Root, path) is { } refusal)
                 return Refuse(refusal.Code, refusal.Message, branch, baseCommit);
+            if (!paths.Contains(path, StringComparer.Ordinal)) paths = [.. paths, path];
+        }
 
         // 4. A clean tree, and a patch whose context matches the base content.
         var status = git.Run(cancellationToken, "status", "--porcelain=v1", "--untracked-files=all");
@@ -137,6 +149,12 @@ public static class CodeApply
         // so no checkout hook could run either; every hook is disabled anyway through an empty hooks folder.
         // Once the first write starts it is not cancelled, so a rollback always follows a failure.
         cancellationToken.ThrowIfCancellationRequested();
+        // Directories the patch may create, so a rollback can remove them again (and only them) when left empty.
+        var missingDirs = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var path in paths)
+            for (var parent = Path.GetDirectoryName(Path.Combine(git.Root, path)); parent is not null &&
+                 parent.Length > git.Root.Length && !Directory.Exists(parent); parent = Path.GetDirectoryName(parent))
+                missingDirs.Add(parent);
         var write = CancellationToken.None;
         string? failure = null;
         if (git.Run(write, "branch", "--no-track", branch, baseCommit) is { Exit: not 0 } created)
@@ -156,25 +174,51 @@ public static class CodeApply
             failure = "the commit could not be verified as one new commit on the base commit.";
         }
 
-        var restored = Rollback(git, originalRef, baseCommit, branch);
+        var restored = Rollback(git, originalRef, baseCommit, branch, paths, missingDirs);
         return Refuse(CodeApplyCodes.CommitFailed,
             $"{failure} The apply was rolled back{(restored ? "" : " INCOMPLETELY; check the repository")}.", branch, baseCommit);
     }
 
-    // Puts HEAD back on the original branch, restores index and work tree to the base commit, deletes the new branch.
-    static bool Rollback(Git git, string originalRef, string baseCommit, string branch)
+    // Puts HEAD back on the original branch, restores only the paths the patch names to the base commit (index and
+    // work tree), removes files and directories the patch created, and deletes the new branch. Nothing outside the
+    // patch's paths is touched: there is no repository-wide reset, so concurrent work elsewhere in the tree survives.
+    static bool Rollback(Git git, string originalRef, string baseCommit, string branch,
+        IReadOnlyList<string> paths, IReadOnlySet<string> missingDirs)
     {
         var none = CancellationToken.None;
         git.Run(none, "symbolic-ref", "HEAD", originalRef);
-        // The tree was clean before the write, so a hard reset to the (unchanged) base commit restores it exactly.
-        if (git.Run(none, "status", "--porcelain=v1", "--untracked-files=all").Out.Length > 0)
-            git.Run(none, "reset", "--quiet", "--hard", baseCommit);
+        if (PathsStatus(git, paths).Length > 0)
+        {
+            foreach (var path in paths)
+            {
+                if (git.Run(none, "cat-file", "-e", $"{baseCommit}:{path}").Exit == 0)
+                    git.Run(none, "--literal-pathspecs", "checkout", "-q", baseCommit, "--", path);
+                else
+                {
+                    git.Run(none, "--literal-pathspecs", "rm", "-q", "--cached", "--ignore-unmatch", "--", path);
+                    var full = Path.Combine(git.Root, path);
+                    try { if (File.Exists(full) || new FileInfo(full).LinkTarget is not null) File.Delete(full); }
+                    catch (IOException) { } catch (UnauthorizedAccessException) { }
+                }
+            }
+        }
+        foreach (var directory in missingDirs.OrderByDescending(d => d.Length))
+            try { if (Directory.Exists(directory) && !Directory.EnumerateFileSystemEntries(directory).Any()) Directory.Delete(directory); }
+            catch (IOException) { } catch (UnauthorizedAccessException) { }
         if (git.Run(none, "show-ref", "--verify", "-q", "refs/heads/" + branch).Exit == 0)
             git.Run(none, "branch", "-D", "--", branch);
         return git.Run(none, "symbolic-ref", "-q", "HEAD").Out.Trim() == originalRef &&
                git.Run(none, "rev-parse", "--verify", "-q", originalRef).Out.Trim() == baseCommit &&
                git.Run(none, "show-ref", "--verify", "-q", "refs/heads/" + branch).Exit != 0 &&
-               git.Run(none, "status", "--porcelain=v1", "--untracked-files=all").Out.Length == 0;
+               PathsStatus(git, paths).Length == 0;
+    }
+
+    // `git status` limited to the patch's paths, taken literally (no pathspec magic or globs).
+    static string PathsStatus(Git git, IReadOnlyList<string> paths)
+    {
+        var result = git.Run(CancellationToken.None,
+            ["--literal-pathspecs", "status", "--porcelain=v1", "--untracked-files=all", "--", .. paths]);
+        return result.Exit == 0 ? result.Out : "status failed";
     }
 
     /// <summary>Null when <paramref name="branch"/> may be created, otherwise why not.</summary>

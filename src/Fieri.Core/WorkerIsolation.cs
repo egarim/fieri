@@ -130,17 +130,46 @@ public sealed class ExternalMxcLauncherLocator(Func<string, string?>? environmen
     {
         var configured = environment(LauncherVariable);
         if (!string.IsNullOrWhiteSpace(configured))
-            return File.Exists(configured) ? new ExternalMxcLauncher(Path.GetFullPath(configured)) : null;
+        {
+            string full;
+            try { full = Path.GetFullPath(configured); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return null;
+            }
+            return IsRunnableFile(full) ? new ExternalMxcLauncher(full) : null;
+        }
 
         foreach (var directory in (environment("PATH") ?? string.Empty).Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
+            // Only fully qualified PATH entries are trusted. A relative entry such as "." or "bin"
+            // resolves against the working directory, which can be an untrusted checkout, so a
+            // planted 'mxc' file there would otherwise be run with the worker policy.
+            if (!Path.IsPathFullyQualified(directory)) continue;
             foreach (var name in OperatingSystem.IsWindows() ? new[] { "mxc.exe" } : new[] { "mxc" })
             {
-                var candidate = Path.Combine(directory, name);
-                if (File.Exists(candidate)) return new ExternalMxcLauncher(candidate);
+                var candidate = Path.GetFullPath(Path.Combine(directory, name));
+                if (IsRunnableFile(candidate)) return new ExternalMxcLauncher(candidate);
             }
         }
         return null;
+    }
+
+    // File.Exists alone accepts a file that cannot run. On Windows there is no execute bit; on Unix
+    // the file must have at least one execute bit before the locator selects it.
+    static bool IsRunnableFile(string path)
+    {
+        if (!File.Exists(path)) return false;
+        if (OperatingSystem.IsWindows()) return true;
+        try
+        {
+            var mode = File.GetUnixFileMode(path);
+            return (mode & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
     }
 }
 

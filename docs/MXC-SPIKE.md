@@ -27,7 +27,9 @@ C# by any path, including this one (R-SEC1).
   `fieri worker-call`, selects the mode. Unset, empty or `default` keeps the unchanged default.
   Any other value is refused (exit code 2).
 - The launcher is found at runtime: the path in `FIERI_MXC_LAUNCHER`, else an executable named
-  `mxc` on `PATH`. There is no NuGet dependency, no network install and no bundled binary.
+  `mxc` on a fully qualified `PATH` entry. Relative `PATH` entries are ignored, so a planted `mxc`
+  in the working directory is never selected, and on Unix the chosen file must have an execute bit.
+  There is no NuGet dependency, no network install and no bundled binary.
 - `IsolatedWorkerStarter` (in `src/Fieri.Core/WorkerIsolation.cs`) builds the `WorkerPolicy` first,
   then looks for a launcher, then passes `MxcPolicy.ToJson(policy)` to it. A refusal at any step
   starts no process.

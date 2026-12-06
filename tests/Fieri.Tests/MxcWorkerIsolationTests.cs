@@ -218,4 +218,49 @@ public sealed class MxcWorkerIsolationTests
             Assert.Equal(workerRoot, ex.OffendingPath);
         }
     }
+
+    // Security: a relative PATH entry ("." or "bin") resolves against the working directory, which
+    // can be an untrusted checkout. A planted 'mxc' there must never be selected, and an absolute
+    // PATH entry whose 'mxc' file is not executable must not be selected either.
+    [Fact]
+    public void Locator_ignores_relative_and_non_executable_path_entries()
+    {
+        if (OperatingSystem.IsWindows()) return; // relative entries and Unix execute bits are the rule here
+
+        var relativeName = "fieri-t-fie-30-relative-" + Guid.NewGuid().ToString("N");
+        var relativeDirectory = Directory.CreateDirectory(Path.Combine(Environment.CurrentDirectory, relativeName)).FullName;
+        using var absolute = new TempDirectory();
+        try
+        {
+            // The relative directory really holds an executable 'mxc' once resolved against the
+            // working directory; the locator must still return null because the PATH entry is relative.
+            WriteExecutable(Path.Combine(relativeDirectory, "mxc"));
+            var relativeLocator = new ExternalMxcLauncherLocator(field => field switch
+            {
+                "PATH" => $".{Path.PathSeparator}{relativeName}",
+                _ => null,
+            });
+            Assert.Null(relativeLocator.Find());
+
+            // An absolute PATH entry is trusted only when its file is executable.
+            var notExecutable = Path.Combine(absolute.Path, "mxc");
+            File.WriteAllText(notExecutable, "#!/bin/sh\nexit 0\n");
+            var absoluteLocator = new ExternalMxcLauncherLocator(field => field switch
+            {
+                "PATH" => absolute.Path,
+                _ => null,
+            });
+            Assert.Null(absoluteLocator.Find());
+
+            File.SetUnixFileMode(notExecutable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Assert.NotNull(absoluteLocator.Find());
+        }
+        finally { Directory.Delete(relativeDirectory, recursive: true); }
+
+        static void WriteExecutable(string path)
+        {
+            File.WriteAllText(path, "#!/bin/sh\nexit 0\n");
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
 }

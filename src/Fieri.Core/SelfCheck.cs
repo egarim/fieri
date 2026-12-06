@@ -60,7 +60,9 @@ public static class ProcessPolicy
     static readonly HashSet<string> Verbosities = new(StringComparer.Ordinal) { "q", "quiet", "m", "minimal", "n", "normal" };
     static readonly Regex ConfigurationName = new("^[A-Za-z][A-Za-z0-9_]{0,63}$", RegexOptions.CultureInvariant);
     static readonly Regex ProjectPath = new(@"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,255}\.(slnx|sln|csproj)$", RegexOptions.CultureInvariant);
-    static readonly Regex TestFilterName = new("^[A-Za-z0-9_.]+$", RegexOptions.CultureInvariant);
+    // \z, not $: in .NET '$' also matches before a final newline, so "Category=Unit\n" would pass.
+    static readonly Regex TestFilterName = new(@"^[A-Za-z0-9_.]+\z", RegexOptions.CultureInvariant);
+    static readonly Regex TestFilterProject = new(@"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,255}\.(slnx|sln|csproj)\z", RegexOptions.CultureInvariant);
 
     /// <summary>
     /// T-FIE-24: the only filter values a policy may allow. The name part of every form is
@@ -107,6 +109,14 @@ public static class ProcessPolicy
         ArgumentNullException.ThrowIfNull(argv);
         if (argv.Count == 0 || argv[0] != "test")
             return "a test filter is allowed only for 'dotnet test'.";
+        // The project is validated here too, so the policy layer refuses an option in its place
+        // without relying on the later CheckProject call.
+        if (argv.Count < 2)
+            return "the test filter step must be exactly 'dotnet test <project> --filter <value>'; the project is missing.";
+        var project = argv[1];
+        if (project.StartsWith("-", StringComparison.Ordinal) || !TestFilterProject.IsMatch(project)
+            || project.Split('/').Any(part => part is "" or "." or ".."))
+            return $"the test filter step must be exactly 'dotnet test <project> --filter <value>'; '{project}' is not a relative .slnx, .sln or .csproj path.";
         var joined = argv.FirstOrDefault(a => a.StartsWith("--filter=", StringComparison.Ordinal));
         if (joined is not null)
             return $"the joined form '{joined}' is not allowed; write '--filter' and its value as two arguments.";

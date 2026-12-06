@@ -98,6 +98,8 @@ public sealed class TestFilterPolicyTests : IDisposable
         "Category=",
         "FullyQualifiedName~Fieri Tests",
         "FullyQualifiedName~A;B",
+        "Category=Unit\n",
+        "FullyQualifiedName~Fieri\n",
     };
 
     [Theory]
@@ -152,6 +154,33 @@ public sealed class TestFilterPolicyTests : IDisposable
         var result = await Run(Plan(argv), TrustedAllow);
         AssertRefused(result);
         Assert.Contains("'filter'", result.Err);
+    }
+
+    // AC4: the policy layer itself refuses an option (or anything that is not a project path) in the
+    // project position, without relying on the later ProcessPolicy.Check call.
+    [Theory]
+    [InlineData("--logger")]
+    [InlineData("-v")]
+    [InlineData("../Fieri.slnx")]
+    [InlineData("Fieri.slnx\n")]
+    public void RunPolicy_RefusesNonProjectInProjectPosition(string project)
+    {
+        var policy = new RunPolicy([ProcessCapability.Name], ["."], Network: false, TrustedRepository: true, AllowTestFilter: true);
+        var step = new Step("filter", ProcessCapability.Name, JsonSerializer.SerializeToElement(new
+        {
+            command = "dotnet",
+            argv = new[] { "test", project, "--filter", "Category=Unit" },
+        }));
+        var violation = policy.Violation(step, null, work.FullName);
+        Assert.NotNull(violation);
+        Assert.Contains("'filter'", violation);
+
+        var ok = new Step("filter", ProcessCapability.Name, JsonSerializer.SerializeToElement(new
+        {
+            command = "dotnet",
+            argv = new[] { "test", "Fieri.slnx", "--filter", "Category=Unit" },
+        }));
+        Assert.Null(policy.Violation(ok, null, work.FullName));
     }
 
     // AC5: allowing the filter is not enough; the policy must also declare the repository trusted.

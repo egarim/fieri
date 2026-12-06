@@ -104,11 +104,12 @@ goes to the `--out` path, or next to the input as `<name>.signed.json` when `--o
 write uses the same symlink-refusing sequence as run evidence. On any refusal the command exits `1`,
 prints the reason on stderr, and writes no output file.
 
-**What the signature asserts.** Exactly the checks above: the evidence matched the published schema,
-its plan hash matched the plan it names, every listed output hash matched, and the host's signing
-policy is recorded in the attestation. The signature asserts those checks and nothing run: it does
-**not** assert that the plan ran on this host, that the plan's effects were observed, or that the
-evidence is true beyond those checks.
+**What the signature asserts.** Exactly the three checks above and nothing else: the evidence
+matched the published schema, its plan hash matched the plan it names, and every listed output hash
+matched the file on disk. The signed bytes record `"attestation": "host-checked"` and
+`"signerRole": "checker"`; the sign command records and checks **no signing policy**. The signature
+asserts those checks and nothing run: it does **not** assert that the plan ran on this host, that
+the plan's effects were observed, or that the evidence is true beyond those checks.
 
 ## `fieri verify-evidence <signed-evidence.json>`
 
@@ -132,7 +133,10 @@ fieri: attestation: host-checked
 fieri: plan fingerprint OK
 ```
 
-Evidence with no `attestation` field (the legacy `run --sign` path) is reported as `host-run`. With
+Evidence with no `attestation` field (the legacy `run --sign` path) is reported as `host-run`. A
+present `attestation` must be a non-empty string equal to `host-run` or `host-checked`; any other
+value (a number, an empty string or `null`) is refused with a reason naming the malformed
+attestation, so bad evidence fails closed instead of being reported as `host-run`. With
 `--require host-run` the command refuses evidence whose attestation is `host-checked`, exits `1` and
 states why (`attestation required host-run: this evidence is host-checked; the host checked evidence
 made elsewhere and did not run the plan.`). This lets a caller who needs a run on this host reject a

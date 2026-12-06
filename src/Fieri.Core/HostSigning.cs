@@ -30,10 +30,24 @@ public static class Attestation
 /// Loads the published evidence schema and validates evidence against it. The validator implements
 /// the draft 2020-12 subset that <c>docs/evidence-schema.json</c> uses: type, const, required,
 /// properties, items and minItems. It is local so the project keeps no new dependency.
+/// It fails closed: a schema that uses any keyword outside that subset is refused rather than
+/// silently treated as an unconstrained part of the schema, because the signature would otherwise
+/// claim a schema check that was never made.
 /// </summary>
 public static class EvidenceSchema
 {
     public const string RelativePath = "docs/evidence-schema.json";
+
+    /// <summary>Keywords this validator understands: the enforced subset plus annotations and containers.</summary>
+    static readonly HashSet<string> SupportedKeywords = new(StringComparer.Ordinal)
+    {
+        // Annotations: documentation only, they constrain nothing.
+        "$schema", "$id", "title", "description",
+        // Constraints this validator enforces.
+        "type", "const", "required", "properties", "items", "minItems",
+        // A container of named sub-schemas. Nothing here references them, but they are schemas too.
+        "$defs",
+    };
 
     /// <summary>
     /// Finds the schema to check against: first under the working directory, then by walking up from
@@ -73,15 +87,64 @@ public static class EvidenceSchema
         {
             throw new HostSigningException($"the evidence schema '{schemaPath}' is not valid JSON: {ex.Message}");
         }
-        return Validate(schema, evidence);
+        ThrowIfUnsupported(schema, $"the evidence schema '{schemaPath}'");
+        var errors = new List<string>();
+        Walk(schema, evidence, "$", errors);
+        return errors;
     }
 
     /// <summary>Validates <paramref name="value"/> against an already parsed schema; returns every error.</summary>
     public static IReadOnlyList<string> Validate(JsonNode? schema, JsonNode? value)
     {
+        ThrowIfUnsupported(schema, "the evidence schema");
         var errors = new List<string>();
         Walk(schema, value, "$", errors);
         return errors;
+    }
+
+    /// <summary>
+    /// Refuses a schema whose shape this validator cannot enforce. The alternative -- ignoring the
+    /// unknown keyword -- would let signing write a signature over a schema check that was never
+    /// made, so an unknown keyword is a hard failure naming the keyword and where it appears.
+    /// </summary>
+    static void ThrowIfUnsupported(JsonNode? schema, string description)
+    {
+        var problems = new List<string>();
+        ScanSchema(schema, "$", problems);
+        if (problems.Count > 0)
+            throw new HostSigningException(
+                $"{description} uses an unsupported keyword: {problems[0]}; refusing to sign because the schema check would not cover it.");
+    }
+
+    static void ScanSchema(JsonNode? schema, string path, List<string> problems)
+    {
+        if (schema is not JsonObject rule)
+        {
+            problems.Add($"{path} is a {Kind(schema)}, not a JSON object");
+            return;
+        }
+        foreach (var (keyword, value) in rule)
+        {
+            if (!SupportedKeywords.Contains(keyword))
+            {
+                problems.Add($"'{keyword}' at {path}");
+                continue;
+            }
+            if (keyword is "properties" or "$defs")
+            {
+                if (value is not JsonObject subschemas)
+                {
+                    problems.Add($"{path}.{keyword} is not a JSON object of sub-schemas");
+                    continue;
+                }
+                foreach (var (name, subschema) in subschemas)
+                    ScanSchema(subschema, $"{path}.{keyword}.{name}", problems);
+            }
+            else if (keyword == "items")
+            {
+                ScanSchema(value, $"{path}.items", problems);
+            }
+        }
     }
 
     static void Walk(JsonNode? schema, JsonNode? value, string path, List<string> errors)

@@ -390,6 +390,67 @@ public sealed class SignCommandTests : IDisposable
         Assert.True(verify.Exit == 0, verify.Err);
     }
 
+    // Security: a present but malformed attestation must fail closed. It is a number, not a string,
+    // so it cannot be accepted and specifically must not fall back to "host-run" under --require.
+    [Fact]
+    public async Task RefusesMalformedAttestation()
+    {
+        WriteText(dir, "plan.json", EchoPlan);
+        WriteEvidence(dir, "unsigned.json", Evidence("plan.json", PlanHash(EchoPlan)));
+        var (keyPath, _) = WriteKey("checker.key");
+
+        var signed = await Cli(dir.FullName, "sign", "unsigned.json", "--key", keyPath, "--out", "signed.json");
+        Assert.True(signed.Exit == 0, signed.Err);
+
+        var evidence = JsonNode.Parse(File.ReadAllText(Path.Combine(dir.FullName, "signed.json")))!.AsObject();
+        evidence["attestation"] = 42;
+        using (var key = SigningKey.Load(keyPath))
+            EvidenceSigning.Sign(evidence, key);
+        WriteEvidence(dir, "malformed-attestation.json", evidence);
+
+        foreach (var args in new[]
+                 {
+                     new[] { "verify-evidence", "malformed-attestation.json" },
+                     new[] { "verify-evidence", "--require", "host-run", "malformed-attestation.json" },
+                 })
+        {
+            var result = await Cli(dir.FullName, args);
+            Assert.Equal(1, result.Exit);
+            Assert.Contains("attestation malformed", result.Err, StringComparison.Ordinal);
+            Assert.Contains("42", result.Err, StringComparison.Ordinal);
+            Assert.DoesNotContain("signature OK", result.Out + result.Err, StringComparison.Ordinal);
+        }
+    }
+
+    // Security: the schema validator must fail closed. A schema that uses a keyword outside the
+    // enforced subset cannot be checked here, so signing is refused instead of asserting the check.
+    [Fact]
+    public async Task RefusesSchemaWithUnsupportedKeyword()
+    {
+        WriteText(dir, "plan.json", EchoPlan);
+        WriteEvidence(dir, "unsigned.json", Evidence("plan.json", PlanHash(EchoPlan)));
+        var (keyPath, _) = WriteKey("checker.key");
+
+        Directory.CreateDirectory(Path.Combine(dir.FullName, "docs"));
+        WriteText(dir, "docs/evidence-schema.json", """
+            {
+              "type": "object",
+              "required": ["schemaVersion", "steps"],
+              "properties": {
+                "schemaVersion": { "type": "string", "const": "1.0" },
+                "steps": { "type": "array", "items": { "type": "object" }, "enum": [] }
+              }
+            }
+            """);
+
+        var result = await Cli(dir.FullName, "sign", "unsigned.json", "--key", keyPath, "--out", "out.json");
+
+        Assert.Equal(1, result.Exit);
+        Assert.Contains("unsupported keyword", result.Err, StringComparison.Ordinal);
+        Assert.Contains("enum", result.Err, StringComparison.Ordinal);
+        Assert.False(File.Exists(Path.Combine(dir.FullName, "out.json")));
+    }
+
     // AC7: the reviewer-facing document names the command, both attestation kinds, the checks the
     // signature asserts and the fact that nothing runs; the README lists the command.
     [Fact]

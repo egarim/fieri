@@ -378,9 +378,28 @@ public static class Program
         }
 
         // T-FIE-31: the attestation is part of the signed bytes, so it is read only after the
-        // signature verifies. Evidence with no attestation field is the legacy run path: host-run.
-        var attestation = StringField(evidence, "attestation");
-        if (string.IsNullOrWhiteSpace(attestation)) attestation = Attestation.HostRun;
+        // signature verifies. An absent field is the legacy run path: host-run. A present field must
+        // be exactly "host-run" or "host-checked"; a number, an empty string or null is refused
+        // instead of being treated as host-run, so malformed evidence fails closed.
+        string attestation;
+        if (!evidence.TryGetPropertyValue("attestation", out var attestationNode))
+        {
+            attestation = Attestation.HostRun;
+        }
+        else if (attestationNode is JsonValue attestationValue &&
+                 attestationValue.GetValueKind() == JsonValueKind.String &&
+                 attestationValue.GetValue<string>() is { } recordedAttestation &&
+                 (recordedAttestation == Attestation.HostRun || recordedAttestation == Attestation.HostChecked))
+        {
+            attestation = recordedAttestation;
+        }
+        else
+        {
+            var shown = attestationNode is null ? "null" : attestationNode.ToJsonString();
+            await stderr.WriteLineAsync(
+                $"fieri: attestation malformed: the signed evidence records {shown}; expected \"{Attestation.HostRun}\" or \"{Attestation.HostChecked}\".");
+            return 1;
+        }
         if (requiredAttestation is not null && attestation != requiredAttestation)
         {
             await stderr.WriteLineAsync(attestation == Attestation.HostChecked

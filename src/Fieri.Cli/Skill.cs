@@ -6,13 +6,18 @@ namespace Fieri.Cli;
 // T-FIE-18: "fieri skill add|approve|revoke|list" over the append-only skill store (a FileSkillStore,
 // or any SkillStore a caller passes in, such as a MemorySkillStore). Every command prints JSON on stdout. Approval needs the run's signed evidence and a fieri review of it signed by a
 // different key; the command never signs anything itself, so it cannot approve on its own behalf.
+// T-FIE-38: "approve" and "list" take --reviewers <keys.json>, the trust anchor (SkillStore.Reviewers) from the
+// command line, and "fieri skill reviewers <keys.json>" checks and prints such a file. A reviewers file that is
+// missing, unreadable or malformed refuses the command before the store is touched. Without --reviewers the
+// commands behave and print exactly as before.
 public static class SkillCommand
 {
     internal const string Usage =
         "Usage: fieri skill add <plan.json> [--store store.jsonl] | " +
-        "fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--store store.jsonl] | " +
+        "fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--reviewers keys.json] [--store store.jsonl] | " +
         "fieri skill revoke <fingerprint> [--reason text] [--store store.jsonl] | " +
-        "fieri skill list [--store store.jsonl]";
+        "fieri skill list [--reviewers keys.json] [--store store.jsonl] | " +
+        "fieri skill reviewers <keys.json>";
 
     static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
 
@@ -31,9 +36,10 @@ public static class SkillCommand
         string[]? allowed = verb switch
         {
             "add" => ["--store"],
-            "approve" => ["--evidence", "--review", "--store"],
+            "approve" => ["--evidence", "--review", "--reviewers", "--store"],
             "revoke" => ["--reason", "--store"],
-            "list" => ["--store"],
+            "list" => ["--reviewers", "--store"],
+            "reviewers" => [],
             _ => null,
         };
         if (allowed is null || !TryParse(args[2..], allowed, out var positional, out var options)) return await UsageAsync(stderr);
@@ -41,11 +47,31 @@ public static class SkillCommand
         if (positional.Count != (verb == "list" ? 0 : 1)) return await UsageAsync(stderr);
         if (store is not null && options.ContainsKey("--store")) return await UsageAsync(stderr);
 
+        if (verb == "reviewers") return await ReviewersAsync(Path.Combine(workingDirectory, positional[0]), stdout, stderr);
+
+        // T-FIE-38: the anchor is loaded before the store is opened, so a bad reviewers file writes nothing.
+        TrustedKeys? anchor = null;
+        string? anchorPath = null;
+        if (options.TryGetValue("--reviewers", out var reviewersPath))
+        {
+            anchorPath = Path.GetFullPath(Path.Combine(workingDirectory, reviewersPath));
+            try { anchor = TrustedKeys.Load(anchorPath); }
+            catch (TrustedKeysException ex)
+            {
+                await stderr.WriteLineAsync($"fieri: skill {verb}: reviewers refused: {ex.Message}");
+                return 1;
+            }
+        }
+
+        // A store passed in by the caller gets the anchor only for this command.
+        var previousAnchor = store?.Reviewers;
+        var callerStore = store;
         try
         {
             store ??= new FileSkillStore(options.TryGetValue("--store", out var storePath)
                 ? Path.Combine(workingDirectory, storePath)
                 : FileSkillStore.DefaultPath());
+            if (anchor is not null) store.Reviewers = anchor;
             switch (verb)
             {
                 case "add":
@@ -79,8 +105,21 @@ public static class SkillCommand
                 {
                     // Revoked skills are not listed (SkillStore.List).
                     var skills = new JsonArray();
-                    foreach (var entry in store.List()) skills.Add(EntryJson(entry));
-                    return await WriteAsync(stdout, new JsonObject { ["store"] = store.Location, ["skills"] = skills }, 0);
+                    foreach (var entry in store.List())
+                    {
+                        var json = EntryJson(entry);
+                        if (anchor is not null)
+                        {
+                            // T-FIE-38: an approval that no longer satisfies the reviewers file does not count.
+                            var refusal = store.AnchorRefusal(entry);
+                            json["reusable"] = entry.Approved && refusal is null;
+                            json["anchorRefusal"] = refusal;
+                        }
+                        skills.Add(json);
+                    }
+                    var listing = new JsonObject { ["store"] = store.Location, ["skills"] = skills };
+                    if (anchorPath is not null) listing["reviewers"] = anchorPath;
+                    return await WriteAsync(stdout, listing, 0);
                 }
             }
         }
@@ -94,6 +133,40 @@ public static class SkillCommand
             await stderr.WriteLineAsync($"fieri: skill {verb}: {ex.Message}");
             return 1;
         }
+        finally
+        {
+            if (callerStore is not null && anchor is not null) callerStore.Reviewers = previousAnchor;
+        }
+    }
+
+    // T-FIE-38: "fieri skill reviewers <keys.json>" loads the file with the same checks approve and list apply
+    // and prints every key with its roles; "reviewer" is true for a key that may approve a skill.
+    static async Task<int> ReviewersAsync(string path, TextWriter stdout, TextWriter stderr)
+    {
+        var fullPath = Path.GetFullPath(path);
+        TrustedKeys keys;
+        try { keys = TrustedKeys.Load(fullPath); }
+        catch (TrustedKeysException ex)
+        {
+            await stderr.WriteLineAsync($"fieri: skill reviewers: reviewers refused: {ex.Message}");
+            return 1;
+        }
+        var listed = new JsonArray();
+        foreach (var key in keys.Keys)
+        {
+            var roles = new JsonArray();
+            if (key.HasRole(TrustedKeyRole.Runner)) roles.Add("runner");
+            if (key.HasRole(TrustedKeyRole.Reviewer)) roles.Add("reviewer");
+            listed.Add(new JsonObject
+            {
+                ["keyId"] = key.KeyId,
+                ["owner"] = key.Owner,
+                ["publicKey"] = Convert.ToBase64String(key.PublicKey),
+                ["roles"] = roles,
+                ["reviewer"] = key.HasRole(TrustedKeyRole.Reviewer),
+            });
+        }
+        return await WriteAsync(stdout, new JsonObject { ["reviewers"] = fullPath, ["keys"] = listed }, 0);
     }
 
     // "reusable" is true only for an approved, unrevoked entry; reuse still needs the replay check

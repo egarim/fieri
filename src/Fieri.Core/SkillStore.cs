@@ -11,6 +11,9 @@ namespace Fieri.Core;
 // signed the run's evidence (R-NOREG1: no improvement approves itself). Every approval is verified again
 // each time the store is read, so an approval line written by hand without valid signatures makes the
 // store refuse to load. FileSkillStore keeps the lines in a file; MemorySkillStore keeps them in memory.
+// T-FIE-37: an optional trust anchor (SkillStore.Reviewers). When it is set, the run key must be listed
+// there, the approving key must be listed with the Reviewer role and belong to a different owner, and
+// matching and replay check the approval against the anchor again. Without an anchor nothing changes.
 
 /// <summary>Status of a skill store entry.</summary>
 public enum SkillStatus { Pending, Approved, Revoked }
@@ -65,6 +68,15 @@ public abstract class SkillStore
 
     protected SkillStore(TimeProvider? clock) => this.clock = clock ?? TimeProvider.System;
 
+    /// <summary>
+    /// T-FIE-37: the trust anchor for approvals. Null (the default) keeps the T-FIE-18 rules only. When set,
+    /// an approval is accepted only when the run key is listed here (any role), the approving key is listed
+    /// with <see cref="TrustedKeyRole.Reviewer"/>, and the two keys have different owners. <see cref="Matches"/>
+    /// and the replay check apply the same rule to an approved entry each time, so an approval whose reviewer
+    /// is later removed from the list (or loses the Reviewer role) is no longer reused.
+    /// </summary>
+    public TrustedKeys? Reviewers { get; set; }
+
     /// <summary>Where the records live: an absolute file path, or <c>memory</c>.</summary>
     public abstract string Location { get; }
 
@@ -109,11 +121,12 @@ public abstract class SkillStore
         ArgumentNullException.ThrowIfNull(review);
         fingerprint = Normalize(fingerprint);
         var record = ApprovalRecord(fingerprint, evidence, review);
+        var anchor = Reviewers;
         string? refused = null;
         Append([record], entries =>
         {
             refused = entries.TryGetValue(fingerprint, out var entry)
-                ? CheckPending(entry, evidence, review, record)
+                ? CheckPending(entry, evidence, review, record, anchor)
                 : $"skill '{fingerprint}' is not in the store.";
             return refused is null;
         });
@@ -141,6 +154,7 @@ public abstract class SkillStore
             return false;
         }
         var record = ApprovalRecord(fingerprint, evidence, review);
+        var anchor = Reviewers;
         string? refused = null;
         var addCandidate = false;
         try
@@ -149,12 +163,12 @@ public abstract class SkillStore
             {
                 if (entries.TryGetValue(fingerprint, out var existing))
                 {
-                    refused = CheckPending(existing, evidence, review, record);
+                    refused = CheckPending(existing, evidence, review, record, anchor);
                     return refused is null;
                 }
                 var pending = new Dictionary<string, SkillEntry>(StringComparer.Ordinal);
                 Apply(pending, candidate.ToJsonString(LineJson));
-                refused = CheckPending(pending[fingerprint], evidence, review, record);
+                refused = CheckPending(pending[fingerprint], evidence, review, record, anchor);
                 addCandidate = refused is null;
                 return refused is null;
             }, skipFirst: () => !addCandidate);
@@ -202,7 +216,8 @@ public abstract class SkillStore
 
     /// <summary>
     /// True when a new run of <paramref name="plan"/> is an approved skill: the plan's fingerprint equals
-    /// <paramref name="fingerprint"/> and that entry is Approved (not pending, not revoked). Fails closed.
+    /// <paramref name="fingerprint"/> and that entry is Approved (not pending, not revoked) and, when
+    /// <see cref="Reviewers"/> is set, its approval still satisfies that anchor. Fails closed.
     /// </summary>
     public bool Matches(string fingerprint, Plan plan)
     {
@@ -210,7 +225,7 @@ public abstract class SkillStore
         try
         {
             var entry = Find(fingerprint);
-            return entry is { Approved: true } && string.Equals(FingerprintOf(plan), entry.Fingerprint, StringComparison.Ordinal);
+            return entry is { Approved: true } && AnchorCheck(entry, Reviewers) is null && string.Equals(FingerprintOf(plan), entry.Fingerprint, StringComparison.Ordinal);
         }
         catch (Exception ex) when (IsStoreFailure(ex))
         {
@@ -224,6 +239,7 @@ public abstract class SkillStore
     /// <paramref name="policy"/> (capabilities, network and declared writes, relative writes resolved
     /// against <paramref name="writeBase"/>). Then <paramref name="skill"/> is the approved candidate and
     /// <paramref name="plan"/> its executable plan; otherwise both are null. Fails closed: any error is false.
+    /// When <see cref="Reviewers"/> is set, the approval's run and reviewer keys are checked against it again.
     /// </summary>
     public bool TryReplay(string fingerprint, RunPolicy policy, out SkillEntry? skill, out Plan? plan, string? writeBase = null) =>
         ReplayCheck(fingerprint, policy, writeBase, out skill, out plan) is null;
@@ -257,6 +273,7 @@ public abstract class SkillStore
             var entry = Find(fingerprint);
             if (entry is null) return "the fingerprint is not in the store.";
             if (!entry.Approved) return $"the skill is {entry.Status.ToString().ToLowerInvariant()}, not approved.";
+            if (AnchorCheck(entry, Reviewers) is { } untrusted) return $"replay refused: {untrusted}";
             var stored = PlanCodec.Parse(entry.Plan);
             if (!string.Equals(FingerprintOf(stored), entry.Fingerprint, StringComparison.Ordinal)) return "the stored plan does not match its fingerprint.";
             if (stored.Rights?.Network == true && !policy.Network) return "the plan asks for network access and the policy disables it.";
@@ -314,13 +331,15 @@ public abstract class SkillStore
     };
 
     // Null when the entry is Pending and the approval verifies; the keys are then written into record.
-    static string? CheckPending(SkillEntry entry, JsonObject evidence, JsonObject review, JsonObject record)
+    static string? CheckPending(SkillEntry entry, JsonObject evidence, JsonObject review, JsonObject record, TrustedKeys? anchor)
     {
         if (entry.Status != SkillStatus.Pending)
             return $"skill '{entry.Fingerprint}' is {entry.Status.ToString().ToLowerInvariant()}; only a pending candidate can be approved.";
         try
         {
             var (runKey, approvingKey) = CheckApproval(entry, evidence, review);
+            if (anchor is not null && CheckAnchor(anchor, Convert.FromBase64String(runKey), Convert.FromBase64String(approvingKey)) is { } untrusted)
+                return $"approval refused: {untrusted}";
             record["runKey"] = runKey;
             record["approvingKey"] = approvingKey;
             return null;
@@ -351,6 +370,41 @@ public abstract class SkillStore
         if (CryptographicOperations.FixedTimeEquals(runKey, approvingKey))
             throw new SkillStoreException("self-approval refused: the review is signed by the same key that signed the run.");
         return (Convert.ToBase64String(runKey), Convert.ToBase64String(approvingKey));
+    }
+
+    // ---- T-FIE-37: trust anchor ----
+
+    // Null when the approved entry's keys satisfy the anchor (or there is no anchor); otherwise the reason.
+    static string? AnchorCheck(SkillEntry entry, TrustedKeys? anchor)
+    {
+        if (anchor is null) return null;
+        byte[] runKey, approvingKey;
+        try
+        {
+            runKey = Convert.FromBase64String(entry.RunKey ?? "");
+            approvingKey = Convert.FromBase64String(entry.ApprovingKey ?? "");
+        }
+        catch (FormatException) { return "the approval does not record its keys."; }
+        return CheckAnchor(anchor, runKey, approvingKey);
+    }
+
+    // Null when the run key is listed, the approving key is listed with the Reviewer role, and the two are
+    // different keys with different owners; otherwise the reason.
+    static string? CheckAnchor(TrustedKeys anchor, byte[] runKey, byte[] approvingKey)
+    {
+        if (runKey.Length != Ed25519.PublicKeySize || approvingKey.Length != Ed25519.PublicKeySize)
+            return "the approval does not record its keys.";
+        var runner = anchor.Find(runKey);
+        if (runner is null) return "the run key is not in the trusted keys.";
+        var reviewer = anchor.Find(approvingKey);
+        if (reviewer is null) return "the review key is not a listed reviewer.";
+        if (!reviewer.HasRole(TrustedKeyRole.Reviewer))
+            return $"key '{reviewer.KeyId}' is not a reviewer (it holds only the {reviewer.Roles} role).";
+        if (CryptographicOperations.FixedTimeEquals(runKey, approvingKey))
+            return "the reviewer key is the same as the skill's owner key.";
+        if (string.Equals(runner.Owner.Trim(), reviewer.Owner.Trim(), StringComparison.OrdinalIgnoreCase))
+            return $"reviewer '{reviewer.KeyId}' has the same owner ('{reviewer.Owner}') as run key '{runner.KeyId}'.";
+        return null;
     }
 
     // Verifies a T-FIE-17 review file's own signature with the existing primitives: it must be a "review",

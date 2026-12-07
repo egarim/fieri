@@ -10,12 +10,33 @@ namespace Fieri.Core;
 /// <summary>Thrown when a trusted-keys file is missing, unreadable or malformed. The message is the plain reason.</summary>
 public sealed class TrustedKeysException(string message) : Exception(message);
 
-/// <summary>One registered computer: a key id, its 32-byte Ed25519 public key and the owner's name.</summary>
-public sealed record TrustedKey(string KeyId, byte[] PublicKey, string Owner);
+/// <summary>
+/// T-FIE-37: what a listed key may do. <see cref="Runner"/> signs run evidence; <see cref="Reviewer"/> may
+/// approve a skill when a <see cref="SkillStore.Reviewers"/> anchor is set. A key listed without roles is a
+/// Runner only.
+/// </summary>
+[Flags]
+public enum TrustedKeyRole
+{
+    None = 0,
+    Runner = 1,
+    Reviewer = 2,
+}
+
+/// <summary>
+/// One registered computer: a key id, its 32-byte Ed25519 public key, the owner's name and its roles
+/// (T-FIE-37; <see cref="TrustedKeyRole.Runner"/> when not given).
+/// </summary>
+public sealed record TrustedKey(string KeyId, byte[] PublicKey, string Owner, TrustedKeyRole Roles = TrustedKeyRole.Runner)
+{
+    /// <summary>True when this key holds every role in <paramref name="role"/> (None is never held).</summary>
+    public bool HasRole(TrustedKeyRole role) => role != TrustedKeyRole.None && (Roles & role) == role;
+}
 
 /// <summary>
 /// A trusted-keys file, either <c>{"keys":[...]}</c> or a bare array of entries
-/// <c>{"keyId":"alpha","publicKey":"&lt;base64 32 bytes&gt;","owner":"Name"}</c>.
+/// <c>{"keyId":"alpha","publicKey":"&lt;base64 32 bytes&gt;","owner":"Name"}</c>, with an optional
+/// <c>"roles":["runner","reviewer"]</c> (T-FIE-37; without it the key is a Runner only).
 /// Any problem refuses the whole file, so a partly valid list never accepts evidence.
 /// </summary>
 public sealed class TrustedKeys
@@ -30,6 +51,48 @@ public sealed class TrustedKeys
         foreach (var key in Keys)
             if (CryptographicOperations.FixedTimeEquals(key.PublicKey, publicKey)) return key;
         return null;
+    }
+
+    /// <summary>
+    /// T-FIE-37: builds a list from keys given in code, with the same checks as a file (at least one key,
+    /// a key id, an owner, a 32-byte public key, no repeated key id or public key, at least one role).
+    /// </summary>
+    public static TrustedKeys Create(IEnumerable<TrustedKey> keys)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        var list = new List<TrustedKey>();
+        foreach (var key in keys)
+        {
+            ArgumentNullException.ThrowIfNull(key);
+            Accept(list, key, "the trusted keys");
+        }
+        if (list.Count == 0) throw new TrustedKeysException("the trusted keys list no keys.");
+        return new TrustedKeys(list);
+    }
+
+    /// <summary>T-FIE-37: a copy of this list without the key whose id is <paramref name="keyId"/>.</summary>
+    public TrustedKeys Without(string keyId) => Create(Keys.Where(k => k.KeyId != keyId));
+
+    /// <summary>T-FIE-37: a copy of this list with <paramref name="key"/> added.</summary>
+    public TrustedKeys With(TrustedKey key) => Create([.. Keys, key]);
+
+    static void Accept(List<TrustedKey> keys, TrustedKey key, string source)
+    {
+        if (string.IsNullOrWhiteSpace(key.KeyId))
+            throw new TrustedKeysException($"{source}: a key has no \"keyId\".");
+        if (string.IsNullOrWhiteSpace(key.Owner))
+            throw new TrustedKeysException($"{source}: key '{key.KeyId}' has no \"owner\".");
+        if (key.PublicKey is null || key.PublicKey.Length != Ed25519.PublicKeySize)
+            throw new TrustedKeysException(
+                $"{source}: the public key of '{key.KeyId}' is not a base64 {Ed25519.PublicKeySize}-byte Ed25519 key.");
+        if ((key.Roles & (TrustedKeyRole.Runner | TrustedKeyRole.Reviewer)) == TrustedKeyRole.None ||
+            (key.Roles & ~(TrustedKeyRole.Runner | TrustedKeyRole.Reviewer)) != TrustedKeyRole.None)
+            throw new TrustedKeysException($"{source}: key '{key.KeyId}' has no valid role (runner, reviewer).");
+        if (keys.Any(k => k.KeyId == key.KeyId))
+            throw new TrustedKeysException($"{source}: key id '{key.KeyId}' is listed more than once.");
+        if (keys.FirstOrDefault(k => CryptographicOperations.FixedTimeEquals(k.PublicKey, key.PublicKey)) is { } same)
+            throw new TrustedKeysException($"{source}: '{key.KeyId}' and '{same.KeyId}' list the same public key.");
+        keys.Add(key with { PublicKey = (byte[])key.PublicKey.Clone() });
     }
 
     public static TrustedKeys Load(string path)
@@ -80,13 +143,34 @@ public sealed class TrustedKeys
             if (publicKey.Length != Ed25519.PublicKeySize)
                 throw new TrustedKeysException(
                     $"the trusted-keys file '{source}': the public key of '{keyId}' is not a base64 {Ed25519.PublicKeySize}-byte Ed25519 key.");
-            if (keys.Any(k => k.KeyId == keyId))
-                throw new TrustedKeysException($"the trusted-keys file '{source}': key id '{keyId}' is listed more than once.");
-            if (keys.FirstOrDefault(k => CryptographicOperations.FixedTimeEquals(k.PublicKey, publicKey)) is { } same)
-                throw new TrustedKeysException($"the trusted-keys file '{source}': '{keyId}' and '{same.KeyId}' list the same public key.");
-            keys.Add(new TrustedKey(keyId, publicKey, owner));
+            Accept(keys, new TrustedKey(keyId, publicKey, owner, Roles(entry, keyId, source)), $"the trusted-keys file '{source}'");
         }
         return new TrustedKeys(keys);
+    }
+
+    // T-FIE-37: the optional "roles" array; absent means Runner only. An empty or unknown role refuses the file.
+    static TrustedKeyRole Roles(JsonObject entry, string keyId, string source)
+    {
+        if (!entry.ContainsKey("roles")) return TrustedKeyRole.Runner;
+        if (entry["roles"] is not JsonArray roles || roles.Count == 0)
+            throw new TrustedKeysException($"the trusted-keys file '{source}': the \"roles\" of '{keyId}' must be a non-empty array.");
+        var result = TrustedKeyRole.None;
+        foreach (var role in roles)
+        {
+            string? name = null;
+            try
+            {
+                if (role is JsonValue value && value.GetValueKind() == JsonValueKind.String) name = value.GetValue<string>();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException) { }
+            result |= name?.Trim().ToLowerInvariant() switch
+            {
+                "runner" => TrustedKeyRole.Runner,
+                "reviewer" => TrustedKeyRole.Reviewer,
+                _ => throw new TrustedKeysException($"the trusted-keys file '{source}': '{keyId}' has an unknown role (use \"runner\" or \"reviewer\")."),
+            };
+        }
+        return result;
     }
 
     static string? Text(JsonObject entry, string name)

@@ -1,1 +1,1 @@
-<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Microsoft.CodeAnalysis.CSharp.Scripting" Version="4.14.0"/></ItemGroup></Project>
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Microsoft.CodeAnalysis.CSharp.Scripting" Version="4.14.0"/></ItemGroup><ItemGroup><!-- T-FIE-39: ScriptSkillRunner reuses the trust anchor, Ed25519 and the bwrap policy from Fieri.Core. --><ProjectReference Include="../Fieri.Core/Fieri.Core.csproj"/></ItemGroup></Project>

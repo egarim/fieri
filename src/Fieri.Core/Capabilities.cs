@@ -315,6 +315,9 @@ public sealed class PlanExecutor(CapabilityRegistry registry, WorkerProcessManag
             // T-FIE-24: the test filter is opt-in, so a run without any --policy refuses it too.
             if (policy is null && ProcessPolicy.IsFilteredTestStep(step))
                 return Done(ExecutionStatus.PolicyDenied, $"Refused: step '{step.Id}' ({step.Capability}) uses a test filter, which requires a --policy that declares the repository trusted and allows the test filter.");
+            // T-FIE-36: a package source needs network access, which only a --policy can grant.
+            if (policy is null && ProcessPolicy.IsPackageSourceStep(step, out _))
+                return Done(ExecutionStatus.PolicyDenied, $"Refused: step '{step.Id}' ({step.Capability}) names a package source, which needs network access; network access is granted only by a --policy with \"network\": true.");
             // T-FIE-29: npm, node and python3 run only in a repository a policy lists as trusted.
             if (policy is null && TestRunnerPolicy.IsRunnerStep(step))
                 return Done(ExecutionStatus.PolicyDenied, $"Refused: step '{step.Id}' ({step.Capability}) is refused: {TestRunnerPolicy.Evaluate(step.Arguments, WorkTree, (IReadOnlyList<string>?)null).Refusal}");

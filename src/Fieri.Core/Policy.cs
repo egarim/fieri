@@ -10,6 +10,8 @@ namespace Fieri.Core;
 /// T-FIE-24: <see cref="TrustedRepository"/> and <see cref="AllowTestFilter"/> are opt-in and both false
 /// by default. Only a policy that sets both may run a filtered <c>dotnet test</c> step, and then only
 /// with one of the four filter forms <see cref="ProcessPolicy.TestFilterForms"/> lists.
+/// T-FIE-36: a <c>dotnet restore &lt;target&gt; --source &lt;https url&gt;</c> step needs <see cref="Network"/> true
+/// (see docs/PROCESS-ALLOW-LIST.md).
 /// </summary>
 public sealed record RunPolicy(
     IReadOnlyList<string> AllowedCapabilities, IReadOnlyList<string> WriteRoots, bool Network,
@@ -153,6 +155,15 @@ public sealed record RunPolicy(
                 if (ProcessPolicy.TestFilterViolation(testArgv) is { } filterError)
                     return $"step '{step.Id}' ({step.Capability}) is refused: {filterError}";
             }
+        }
+        // T-FIE-36: a package source is accepted only as `restore <target> --source <https url>` (one to eight
+        // distinct URLs), and it reaches the network, so the policy must grant network access.
+        if (ProcessPolicy.IsPackageSourceStep(step, out var sourceArgv))
+        {
+            if (ProcessPolicy.RestoreSourceViolation(sourceArgv) is { } sourceError)
+                return $"step '{step.Id}' ({step.Capability}) is refused: {sourceError}";
+            if (!Network)
+                return $"step '{step.Id}' ({step.Capability}) restores from a package source, which needs network access, but network access is not granted by policy (--policy \"network\": false).";
         }
         if (!Network && (descriptor?.Effect == CapabilityEffect.Network || step.Effects?.Network == true))
             return $"step '{step.Id}' ({step.Capability}) requests network access, but network is disabled by policy (--policy \"network\": false).";

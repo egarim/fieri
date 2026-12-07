@@ -152,6 +152,105 @@ public static class ProcessPolicy
         return null;
     }
 
+    /// <summary>T-FIE-36: the only package-source option allowed, and only on <c>restore</c>, as two separate arguments.</summary>
+    public const string SourceOption = "--source";
+
+    /// <summary>T-FIE-36: the most <c>--source</c> pairs one restore may give.</summary>
+    public const int MaxRestoreSources = 8;
+
+    const int MaxSourceLength = 2048;
+
+    /// <summary>
+    /// T-FIE-36: true when <paramref name="argv"/> names a package source in any form (<c>--source</c>,
+    /// <c>--source=...</c>, <c>-s</c> or <c>-s...</c>), whatever the verb. Such a step needs network access.
+    /// </summary>
+    public static bool UsesPackageSource(IReadOnlyList<string> argv)
+    {
+        ArgumentNullException.ThrowIfNull(argv);
+        for (var i = 1; i < argv.Count; i++)
+        {
+            var arg = argv[i];
+            if (arg is null) continue;
+            if (arg.StartsWith(SourceOption, StringComparison.Ordinal) || arg.StartsWith("-s", StringComparison.Ordinal)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// T-FIE-36: checks the package sources of <paramref name="argv"/>. Returns null when every source is given as
+    /// <c>--source &lt;url&gt;</c> on <c>restore</c>, there are one to <see cref="MaxRestoreSources"/> of them, they are
+    /// distinct, and each is an https URL with a host and no user info, query or fragment. Otherwise a plain reason.
+    /// </summary>
+    public static string? RestoreSourceViolation(IReadOnlyList<string> argv)
+    {
+        ArgumentNullException.ThrowIfNull(argv);
+        if (argv.Count == 0 || argv[0] != "restore")
+            return $"'{SourceOption}' is allowed only on 'dotnet restore', not on any other verb.";
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 1; i < argv.Count; i++)
+        {
+            var arg = argv[i];
+            if (arg.StartsWith(SourceOption + "=", StringComparison.Ordinal))
+                return $"the joined form '{SourceOption}=<url>' is not allowed; write '{SourceOption}' and its URL as two arguments.";
+            if (arg.StartsWith("-s", StringComparison.Ordinal))
+                return $"the short option '-s' is not allowed; the only package-source form is '{SourceOption} <https url>'.";
+            if (arg.StartsWith(SourceOption, StringComparison.Ordinal) && arg != SourceOption)
+                return $"an option that starts with '{SourceOption}' is not allowed unless it is exactly '{SourceOption}'.";
+            if (arg != SourceOption) continue;
+            if (i + 1 >= argv.Count) return $"the '{SourceOption}' argument is missing its URL.";
+            var value = argv[++i];
+            if (SourceUrlViolation(value) is { } urlError) return urlError;
+            if (!seen.Add(new Uri(value, UriKind.Absolute).AbsoluteUri))
+                return $"a source is given more than once; each source must be distinct.";
+            if (seen.Count > MaxRestoreSources)
+                return $"a restore may give at most {MaxRestoreSources} sources.";
+        }
+        if (seen.Count == 0) return $"a restore with a package source must give at least one '{SourceOption} <https url>'.";
+        return null;
+    }
+
+    /// <summary>T-FIE-36: null when <paramref name="value"/> is an https URL with a host and no user info, query or fragment.</summary>
+    public static string? SourceUrlViolation(string value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        if (value.Length == 0 || value.Length > MaxSourceLength || value.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
+            return $"the source is not allowed: it must be a single https URL of at most {MaxSourceLength} characters.";
+        if (!value.StartsWith("https://", StringComparison.Ordinal))
+            return $"the source is not allowed: only https:// sources are accepted.";
+        if (value.Contains('?')) return $"the source is not allowed: a source may not have a query.";
+        if (value.Contains('#')) return $"the source is not allowed: a source may not have a fragment.";
+        if (value.Contains('@')) return $"the source is not allowed: a source may not have user info.";
+        if (value.Contains('\\')) return $"the source is not allowed: a source may not contain '\\'.";
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || string.IsNullOrEmpty(uri.Host))
+            return $"the source is not allowed: it must be an https URL with a host.";
+        if (!string.IsNullOrEmpty(uri.UserInfo)) return $"the source is not allowed: a source may not have user info.";
+        if (uri.Query.Length > 0) return $"the source is not allowed: a source may not have a query.";
+        if (uri.Fragment.Length > 0) return $"the source is not allowed: a source may not have a fragment.";
+        return null;
+    }
+
+    /// <summary>
+    /// T-FIE-36: true when <paramref name="step"/> is a <see cref="ProcessCapability.Name"/> step whose argv names a
+    /// package source in any form (see <see cref="UsesPackageSource"/>). Such a step needs network access.
+    /// </summary>
+    public static bool IsPackageSourceStep(Step? step, out IReadOnlyList<string> argv)
+    {
+        argv = [];
+        if (step?.Capability != ProcessCapability.Name || step.Arguments.ValueKind != JsonValueKind.Object) return false;
+        // npm, node and python3 requests are decided by TestRunnerPolicy, not by the dotnet allow-list.
+        if (TestRunnerPolicy.IsRunnerStep(step.Arguments)) return false;
+        if (!step.Arguments.TryGetProperty("argv", out var value) || value.ValueKind != JsonValueKind.Array) return false;
+        var items = new List<string>();
+        foreach (var item in value.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String) return false;
+            items.Add(item.GetString()!);
+        }
+        if (!UsesPackageSource(items)) return false;
+        argv = items;
+        return true;
+    }
+
     /// <summary>Returns the accepted invocation, or throws <see cref="ArgumentException"/> naming the first violation.</summary>
     public static ProcessInvocation Check(JsonElement input, string workingDirectory)
     {
@@ -180,10 +279,13 @@ public static class ProcessPolicy
             if (TestFilterViolation(argv) is { } filterError) throw new ArgumentException(filterError);
             return new ProcessInvocation(command, argv.ToArray(), root);
         }
+        // T-FIE-36: `restore <target> --source <https url>` is checked on its own; the other options stay as before.
+        if (UsesPackageSource(argv) && RestoreSourceViolation(argv) is { } sourceError) throw new ArgumentException(sourceError);
         for (var i = 2; i < argv.Count; i++)
         {
             var arg = argv[i];
             if (Flags.Contains(arg)) continue;
+            if (argv[0] == "restore" && arg == SourceOption) { i++; continue; }
             if (ConfigurationOptions.Contains(arg) && i + 1 < argv.Count && ConfigurationName.IsMatch(argv[i + 1])) { i++; continue; }
             if (VerbosityOptions.Contains(arg) && i + 1 < argv.Count && Verbosities.Contains(argv[i + 1])) { i++; continue; }
             throw new ArgumentException($"Argument '{arg}' is not allowed.");

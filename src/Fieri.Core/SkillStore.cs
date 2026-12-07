@@ -374,6 +374,18 @@ public abstract class SkillStore
 
     // ---- T-FIE-37: trust anchor ----
 
+    /// <summary>
+    /// T-FIE-38: why the approval of <paramref name="entry"/> does not satisfy <see cref="Reviewers"/>, or null
+    /// when it does. Null also when no anchor is set, or when the entry is not Approved (there is no approval to
+    /// refuse; it is not reusable anyway). An approval whose reviewer has been delisted, lost the Reviewer role or
+    /// shares the run key's owner returns the reason, so it no longer counts.
+    /// </summary>
+    public string? AnchorRefusal(SkillEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        return entry.Approved ? AnchorCheck(entry, Reviewers) : null;
+    }
+
     // Null when the approved entry's keys satisfy the anchor (or there is no anchor); otherwise the reason.
     static string? AnchorCheck(SkillEntry entry, TrustedKeys? anchor)
     {

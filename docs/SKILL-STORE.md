@@ -17,10 +17,14 @@ existing signing primitives (`EvidenceSigning`, `Ed25519`, `CanonicalJson`); the
 
 ```sh
 fieri skill add <plan.json> [--store store.jsonl]
-fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--store store.jsonl]
+fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--reviewers keys.json] [--store store.jsonl]
 fieri skill revoke <fingerprint> [--reason <text>] [--store store.jsonl]
-fieri skill list [--store store.jsonl]
+fieri skill list [--reviewers keys.json] [--store store.jsonl]
+fieri skill reviewers <keys.json>
 ```
+
+`--reviewers` and `skill reviewers` are the trust anchor from the command line (T-FIE-38); see
+[the trust anchor on the command line](#the-trust-anchor-on-the-command-line-t-fie-38) below.
 
 Without `--store`, the store is `$FIERI_SKILL_STORE` if that variable is set. Otherwise it is
 `fieri/skills.jsonl` in the user's local application data directory (`~/.local/share` on Linux).
@@ -136,7 +140,38 @@ again. Approvals made before an anchor was set are judged by the same rule once 
 
 **No anchor (the default).** `Reviewers` is null unless set. Approval, matching and replay then behave
 exactly as described above (two different keys, `self-approval refused`), and the record format is
-unchanged. The `fieri skill` commands do not set an anchor.
+unchanged. The `fieri skill` commands set an anchor only when given `--reviewers` (below).
+
+## The trust anchor on the command line (T-FIE-38)
+
+`--reviewers <keys.json>` on `skill approve` and `skill list` loads a trusted-keys file with roles (the
+format above) and sets it as `SkillStore.Reviewers` for that one command. The path is relative to the
+current folder. The file is loaded **before** the store is opened: a missing, unreadable or malformed
+file (not JSON, no keys, a bad key, an empty or unknown role, a repeated key id or public key) makes the
+command print `reviewers refused: ...` on stderr and exit 1, and nothing is written. A store that did
+not exist is not created.
+
+- `skill approve ... --reviewers keys.json` applies every anchor rule above. An approval whose run key
+  is not listed, whose review key is not listed or is listed only as a runner, or whose two keys share an
+  owner is refused like any other approval: `approval refused: ...` on stderr, `{"fingerprint",
+  "approved": false, "error"}` on stdout, exit 1, no record written, the entry still pending. When the
+  approving key is a listed reviewer of a different owner, the approval is recorded as without an anchor.
+  The anchor itself is not written into the store.
+- `skill list --reviewers keys.json` checks every approved entry against the file as it is **now**
+  (`SkillStore.AnchorRefusal`). Each entry gains `anchorRefusal` (null, or the reason the approval no
+  longer counts) and its `reusable` is true only for an approved entry whose `anchorRefusal` is null. So
+  after a reviewer is removed from the file, or loses the Reviewer role, an approval that reviewer gave
+  is still listed as `approved: true` (the records are unchanged) but with `reusable: false`. The listing
+  also names the file as `reviewers` (its full path).
+- `skill reviewers <keys.json>` loads the file with the same checks and prints `{"reviewers": <full
+  path>, "keys": [{"keyId", "owner", "publicKey", "roles", "reviewer"}]}`, where `reviewer` is true for a
+  key that may approve. It never opens a store. A bad file exits 1 as above.
+- **Without `--reviewers`** nothing changes: `approve` follows the two-different-keys rule only, and
+  `list` prints exactly what it printed before (no `anchorRefusal` or `reviewers` fields; `reusable`
+  equals `approved`). `revoke` and `add` do not take `--reviewers`.
+
+`SkillStore.AnchorRefusal(entry)` is the library form of the list check: null when no anchor is set or
+the entry is not approved, otherwise the same reason `Matches` and the replay check would refuse with.
 
 ## What this is not
 

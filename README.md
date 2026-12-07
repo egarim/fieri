@@ -91,14 +91,14 @@ What works today:
 - `Fieri.Code.Apply` (Write effect, T-FIE-34) applies an already-approved patch on a new local `agent/change-*` branch with one local commit, git hooks off. It never pushes, fetches or touches a remote or `main`, and it does not approve, generate or score patches. It runs only when the `--policy` lists it and has a write root containing the repository (see below).
 - An optional MCP stdio server (`src/Fieri.Mcp`) exposes `analyze`, `validate_plan` and `run_plan` over JSON-RPC 2.0, limited by the `--policy` given at startup (see below).
 - An optional worker process (`fieri worker --token <token>`) speaks length-framed JSON over stdin/stdout with a 4-byte little-endian length prefix, a 1 MiB message size limit and a per-session token. It is disabled by default and no other command starts it (see below).
-- `fieri skill add|approve|revoke|list` keeps durable approved memory in an append-only file. A candidate plan is approved only by a fieri review signed by a key different from the run's key. Revocation is by fingerprint, and reuse is checked against the approved plan hash and the current policy (see below).
+- `fieri skill add|approve|revoke|list|reviewers` keeps durable approved memory in an append-only file. A candidate plan is approved only by a fieri review signed by a key different from the run's key; with `--reviewers keys.json`, only a listed reviewer of a different owner approves (T-FIE-37/38). Revocation is by fingerprint, and reuse is checked against the approved plan hash and the current policy (see below).
 - `fieri bench` times three fixed cases (a 10-step echo plan, the self-check plan, and 10 direct `echo` processes) and prints JSON with the median and p95 in ms and the commit, SDK, OS, architecture and machine. See [performance](docs/PERFORMANCE.md). It measures only those cases.
 
 What is not provided today:
 
 - OS sandboxing of any kind.
 - Arbitrary C# execution. Plans are not compiled or run as C#, and the script worker is disabled.
-- A trust anchor for approved memory. The skill store (below) requires that a review signed by a key other than the run's key approves a candidate, but it does not know whose keys those are.
+- A trust anchor for approved memory by default. Without `--reviewers`, the skill store (below) requires that a review signed by a key other than the run's key approves a candidate, but it does not know whose keys those are. With `--reviewers`, the user's own reviewers file is the anchor; Fieri does not write or distribute it.
 - A trusted reviewer registry or key distribution. `fieri review` can sign a review with a different key, but deciding whose key to trust is outside the runtime. Key generation and distribution are not provided.
 - Independent reviewer authentication, or performance evidence beyond the executor-overhead bench below.
 
@@ -145,6 +145,9 @@ fieri skill add examples/echo.json            # prints {"fingerprint": "...", "a
 fieri skill approve <fingerprint> --evidence evidence.json --review evidence.review.json
 fieri skill revoke <fingerprint>              # prints {"revoked": true, ...}
 fieri skill list
+fieri skill reviewers reviewers.json          # checks a reviewers file and prints its keys and roles
+fieri skill approve <fingerprint> --evidence evidence.json --review evidence.review.json --reviewers reviewers.json
+fieri skill list --reviewers reviewers.json   # reusable only while the approving reviewer is still listed
 ```
 
 - The fingerprint is the plan's canonical hash. A new candidate is pending. Every command prints JSON. Without `--store`, the store is `$FIERI_SKILL_STORE`, or `fieri/skills.jsonl` in the user's local data directory, so the checkout is not modified.
@@ -153,6 +156,7 @@ fieri skill list
 - A new run is recognised as a stored skill only by `SkillStore.Matches`, which requires an approved, unrevoked entry with the same fingerprint. Before reuse, `SkillStore.TryReplay` (or `CanReplay`, or `ReplayAsync`, which runs nothing when the check fails) must allow every step under the current `--policy`. A narrowed allow-list returns `false` and no plan.
 - A revoked skill is no longer listed by `skill list`. Its records stay in the file, and it is never matched or replayed again.
 - The store is `FileSkillStore` on disk; `MemorySkillStore` applies the same rules in memory only.
+- `--reviewers <keys.json>` (T-FIE-38) gives `approve` and `list` a trust anchor: a trusted-keys file whose entries may carry `"roles": ["reviewer"]`. With it, `approve` is refused (exit 1, nothing written) unless the run key is listed and the review key is listed as a reviewer with a different owner. `list --reviewers` adds `anchorRefusal` to each entry and reports `reusable: false` for an approval whose reviewer is no longer listed or no longer a reviewer. A missing or malformed reviewers file refuses the command with exit 1 and writes nothing. `fieri skill reviewers <keys.json>` checks such a file and prints each key with its roles. Without `--reviewers`, `approve` and `list` behave and print exactly as before.
 
 The store proves that two different keys took part, not who holds them. The full contract is in [skill store](docs/SKILL-STORE.md).
 

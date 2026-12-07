@@ -1,1 +1,6 @@
-<Project Sdk="Microsoft.NET.Sdk" />
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <!-- T-FIE-35: fieri sign checks evidence only against this built-in copy of the published schema. -->
+    <EmbeddedResource Include="../../docs/evidence-schema.json" LogicalName="Fieri.Core.evidence-schema.json" />
+  </ItemGroup>
+</Project>

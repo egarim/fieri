@@ -270,6 +270,26 @@ public sealed class EvidenceSchemaTests
         _ => null,
     };
 
+    // T-FIE-35 AC1: Fieri.Core embeds docs/evidence-schema.json, and the built-in copy that fieri sign
+    // checks against is exactly the published file, byte for byte.
+    [Fact]
+    public void EmbeddedSchemaEqualsPublishedFileByteForByte()
+    {
+        var assembly = typeof(EvidenceSchema).Assembly;
+        Assert.Contains(EvidenceSchema.ResourceName, assembly.GetManifestResourceNames());
+
+        using var stream = assembly.GetManifestResourceStream(EvidenceSchema.ResourceName);
+        Assert.NotNull(stream);
+        using var copy = new MemoryStream();
+        stream.CopyTo(copy);
+        var embedded = copy.ToArray();
+
+        var published = File.ReadAllBytes(Path.Combine(RepoRoot(), "docs", "evidence-schema.json"));
+        Assert.NotEmpty(published);
+        Assert.Equal(published, embedded);
+        Assert.Equal(published, EvidenceSchema.EmbeddedBytes());
+    }
+
     static JsonObject ShapeObject(JsonObject obj)
     {
         var shape = new JsonObject();

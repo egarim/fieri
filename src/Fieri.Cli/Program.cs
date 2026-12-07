@@ -459,7 +459,7 @@ public static class Program
     }
 
     // T-FIE-31: "sign" takes unsigned evidence produced elsewhere and a private key file, checks the
-    // evidence against docs/evidence-schema.json, its planHash and every listed output file hash, then
+    // evidence against docs/evidence-schema.json (the copy embedded in Fieri.Core), its planHash and every listed output file hash, then
     // signs it with attestation "host-checked" and signerRole "checker". It never runs a plan step:
     // the only plan access is reading the named file to recompute its fingerprint.
     static async Task<int> SignCommandAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
@@ -519,8 +519,9 @@ public static class Program
                     throw new HostSigningException("the evidence signature does not verify: it was altered after signing.");
                 }
 
-                var schemaPath = EvidenceSchema.Locate(workingDirectory);
-                var schemaErrors = EvidenceSchema.Validate(evidence, schemaPath);
+                // T-FIE-35: only the schema built into Fieri.Core counts; a docs/evidence-schema.json
+                // in the working folder or a parent is never read.
+                var schemaErrors = EvidenceSchema.Validate(EvidenceSchema.Embedded(), evidence);
                 if (schemaErrors.Count > 0)
                     throw new HostSigningException(
                         $"the evidence does not match docs/evidence-schema.json: {schemaErrors[0]}");

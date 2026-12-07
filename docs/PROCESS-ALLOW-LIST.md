@@ -51,6 +51,10 @@ A refused request names the reason. It is denied before any process starts: `Pro
 throws, `ProcessCapability.Preflight` returns the refusal, and a plan run with a `--policy` ends with
 status `PolicyDenied` and no step result.
 
+The refusal names the rule only. It never copies the source URL or the refused argument, so a
+password, token or other secret in a refused source does not reach the denial reason, the
+`PolicyDenied` evidence `Error` or the CLI output.
+
 ## Network access is required
 
 A package source reaches the network, so the run policy (`RunPolicy` in `src/Fieri.Core/Policy.cs`)

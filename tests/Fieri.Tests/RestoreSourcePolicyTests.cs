@@ -126,6 +126,33 @@ public sealed class RestoreSourcePolicyTests : IDisposable
         Assert.Null(ProcessPolicy.RestoreSourceViolation(["restore", "App.csproj", "--source", Feed]));
     }
 
+    // A refusal never echoes the source URL or argument: a credential or token it carried must not reach evidence.
+    [Theory]
+    [InlineData("s3cr3tPass", "restore", "App.csproj", "--source", "https://user:s3cr3tPass@feeds.example.com/v3/index.json")]
+    [InlineData("tok3nValue", "restore", "App.csproj", "--source", "https://feeds.example.com/v3/index.json?token=tok3nValue")]
+    [InlineData("fr4gValue", "restore", "App.csproj", "--source", "https://feeds.example.com/v3/index.json#fr4gValue")]
+    [InlineData("tok3nValue", "restore", "App.csproj", "--source=https://user:tok3nValue@feeds.example.com/v3/index.json")]
+    [InlineData("tok3nValue", "restore", "App.csproj", "-shttps://feeds.example.com/v3/index.json?token=tok3nValue")]
+    [InlineData("tok3nValue", "restore", "App.csproj", "--sourcehttps://feeds.example.com/v3/index.json?token=tok3nValue")]
+    [InlineData("s3cr3tPass", "restore", "App.csproj", "--source", "http://user:s3cr3tPass@feeds.example.com/v3/index.json")]
+    [InlineData("s3cr3tPass", "restore", "App.csproj", "--source", "https://feeds.example.com/s3cr3tPass", "--source", "https://feeds.example.com/s3cr3tPass")]
+    [InlineData("s3cr3tPass", "build", "App.csproj", "--source", "https://feeds.example.com/s3cr3tPass")]
+    public async Task Refusal_DoesNotEchoTheSourceOrItsSecret(string secret, params string[] argv)
+    {
+        var direct = ProcessPolicy.RestoreSourceViolation(argv);
+        Assert.NotNull(direct);
+        Assert.DoesNotContain(secret, direct);
+
+        var thrown = Assert.Throws<ArgumentException>(() => ProcessPolicy.Check(Input(argv), work.FullName));
+        Assert.DoesNotContain(secret, thrown.Message);
+        Assert.DoesNotContain(secret, ProcessCapability.Preflight(PlanOf(argv), work.FullName));
+
+        var (evidence, runner) = await Execute(PlanOf(argv), Policy(network: true));
+        Assert.Equal(ExecutionStatus.PolicyDenied, evidence.Status);
+        Assert.DoesNotContain(secret, evidence.Error);
+        Assert.Empty(runner.Calls);
+    }
+
     // AC3: the policy refuses a source unless it grants network access, and allows it when it does.
     [Fact]
     public async Task RestoreWithSource_WithoutNetwork_IsDenied_NamingNetworkAccess()

@@ -185,23 +185,23 @@ public static class ProcessPolicy
     {
         ArgumentNullException.ThrowIfNull(argv);
         if (argv.Count == 0 || argv[0] != "restore")
-            return $"'{SourceOption}' is allowed only on 'dotnet restore', not on '{(argv.Count == 0 ? "" : argv[0])}'.";
+            return $"'{SourceOption}' is allowed only on 'dotnet restore', not on any other verb.";
         var seen = new HashSet<string>(StringComparer.Ordinal);
         for (var i = 1; i < argv.Count; i++)
         {
             var arg = argv[i];
             if (arg.StartsWith(SourceOption + "=", StringComparison.Ordinal))
-                return $"the joined form '{arg}' is not allowed; write '{SourceOption}' and its URL as two arguments.";
+                return $"the joined form '{SourceOption}=<url>' is not allowed; write '{SourceOption}' and its URL as two arguments.";
             if (arg.StartsWith("-s", StringComparison.Ordinal))
-                return $"'{arg}' is not allowed; the only package-source form is '{SourceOption} <https url>'.";
+                return $"the short option '-s' is not allowed; the only package-source form is '{SourceOption} <https url>'.";
             if (arg.StartsWith(SourceOption, StringComparison.Ordinal) && arg != SourceOption)
-                return $"Argument '{arg}' is not allowed.";
+                return $"an option that starts with '{SourceOption}' is not allowed unless it is exactly '{SourceOption}'.";
             if (arg != SourceOption) continue;
             if (i + 1 >= argv.Count) return $"the '{SourceOption}' argument is missing its URL.";
             var value = argv[++i];
             if (SourceUrlViolation(value) is { } urlError) return urlError;
             if (!seen.Add(new Uri(value, UriKind.Absolute).AbsoluteUri))
-                return $"the source '{value}' is given more than once; each source must be distinct.";
+                return $"a source is given more than once; each source must be distinct.";
             if (seen.Count > MaxRestoreSources)
                 return $"a restore may give at most {MaxRestoreSources} sources.";
         }
@@ -214,18 +214,18 @@ public static class ProcessPolicy
     {
         ArgumentNullException.ThrowIfNull(value);
         if (value.Length == 0 || value.Length > MaxSourceLength || value.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
-            return $"the source '{value}' is not allowed: it must be a single https URL of at most {MaxSourceLength} characters.";
+            return $"the source is not allowed: it must be a single https URL of at most {MaxSourceLength} characters.";
         if (!value.StartsWith("https://", StringComparison.Ordinal))
-            return $"the source '{value}' is not allowed: only https:// sources are accepted.";
-        if (value.Contains('?')) return $"the source '{value}' is not allowed: a source may not have a query.";
-        if (value.Contains('#')) return $"the source '{value}' is not allowed: a source may not have a fragment.";
-        if (value.Contains('@')) return $"the source '{value}' is not allowed: a source may not have user info.";
-        if (value.Contains('\\')) return $"the source '{value}' is not allowed: a source may not contain '\\'.";
+            return $"the source is not allowed: only https:// sources are accepted.";
+        if (value.Contains('?')) return $"the source is not allowed: a source may not have a query.";
+        if (value.Contains('#')) return $"the source is not allowed: a source may not have a fragment.";
+        if (value.Contains('@')) return $"the source is not allowed: a source may not have user info.";
+        if (value.Contains('\\')) return $"the source is not allowed: a source may not contain '\\'.";
         if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || string.IsNullOrEmpty(uri.Host))
-            return $"the source '{value}' is not allowed: it must be an https URL with a host.";
-        if (!string.IsNullOrEmpty(uri.UserInfo)) return $"the source '{value}' is not allowed: a source may not have user info.";
-        if (uri.Query.Length > 0) return $"the source '{value}' is not allowed: a source may not have a query.";
-        if (uri.Fragment.Length > 0) return $"the source '{value}' is not allowed: a source may not have a fragment.";
+            return $"the source is not allowed: it must be an https URL with a host.";
+        if (!string.IsNullOrEmpty(uri.UserInfo)) return $"the source is not allowed: a source may not have user info.";
+        if (uri.Query.Length > 0) return $"the source is not allowed: a source may not have a query.";
+        if (uri.Fragment.Length > 0) return $"the source is not allowed: a source may not have a fragment.";
         return null;
     }
 

@@ -95,12 +95,56 @@ store path is a symbolic link, it is refused.
 Any error returns `false` (fail closed). Execution keeps its own checks: the policy, the plan's rights
 and the process allow-list.
 
+## Trust anchor: listed reviewers (T-FIE-37)
+
+Without an anchor, any two different keys can approve. A library caller can narrow that by setting
+`SkillStore.Reviewers` to a `TrustedKeys` list (the same type and file format as the known keys of
+[signed evidence](SIGNED-EVIDENCE.md)).
+
+**Roles.** Each listed key has roles (`TrustedKeyRole`, a flags enum): `Runner` signs run evidence and
+`Reviewer` may approve a skill. A key listed without roles is a **Runner only**: it does not hold the
+Reviewer role. In a trusted-keys file, roles are an optional array on the entry:
+
+```json
+{"keys": [
+  {"keyId": "build-1", "publicKey": "<base64>", "owner": "Ana"},
+  {"keyId": "review-1", "publicKey": "<base64>", "owner": "Bea", "roles": ["reviewer"]},
+  {"keyId": "both", "publicKey": "<base64>", "owner": "Carla", "roles": ["runner", "reviewer"]}
+]}
+```
+
+An empty `roles` array or an unknown role refuses the whole file. In code, `TrustedKeys.Create(keys)`
+builds a list with the same checks, `new TrustedKey(id, publicKey, owner)` defaults to `Runner`, and
+`With(key)` / `Without(keyId)` return changed copies. Existing files without `roles` keep working.
+
+**Approval with an anchor.** On top of every check above, `Approve` and `TryApprove` refuse (write
+nothing, `Approved: false`, an `approval refused: ...` error) when:
+
+1. the run key is not in the list (any role): `the run key is not in the trusted keys`;
+2. the review key is not in the list: `the review key is not a listed reviewer`;
+3. the review key is listed but holds only the Runner role: `... is not a reviewer`;
+4. **same owner:** the review key is the run key (the skill's owner key), even when that key is a listed
+   reviewer, or the two listed keys name the same `owner` (compared ignoring case). A person cannot
+   approve their own run with a second key of their own.
+
+**Replay re-checks.** The anchor is not written into the store. `Matches`, `TryReplay`, `CanReplay` and
+`ReplayAsync` check the approved entry's run key and approving key against the **current**
+`Reviewers` each time. If the reviewer is removed from the list, or loses the Reviewer role, or the run
+key is removed, replay is refused (`replay refused: ...`) and no step runs. The records stay as they
+are, so `Find` and `list` still show the entry as approved, and listing the reviewer again allows replay
+again. Approvals made before an anchor was set are judged by the same rule once it is set.
+
+**No anchor (the default).** `Reviewers` is null unless set. Approval, matching and replay then behave
+exactly as described above (two different keys, `self-approval refused`), and the record format is
+unchanged. The `fieri skill` commands do not set an anchor.
+
 ## What this is not
 
-- **Not a trust anchor.** The store proves that two *different* keys took part: one signed the run and
-  one signed the review. It does not prove who holds those keys. Fieri has no key registry, so whoever
-  holds two keys can approve. Key distribution and trust decisions stay outside the runtime, as they
-  do for [signed evidence](SIGNED-EVIDENCE.md).
+- **Not a trust anchor by default.** Without `Reviewers`, the store proves that two *different* keys
+  took part: one signed the run and one signed the review. It does not prove who holds those keys, so
+  whoever holds two keys can approve. With `Reviewers` set, the list is the anchor, but Fieri does not
+  write, extend or distribute it: who is listed, and as what, is the user's decision. Key distribution
+  and trust decisions stay outside the runtime, as they do for [signed evidence](SIGNED-EVIDENCE.md).
 - **Not tamper-proof storage.** Anyone with write access to the file can append lines. Re-verification
   rejects unsigned or self-signed approvals, but not a correctly signed approval made with two keys the
   writer controls. Revocations are not signed.

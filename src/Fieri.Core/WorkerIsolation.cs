@@ -18,6 +18,8 @@ public enum WorkerIsolation
     Mxc,
     /// <summary>T-FIE-32, opt-in and off until independent review: the worker starts under bubblewrap on Linux, or not at all.</summary>
     Bwrap,
+    /// <summary>T-FIE-42, opt-in: the worker starts in a Windows Job Object with memory and process limits, or not at all. Limits, not a sandbox.</summary>
+    JobObject,
 }
 
 public static class WorkerIsolationSetting
@@ -25,13 +27,14 @@ public static class WorkerIsolationSetting
     /// <summary>The environment variable that selects the mode, as in <c>FIERI_WORKER_ISOLATION=mxc</c>.</summary>
     public const string EnvironmentVariable = "FIERI_WORKER_ISOLATION";
 
-    /// <summary>Unset or empty means <see cref="WorkerIsolation.Default"/>; "default", "mxc" and "bwrap" are accepted; anything else throws.</summary>
+    /// <summary>Unset or empty means <see cref="WorkerIsolation.Default"/>; "default", "mxc", "bwrap" and "jobobject" are accepted; anything else throws.</summary>
     public static WorkerIsolation Parse(string? value) => value?.Trim().ToLowerInvariant() switch
     {
         null or "" or "default" => WorkerIsolation.Default,
         "mxc" => WorkerIsolation.Mxc,
         "bwrap" => WorkerIsolation.Bwrap,
-        _ => throw new ArgumentException($"Unknown WorkerIsolation '{value}'; expected 'default', 'mxc' or 'bwrap'.", nameof(value)),
+        "jobobject" => WorkerIsolation.JobObject,
+        _ => throw new ArgumentException($"Unknown WorkerIsolation '{value}'; expected 'default', 'mxc', 'bwrap' or 'jobobject'.", nameof(value)),
     };
 }
 
@@ -272,6 +275,8 @@ public sealed record WorkerStartResult(IWorkerProcess? Worker, string? Refusal, 
 /// no fallback to the plain launcher.
 /// T-FIE-32: Bwrap mode refuses on a non-Linux host, then builds the worker policy, then finds bwrap
 /// and prlimit; any refusal starts no process and falls back neither to the plain launcher nor to MXC.
+/// T-FIE-42: JobObject mode refuses on a non-Windows host, then builds the worker policy for its
+/// limits, then starts the worker in a Job Object; it never falls back to any other launch.
 /// </summary>
 public sealed class IsolatedWorkerStarter(
     WorkerIsolation isolation,
@@ -279,7 +284,8 @@ public sealed class IsolatedWorkerStarter(
     IMxcLauncherLocator mxcLocator,
     string workerFileName,
     IReadOnlyList<string> workerArguments,
-    BwrapSandbox? bwrapSandbox = null)
+    BwrapSandbox? bwrapSandbox = null,
+    JobObjectIsolation? jobObjectIsolation = null)
 {
     public WorkerIsolation Isolation { get; } = isolation;
 
@@ -295,6 +301,10 @@ public sealed class IsolatedWorkerStarter(
 
         if (Isolation == WorkerIsolation.Bwrap)
             return StartBwrap(bwrapSandbox ?? new BwrapSandbox(), configuration, workerRoot, options, limits);
+        if (Isolation == WorkerIsolation.JobObject)
+            return StartJobObject(jobObjectIsolation ?? new JobObjectIsolation(), configuration, workerRoot, options, limits);
+        if (Isolation != WorkerIsolation.Mxc)
+            return new WorkerStartResult(null, $"WorkerIsolation={Isolation} is not a known mode; the worker was not started.", null);
 
         WorkerPolicy policy;
         try { policy = WorkerPolicy.Build(workerRoot, options, limits); }
@@ -307,6 +317,18 @@ public sealed class IsolatedWorkerStarter(
                 " or put 'mxc' on PATH). The worker was not started and Fieri does not fall back to an unisolated launch.", policy);
 
         return new WorkerStartResult(launcher.Start(MxcPolicy.ToJson(policy), workerFileName, workerArguments, configuration), null, policy);
+    }
+
+    WorkerStartResult StartJobObject(JobObjectIsolation jobObject, WorkerConfiguration configuration, string workerRoot, WorkerExecutionOptions? options, WorkerProcessLimits? limits)
+    {
+        if (!jobObject.IsWindowsHost)
+            return new WorkerStartResult(null, JobObjectIsolation.NotWindowsRefusal, null);
+
+        WorkerPolicy policy;
+        try { policy = WorkerPolicy.Build(workerRoot, options, limits); }
+        catch (WorkerPolicyException ex) { return new WorkerStartResult(null, $"WorkerIsolation=jobobject refused: {ex.Message}", null); }
+
+        return new WorkerStartResult(jobObject.Start(policy, workerFileName, workerArguments, configuration), null, policy);
     }
 
     WorkerStartResult StartBwrap(BwrapSandbox sandbox, WorkerConfiguration configuration, string workerRoot, WorkerExecutionOptions? options, WorkerProcessLimits? limits)

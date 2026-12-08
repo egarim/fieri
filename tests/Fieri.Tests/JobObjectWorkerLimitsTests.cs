@@ -3,8 +3,8 @@ using Fieri.Core;
 using Xunit;
 
 // T-FIE-42: the opt-in WorkerIsolation=jobobject mode. The parse, refusal, default-path and mapping
-// tests use fakes or pure data and run on every host. The three live tests create a real Job Object
-// and run only on Windows; elsewhere they report as skipped with the reason and assert nothing. They
+// tests use fakes or pure data and run on every host (Refuses_JobObject_OnNonWindows returns without
+// asserting on Windows). The five live tests create a real Job Object and run only on Windows; elsewhere they report as skipped with the reason and assert nothing. They
 // need a person to run them on a Windows machine. These are limits, not a sandbox (R-SEC1).
 public sealed class JobObjectWorkerLimitsTests
 {
@@ -40,17 +40,62 @@ public sealed class JobObjectWorkerLimitsTests
     // ---- Parsing ----
 
     [Fact]
-    public void Jobobject_parses_and_unknown_values_are_still_rejected()
+    public void Parse_JobObject_FromString()
     {
         Assert.Equal(WorkerIsolation.JobObject, WorkerIsolationSetting.Parse("jobobject"));
         Assert.Equal(WorkerIsolation.JobObject, WorkerIsolationSetting.Parse(" JobObject "));
         Assert.Equal(WorkerIsolation.Mxc, WorkerIsolationSetting.Parse("mxc"));
         Assert.Equal(WorkerIsolation.Bwrap, WorkerIsolationSetting.Parse("bwrap"));
+    }
+
+    [Fact]
+    public void Refuses_Unknown_WorkerIsolation()
+    {
         foreach (var unknown in new[] { "sandbox", "job", "job-object", "windows", "none" })
-            Assert.Throws<ArgumentException>(() => WorkerIsolationSetting.Parse(unknown));
+        {
+            WorkerIsolation? selected = null;
+            var error = Assert.Throws<ArgumentException>(() => selected = WorkerIsolationSetting.Parse(unknown));
+            Assert.Contains($"Unknown WorkerIsolation '{unknown}'", error.Message);
+            Assert.Null(selected); // no mode, not even the default, is selected
+        }
     }
 
     // ---- Refusal off Windows ----
+
+    sealed class CountingBwrapSandbox
+    {
+        public int PlatformChecks, EnvironmentReads, Launches;
+        public BwrapSandbox Sandbox { get; }
+        public CountingBwrapSandbox() => Sandbox = new BwrapSandbox(
+            environment: _ => { EnvironmentReads++; return null; },
+            isLinux: () => { PlatformChecks++; return true; },
+            launcherFactory: (_, _) => { Launches++; return new CountingLauncher(); });
+    }
+
+    [Fact]
+    public void Refuses_JobObject_OnNonWindows()
+    {
+        if (OperatingSystem.IsWindows()) return; // on Windows jobobject is supported; nothing to assert here
+
+        using var root = new TempDirectory();
+        var plain = new CountingLauncher();
+        var mxc = new CountingMxcLocator();
+        var bwrap = new CountingBwrapSandbox();
+        var result = new IsolatedWorkerStarter(WorkerIsolation.JobObject, plain, mxc, WorkerFile, WorkerArguments,
+                bwrapSandbox: bwrap.Sandbox, jobObjectIsolation: new JobObjectIsolation())
+            .Start(Enabled, root.Path);
+
+        Assert.False(result.Started);
+        Assert.Null(result.Worker);
+        Assert.Equal(JobObjectIsolation.NotWindowsRefusal, result.Refusal);
+        Assert.Contains("not Windows", result.Refusal);
+        Assert.Contains("not fall back", result.Refusal);
+        Assert.Equal(0, plain.Calls);               // no unisolated fallback
+        Assert.Equal(0, mxc.Lookups);               // no MXC fallback
+        Assert.Equal(0, bwrap.PlatformChecks);      // bwrap was not selected...
+        Assert.Equal(0, bwrap.EnvironmentReads);    // ...nor looked up on PATH...
+        Assert.Equal(0, bwrap.Launches);            // ...nor launched
+    }
 
     [Fact]
     public void Jobobject_is_refused_off_windows_before_any_process_starts_and_never_falls_back()
@@ -271,6 +316,88 @@ public sealed class JobObjectWorkerLimitsTests
         {
             job.Dispose();
             try { if (!worker.HasExited) worker.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+        }
+    }
+
+    [WindowsFact]
+    public void JobObject_HasKillOnCloseAndLimits()
+    {
+        var limits = new WorkerProcessLimits(5, 96L * 1024 * 1024);
+        using var job = JobObject.Create(limits);
+
+        var info = job.QueryLimitInformation(); // what the OS holds for the job, not the mapping
+
+        var flags = info.BasicLimitInformation.LimitFlags;
+        Assert.True(flags.HasFlag(JobObjectLimitFlags.ActiveProcess), $"Active-process limit not set; flags {flags}.");
+        Assert.True(flags.HasFlag(JobObjectLimitFlags.ProcessMemory), $"Process memory limit not set; flags {flags}.");
+        Assert.True(flags.HasFlag(JobObjectLimitFlags.KillOnJobClose), $"Kill-on-close not set; flags {flags}.");
+        Assert.Equal((uint)limits.MaxProcesses, info.BasicLimitInformation.ActiveProcessLimit);
+        Assert.Equal((ulong)limits.MaxMemoryBytes, (ulong)info.ProcessMemoryLimit);
+    }
+
+    [WindowsFact]
+    public void LiveCaps_KillWorker_WhenLimitsExceeded()
+    {
+        var powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+        Assert.True(File.Exists(powershell), $"powershell.exe not found at {powershell}.");
+        var ping = Path.Combine(Environment.SystemDirectory, "PING.EXE");
+        // Small caps on both: a few processes, 256 MiB per process.
+        using var job = JobObject.Create(new WorkerProcessLimits(4, 256L * 1024 * 1024));
+        var start = new ProcessStartInfo(powershell)
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        // The worker waits to be in the job, starts a long-lived child, waits again, then commits past the memory cap.
+        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-Command",
+            "[void][Console]::In.ReadLine(); " +
+            $"$c = Start-Process -FilePath '{ping}' -ArgumentList '-n','120','127.0.0.1' -NoNewWindow -PassThru; " +
+            "[void][Console]::In.ReadLine(); try { $b = New-Object byte[] (1GB); $b[0] = 1 } catch { }; Start-Sleep -Seconds 60; exit 0" })
+            start.ArgumentList.Add(argument);
+        using var worker = Process.Start(start)!;
+        Process? child = null;
+        try
+        {
+            worker.OutputDataReceived += (_, _) => { };
+            worker.ErrorDataReceived += (_, _) => { };
+            worker.BeginOutputReadLine();
+            worker.BeginErrorReadLine();
+            job.Assign(worker);
+            Go(worker);
+
+            // The child is started inside the job; find it there.
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            while (child is null && DateTime.UtcNow < deadline)
+            {
+                foreach (var id in job.ProcessIds().Where(id => id != worker.Id))
+                {
+                    try
+                    {
+                        var candidate = Process.GetProcessById(id);
+                        if (string.Equals(candidate.ProcessName, "PING", StringComparison.OrdinalIgnoreCase)) { child = candidate; break; }
+                        candidate.Dispose();
+                    }
+                    catch (ArgumentException) { }
+                }
+                if (child is null) Thread.Sleep(100);
+            }
+            Assert.NotNull(child);
+            Assert.False(child.HasExited, "The worker's child ended before the limit was exceeded.");
+
+            Go(worker); // now exceed the memory cap
+
+            // Both would otherwise run for a minute or more; the job ends them well before that.
+            Assert.True(worker.WaitForExit(30_000), "The worker that exceeded the memory limit was still running after 30 s.");
+            Assert.Equal(unchecked((int)JobObject.MemoryLimitExitCode), worker.ExitCode);
+            Assert.True(child.WaitForExit(10_000), $"Child process {child.Id} was still running after the worker exceeded the limit.");
+        }
+        finally
+        {
+            try { if (!worker.HasExited) worker.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            try { if (child is { HasExited: false }) child.Kill(); } catch (InvalidOperationException) { }
+            child?.Dispose();
         }
     }
 }

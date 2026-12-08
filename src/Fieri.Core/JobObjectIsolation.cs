@@ -154,6 +154,16 @@ public sealed class JobObject : IDisposable
             throw new Win32Exception(Marshal.GetLastPInvokeError(), "AssignProcessToJobObject failed.");
     }
 
+    /// <summary>Reads back the extended limit information the OS holds for this job.</summary>
+    public JobObjectExtendedLimitInformation QueryLimitInformation()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) == 1, this);
+        if (!QueryInformationJobObject(job, JobObjectExtendedLimitInformationClass, out JobObjectExtendedLimitInformation information,
+                (uint)Marshal.SizeOf<JobObjectExtendedLimitInformation>(), IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastPInvokeError(), "QueryInformationJobObject (extended limits) failed.");
+        return information;
+    }
+
     /// <summary>The ids of the processes currently in the job.</summary>
     public IReadOnlyList<int> ProcessIds()
     {
@@ -230,6 +240,10 @@ public sealed class JobObject : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool QueryInformationJobObject(SafeFileHandle job, int informationClass, IntPtr information, uint length, IntPtr returnLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool QueryInformationJobObject(SafeFileHandle job, int informationClass, out JobObjectExtendedLimitInformation information, uint length, IntPtr returnLength);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

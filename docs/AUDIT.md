@@ -14,11 +14,13 @@ This record follows the technical review of `egarim/fieri` and the source availa
 - Roslyn diagnostics are exposed through the CLI; source is not executed.
 - The CLI runs the trusted `echo` example and returns structured JSON.
 - Verification, memory and optimization are contracts or preliminary implementations, not complete governance systems.
-- `DisabledScriptWorker` fails closed, so arbitrary script execution is not available.
+- `DisabledScriptWorker` fails closed, so arbitrary script execution is not available through the script worker.
+- An opt-in, unreviewed Linux bwrap worker sandbox exists in code (`WorkerIsolation=bwrap`, T-FIE-32, `IsolatedWorkerStarter`). It is off by default. Its only CLI path is the `fieri worker-call --worker-isolation bwrap` diagnostic, which sends one `echo` request; `fieri run`, `fieri skill` and the MCP server never use it, and there is no MCP tool for it.
+- An opt-in, unreviewed C# skill runner exists in code (`ScriptSkillRunner`, T-FIE-39, see [CSHARP-EXECUTION.md](CSHARP-EXECUTION.md)). It is disabled by default (`ScriptSkillOptions.Enabled = false`), runs only inside bwrap on Linux after a trust anchor, a reviewer-signed approval and an input-schema check pass, and is reachable from code only: no CLI command, plan, capability or MCP tool uses it.
 
 ### Not evidenced and must not be claimed
 
-- No OS-enforced sandbox or escape resistance.
+- Escape resistance. The bwrap sandbox and the C# skill runner exist but are unreviewed; no independent review has verified either, so neither is evidence of OS-enforced isolation (R-SEC1).
 - `WorkerIsolation=bwrap` (T-FIE-32) is an opt-in bubblewrap sandbox for the worker on Linux. It is off by default, has no fallback (a missing bwrap or prlimit, or a non-Linux host, refuses the run), and stays off until an independent review. Its argv and refusals are tested with fakes; the sandbox tests against real bubblewrap (network, write outside the root, fork bomb) were not run where it was built, so it is not evidence of isolation. The writable worker root must be a dedicated directory, not a home directory: a root that is or contains `/home`, `/root`, `$HOME`, the user profile or any `/home/<user>` is refused (a subdirectory such as `~/work` is accepted), and extra read-only binds that are or contain a home directory are refused too, so the worker cannot read or change a user's secrets.
 - No independent verifier identity or authenticated review provenance.
 - No durable, approved and revocable skill store.

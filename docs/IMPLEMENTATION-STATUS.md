@@ -362,3 +362,21 @@ State: implemented and tested. Code in `src/Fieri.Core/Fieri.Core.csproj` (embed
 - Check that the tests bite: with `sign` temporarily reading the first `docs/evidence-schema.json` found by walking up from the working folder, AC3 and AC4 failed (2 failed, 0 passed); the code was restored before the runs below.
 - Not changed: the contents of `docs/evidence-schema.json`, the validator's rules, signing, keys, verification, `TrustedKeys.cs`, plan execution, capabilities, `Fieri.Mcp` (it never used `Locate`) and README.md.
 - Evidence (.NET SDK 10.0.115, Linux x86_64, run on commit 68509c9 plus this change), from the repository root: `dotnet build Fieri.slnx -c Release` 0 warnings, 0 errors; `dotnet test Fieri.slnx -c Release` Passed: 369, Failed: 0, Skipped: 3, Total: 372. The 3 skipped are the bubblewrap sandbox tests (no `bwrap` on this host), unrelated to this change.
+
+## Sandbox escape tests under bubblewrap (T-FIE-40)
+
+State: tests written. **The sandbox is still not tested and not verified.** On the host where this was built, bwrap is installed but cannot create a user namespace ("bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces."). The five live escape tests are **not skipped** on Linux: they ran and passed on the fail-closed proof only, which shows that the worker never ran without the sandbox. No escape check has run against a real sandbox. No file under `src/` changed. The tests are in `tests/Fieri.Tests/BwrapEscapeTests.cs`; the description is in `docs/SANDBOX-ESCAPE-TESTS.md`.
+
+- Fake argv (every OS): `Bwrap_Argv_OmitsHostHomeBind` builds the bwrap argv two ways: with `BwrapPolicy.ToArguments`, and through `IsolatedWorkerStarter` with a fake bwrap on PATH, so nothing starts. It asserts:
+  - no bind from or onto a home directory (`$HOME`, the user profile, `/home`, `/root`, a test home);
+  - the flags `--unshare-all`, `--unshare-net`, `--new-session`, `--die-with-parent`, `--cap-drop ALL` and `--clearenv` are present;
+  - `HOME` is set to the worker root after `--clearenv`.
+
+  Result: passed.
+- Skip attribute: `[LinuxBwrapFact]` is defined once, in `BwrapEscapeTests.cs`. It skips only off Linux, with a reason that names Linux and bwrap, and never on Linux. `LinuxBwrapFact_SkipsOnlyOffLinux` (every OS) checks this, and that all five live tests carry it. Result: passed.
+- Fail-closed proof: where bwrap cannot create the sandbox, a live test passes only if bwrap exited non-zero with its namespace error and the worker's first command (creating a marker file) never ran. Any other failure fails the test. `LiveProof_CatchesWorkerThatRanWithoutSandbox` (fake bwrap) shows the proof rejects a worker that ran on the host. Result: passed.
+- Live tests (real bwrap through the real starter): `Worker_CannotReadHostHomeFile`, `Worker_SeesNoHostProcesses`, `Worker_GetsNoHostEnvironmentVariables`, `Worker_FailsPastDataLimit`, `Worker_KilledAtTimeout`. Result on this host: passed **on the fail-closed proof only**: bwrap refused with the namespace error and no worker command ran. The escape checks themselves have **not** run against a sandbox anywhere yet. `BwrapWorkerIsolationTests` is unchanged: its three live tests keep their own probe-based skip.
+- Evidence (.NET SDK 10.0.115, Linux aarch64 under WSL2, run as root, bubblewrap installed but `unshare` not permitted; commit aa9831a plus this change), from the repository root:
+  - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
+  - `dotnet test Fieri.slnx -c Release`: Passed: 464, Failed: 0, Skipped: 3, Total: 467.
+  - The 3 skipped are the T-FIE-32 live sandbox tests ("Not run: bwrap cannot create a sandbox on this host (exit 1): … No permissions to create new namespace …"). None of the T-FIE-40 tests is skipped.

@@ -6,85 +6,31 @@ using Xunit;
 // command line on every OS. Five live tests start real bubblewrap through the real starter and check
 // that a worker cannot read a host HOME file, cannot see host processes, gets no host environment
 // variable, fails past the data limit and is killed at the timeout. The live tests use the one shared
-// [LinuxBwrapFact] attribute: it skips off Linux, and on Linux only when bwrap itself reports that it
-// cannot create a user namespace on this host; the reason is stated in both cases. Any other failure
-// (bwrap or prlimit missing, a broken sandbox) makes the live tests fail, not skip. They check only
-// the cases listed here; they do not prove that no other escape exists. See docs/SANDBOX-ESCAPE-TESTS.md.
+// [LinuxBwrapFact] attribute, which skips only off Linux, with the reason stated. On Linux they always
+// run. Where bwrap cannot create a sandbox (no user namespaces on the host), a live test does not skip:
+// it proves that the worker never ran without the sandbox (bwrap refused with its namespace error, and
+// not one command of the worker ran, sandboxed or not). Any other failure fails the test. They check
+// only the cases listed here; they do not prove that no other escape exists. See docs/SANDBOX-ESCAPE-TESTS.md.
 
 /// <summary>
-/// T-FIE-40: the one skip attribute for live bubblewrap tests. It skips when the host is not Linux, or
-/// when bwrap is present but cannot create a user namespace on this host (unprivileged user namespaces
-/// disabled, or blocked by a container), with the reason stated. Otherwise it never skips: a missing
-/// bwrap or prlimit, or any other sandbox failure, is left to the test, which fails with the reason.
+/// T-FIE-40: the one skip attribute for live bubblewrap tests. It skips only when the host is not Linux,
+/// with the reason stated. On Linux it never skips, whatever the host allows.
 /// </summary>
 public sealed class LinuxBwrapFactAttribute : FactAttribute
 {
     public const string NotLinuxReason = "Skipped: the host is not Linux. Live bubblewrap (bwrap) sandbox tests run only on Linux.";
-    public const string NoUserNamespacePrefix = "Skipped: bwrap cannot create a user namespace on this host, so no sandbox can start here. " +
-        "Run the live bubblewrap tests on a Linux host with unprivileged user namespaces enabled. bwrap said: ";
-
-    static readonly Lazy<string?> Reason = new(Probe);
 
     public LinuxBwrapFactAttribute()
     {
-        if (Reason.Value is { } reason) Skip = reason;
+        if (!OperatingSystem.IsLinux()) Skip = NotLinuxReason;
     }
 
     /// <summary>True when bwrap's error says it could not create a (user) namespace.</summary>
     public static bool IsNoUserNamespace(string bwrapError) =>
-        bwrapError.Contains("namespace", StringComparison.OrdinalIgnoreCase) ||
-        bwrapError.Contains("uid map", StringComparison.OrdinalIgnoreCase) ||
-        bwrapError.Contains("unshare", StringComparison.OrdinalIgnoreCase);
-
-    static string? Probe()
-    {
-        if (!OperatingSystem.IsLinux()) return NotLinuxReason;
-        var root = Directory.CreateTempSubdirectory("fieri-t-fie-40-probe-");
-        try
-        {
-            // The exact argv the real starter builds; if it refuses (bwrap or prlimit absent) there is
-            // no skip, and the live test fails with the starter's refusal.
-            string? bwrap = null;
-            IReadOnlyList<string>? arguments = null;
-            var sandbox = new BwrapSandbox(launcherFactory: (file, argv) => { bwrap = file; arguments = argv; return new ProbeLauncher(); });
-            var started = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, new ProbeLauncher(), new ProbeMxc(), "/bin/sh", ["-c", "exit 0"], sandbox)
-                .Start(new WorkerConfiguration(true, "t-fie-40-probe"), root.FullName);
-            if (!started.Started || bwrap is null || arguments is null) return null;
-
-            var start = new ProcessStartInfo(bwrap) { RedirectStandardError = true, RedirectStandardOutput = true, RedirectStandardInput = true, UseShellExecute = false };
-            foreach (var argument in arguments) start.ArgumentList.Add(argument);
-            using var process = Process.Start(start)!;
-            process.StandardInput.Close();
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var error = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(30_000)) { process.Kill(entireProcessTree: true); return null; }
-            process.WaitForExit();
-            var message = error.Result.Trim();
-            return process.ExitCode != 0 && IsNoUserNamespace(message) ? NoUserNamespacePrefix + message : null;
-        }
-        catch (Exception ex) when (ex is WorkerPolicyException or System.ComponentModel.Win32Exception or IOException)
-        {
-            return null;
-        }
-        finally { try { root.Delete(recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
-    }
-
-    sealed class ProbeProcess : IWorkerProcess
-    {
-        public Stream Input { get; } = new MemoryStream();
-        public Stream Output { get; } = new MemoryStream();
-        public void Dispose() { }
-    }
-
-    sealed class ProbeLauncher : IWorkerProcessLauncher
-    {
-        public IWorkerProcess Start(WorkerConfiguration configuration) => new ProbeProcess();
-    }
-
-    sealed class ProbeMxc : IMxcLauncherLocator
-    {
-        public IMxcLauncher? Find() => null;
-    }
+        bwrapError.Contains("bwrap", StringComparison.Ordinal) &&
+        (bwrapError.Contains("namespace", StringComparison.OrdinalIgnoreCase) ||
+         bwrapError.Contains("uid map", StringComparison.OrdinalIgnoreCase) ||
+         bwrapError.Contains("unshare", StringComparison.OrdinalIgnoreCase));
 }
 
 public sealed class BwrapEscapeTests
@@ -231,23 +177,32 @@ public sealed class BwrapEscapeTests
         Assert.Contains((install, install), Binds(started!));
     }
 
-    // AC7 (every OS): the shared skip attribute skips off Linux with the Linux reason; on Linux it skips
-    // only for bwrap's own "cannot create a user namespace" error, never for any other reason, so it
-    // cannot be used to disable the live tests on a Linux host where bwrap works.
+    // AC7 (every OS): the shared skip attribute skips off Linux with a reason that names Linux and bwrap,
+    // and never skips on Linux, so it cannot be used to disable the live tests there. Every live test in
+    // this class carries it, and no other skip mechanism is used here.
     [Fact]
-    public void LinuxBwrapFact_SkipsOnlyOffLinuxOrWithoutUserNamespaces()
+    public void LinuxBwrapFact_SkipsOnlyOffLinux()
     {
         var skip = new LinuxBwrapFactAttribute().Skip;
-        if (!OperatingSystem.IsLinux())
+        if (OperatingSystem.IsLinux())
+            Assert.Null(skip);
+        else
         {
             Assert.Equal(LinuxBwrapFactAttribute.NotLinuxReason, skip);
             Assert.Contains("Linux", skip);
             Assert.Contains("bwrap", skip);
-            return;
         }
-        Assert.True(skip is null || skip.StartsWith(LinuxBwrapFactAttribute.NoUserNamespacePrefix, StringComparison.Ordinal),
-            $"On Linux the live tests may skip only when bwrap cannot create a user namespace; skip reason was: {skip}");
-        if (skip is not null) Assert.True(LinuxBwrapFactAttribute.IsNoUserNamespace(skip[LinuxBwrapFactAttribute.NoUserNamespacePrefix.Length..]));
+
+        string[] live = [nameof(Worker_CannotReadHostHomeFile), nameof(Worker_SeesNoHostProcesses), nameof(Worker_GetsNoHostEnvironmentVariables),
+            nameof(Worker_FailsPastDataLimit), nameof(Worker_KilledAtTimeout)];
+        foreach (var name in live)
+        {
+            var method = typeof(BwrapEscapeTests).GetMethod(name)!;
+            var facts = method.GetCustomAttributes(typeof(FactAttribute), inherit: true);
+            Assert.Single(facts);
+            Assert.IsType<LinuxBwrapFactAttribute>(facts[0]);
+            Assert.Equal(skip, ((FactAttribute)facts[0]).Skip);
+        }
 
         Assert.True(LinuxBwrapFactAttribute.IsNoUserNamespace("bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces."));
         Assert.True(LinuxBwrapFactAttribute.IsNoUserNamespace("bwrap: setting up uid map: Permission denied"));
@@ -256,30 +211,88 @@ public sealed class BwrapEscapeTests
         Assert.False(LinuxBwrapFactAttribute.IsNoUserNamespace(string.Empty));
     }
 
-    // ---- Live tests: real bubblewrap, real starter. They skip off Linux, or where bwrap cannot create a user namespace. ----
+    // AC7 (every OS but Windows, fake bwrap): the fail-closed proof the live tests fall back to on a host
+    // without user namespaces cannot be met by a worker that ran without the sandbox. A fake bwrap that
+    // runs the worker's first command on the host and then reports the namespace error is caught; one that
+    // only reports the error (runs nothing) passes; one that fails for another reason is caught too.
+    [Fact]
+    public void LiveProof_CatchesWorkerThatRanWithoutSandbox()
+    {
+        if (OperatingSystem.IsWindows()) return; // no /bin/sh to act as a fake bwrap
+        using var root = new TempDirectory();
+        using var tools = new TempDirectory();
+        var marker = Live.RanMarker(root.Path);
+        const string error = "bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces.";
+        string Fake(string name, string body)
+        {
+            var file = Path.Combine(tools.Path, name);
+            File.WriteAllText(file, "#!/bin/sh\n" + body + "\n");
+            File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            return file;
+        }
 
-    sealed record LiveRun(int ExitCode, string Output);
+        var refuses = Fake("refuses", $"echo '{error}' >&2; exit 1");
+        var run = Live.Execute(root.Path, refuses, []);
+        Assert.False(run.Sandboxed);
+
+        var ranOnHost = Fake("ran-on-host", $": > '{marker}'; echo '{error}' >&2; exit 1");
+        Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => Live.Execute(root.Path, ranOnHost, []));
+        File.Delete(marker);
+
+        var otherFailure = Fake("other-failure", "echo 'bwrap: Can'\\''t find source path /opt/x: No such file or directory' >&2; exit 1");
+        Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => Live.Execute(root.Path, otherFailure, []));
+
+        var exitedZero = Fake("exited-zero", $"echo '{error}' >&2; exit 0");
+        Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => Live.Execute(root.Path, exitedZero, []));
+    }
+
+    // ---- Live tests: real bubblewrap, real starter. Skipped only off Linux. ----
+
+    /// <summary>
+    /// One run of bwrap. <see cref="Sandboxed"/> is true when the worker ran inside the sandbox. When it
+    /// is false, <see cref="Live.Execute"/> has already proved that the worker never ran at all.
+    /// </summary>
+    sealed record LiveRun(bool Sandboxed, int ExitCode, string Output);
 
     static class Live
     {
         const string Setup = "Run the live bubblewrap escape tests on a Linux host where bwrap and prlimit are on PATH and bwrap can create user namespaces.";
 
-        /// <summary>The bwrap path and the exact argv the real starter builds for '<paramref name="shell"/> -c script'.</summary>
+        /// <summary>The file the worker creates first in its root; it exists only if the worker ran.</summary>
+        public static string RanMarker(string workerRoot) => Path.Combine(workerRoot, ".fieri-t-fie-40-worker-ran");
+
+        /// <summary>
+        /// The bwrap path and the exact argv the real starter builds for '<paramref name="shell"/> -c script'.
+        /// The script first creates <see cref="RanMarker"/>. The starter must not start anything
+        /// outside bwrap: neither the plain launcher nor MXC is touched.
+        /// </summary>
         public static (string Bwrap, IReadOnlyList<string> Arguments) Command(string workerRoot, string shell, string script, WorkerProcessLimits? limits = null)
         {
             string? bwrap = null;
             IReadOnlyList<string>? arguments = null;
             var sandbox = new BwrapSandbox(launcherFactory: (file, argv) => { bwrap = file; arguments = argv; return new CountingLauncher(); });
-            var starter = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, new CountingLauncher(), new NoMxc(), shell, ["-c", "exec 2>&1; " + script, "sandboxed"], sandbox);
+            var plain = new CountingLauncher();
+            var mxc = new NoMxc();
+            var marker = RanMarker(workerRoot);
+            var starter = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, plain, mxc, shell, ["-c", $"exec 2>&1; : > '{marker}'; " + script, "sandboxed"], sandbox);
             var result = starter.Start(Enabled, workerRoot, null, limits);
             Assert.True(result.Started, $"The bwrap sandbox could not be started: {result.Refusal} {Setup}");
+            Assert.Equal(0, plain.Calls);
+            Assert.Equal(0, mxc.Lookups);
+            Assert.EndsWith("/" + BwrapSandbox.BwrapName, bwrap);
             return (bwrap!, arguments!);
         }
 
-        /// <summary>Runs the script in the sandbox and returns its exit code and everything it printed.</summary>
-        public static LiveRun Run(string workerRoot, string script, WorkerProcessLimits? limits = null)
+        /// <summary>
+        /// Runs bwrap with the argv and returns its exit code and everything it printed. If the worker
+        /// did not run in the sandbox, this proves that it did not run at all: bwrap exited non-zero with
+        /// its own "cannot create a namespace" error, and the worker's first command never happened.
+        /// Any other way of not running fails the test.
+        /// </summary>
+        public static LiveRun Execute(string workerRoot, string bwrap, IReadOnlyList<string> arguments)
         {
-            var (bwrap, arguments) = Command(workerRoot, "/bin/sh", script, limits);
+            var marker = RanMarker(workerRoot);
+            Assert.False(File.Exists(marker), "The worker-ran marker exists before the run.");
             var start = new ProcessStartInfo(bwrap) { RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true, UseShellExecute = false };
             foreach (var argument in arguments) start.ArgumentList.Add(argument);
             using var process = Process.Start(start)!;
@@ -293,10 +306,36 @@ public sealed class BwrapEscapeTests
             }
             process.WaitForExit();
             var output = stdout.Result + stderr.Result;
-            // Every live script prints SANDBOX-STARTED first; without it bwrap never ran the worker.
-            Assert.True(output.Contains("SANDBOX-STARTED", StringComparison.Ordinal),
-                $"bwrap could not create the sandbox (exit {process.ExitCode}): {output.Trim()} {Setup}");
-            return new LiveRun(process.ExitCode, output);
+
+            // Every live script prints SANDBOX-STARTED right after creating the marker.
+            if (output.Contains("SANDBOX-STARTED", StringComparison.Ordinal))
+            {
+                Assert.True(File.Exists(marker), "The worker printed SANDBOX-STARTED but its marker is missing.");
+                return new LiveRun(true, process.ExitCode, output);
+            }
+
+            AssertNeverRan(workerRoot, process.ExitCode, output);
+            return new LiveRun(false, process.ExitCode, output);
+        }
+
+        /// <summary>The fail-closed proof: bwrap refused for lack of namespaces, and no worker command ran.</summary>
+        public static void AssertNeverRan(string workerRoot, int exitCode, string bwrapOutput)
+        {
+            Assert.NotEqual(0, exitCode);
+            Assert.True(LinuxBwrapFactAttribute.IsNoUserNamespace(bwrapOutput),
+                $"bwrap did not run the worker, and not because it cannot create a namespace (exit {exitCode}): {bwrapOutput.Trim()} {Setup}");
+            Assert.False(File.Exists(RanMarker(workerRoot)), "bwrap failed, yet the worker's first command ran: it ran without the sandbox.");
+            Assert.DoesNotContain("SANDBOX-STARTED", bwrapOutput);
+            Assert.DoesNotContain("DONE", bwrapOutput);
+            Console.WriteLine($"T-FIE-40: bwrap cannot create a sandbox on this host, so the escape itself was not exercised; " +
+                $"proved instead that the worker never ran without it. bwrap said: {bwrapOutput.Trim()}");
+        }
+
+        /// <summary>Runs the script in the sandbox (or proves it never ran) and returns the run.</summary>
+        public static LiveRun Run(string workerRoot, string script, WorkerProcessLimits? limits = null)
+        {
+            var (bwrap, arguments) = Command(workerRoot, "/bin/sh", script, limits);
+            return Execute(workerRoot, bwrap, arguments);
         }
 
         /// <summary>Runs a command on the host, outside any sandbox, as a control.</summary>
@@ -332,10 +371,10 @@ public sealed class BwrapEscapeTests
 
             var run = Live.Run(root.Path, script);
 
-            Assert.Contains("SANDBOX-STARTED", run.Output);
-            Assert.Contains("READ-FAILED", run.Output);
             Assert.DoesNotContain("READ-SUCCEEDED", run.Output);
             Assert.DoesNotContain(secret, run.Output);
+            if (!run.Sandboxed) return; // proved: the worker never ran, so it read nothing
+            Assert.Contains("READ-FAILED", run.Output);
             Assert.Contains("DONE", run.Output);
         }
         finally { File.Delete(sentinel); }
@@ -354,14 +393,15 @@ public sealed class BwrapEscapeTests
 
         var run = Live.Run(root.Path, script);
 
-        Assert.Contains("DONE", run.Output);
         var processes = run.Output.Split('\n')
             .Where(l => l.StartsWith("PID ", StringComparison.Ordinal))
             .Select(l => l[4..].Trim().Split(' ', 2))
             .Select(p => (Pid: int.Parse(p[0]), Name: p.Length > 1 ? p[1] : string.Empty))
             .ToList();
-        Assert.NotEmpty(processes);
         Assert.DoesNotContain(processes, p => p.Pid == hostPid);
+        if (!run.Sandboxed) { Assert.Empty(processes); return; } // proved: the worker never ran, so it listed nothing
+        Assert.Contains("DONE", run.Output);
+        Assert.NotEmpty(processes);
         Assert.Contains(processes, p => p.Pid == 1);
         var sandboxPrograms = new[] { "bwrap", "prlimit", "sh", "dash", "bash", "cat", "" };
         foreach (var (pid, name) in processes)
@@ -386,10 +426,11 @@ public sealed class BwrapEscapeTests
 
             var run = Live.Run(root.Path, "echo SANDBOX-STARTED; env; echo DONE");
 
-            Assert.Contains("DONE", run.Output);
-            Assert.Contains("PATH=", run.Output); // the worker did print its environment
             Assert.DoesNotContain(name, run.Output);
             Assert.DoesNotContain(value, run.Output);
+            if (!run.Sandboxed) return; // proved: the worker never ran, so it received nothing
+            Assert.Contains("DONE", run.Output);
+            Assert.Contains("PATH=", run.Output); // the worker did print its environment
         }
         finally { Environment.SetEnvironmentVariable(name, null); }
     }
@@ -406,16 +447,19 @@ public sealed class BwrapEscapeTests
         static string Fill(long bytes) =>
             $"echo SANDBOX-STARTED; x=$(head -c {bytes} /dev/zero | tr '\\0' a) || echo FILL-FAILED; echo \"FILLED ${{#x}}\"";
 
-        var small = Live.Run(root.Path, Fill(1024 * 1024), limits);
-        Assert.Equal(0, small.ExitCode);
-        Assert.Contains("FILLED 1048576", small.Output);
-
         const long over = 4 * limit;
         var run = Live.Run(root.Path, Fill(over), limits);
 
         var completed = run.ExitCode == 0 && run.Output.Contains($"FILLED {over}", StringComparison.Ordinal);
         Assert.False(completed, $"The worker filled {over} bytes under a data limit of {limit} bytes and completed: {run.Output.Trim()}");
         Assert.DoesNotContain($"FILLED {over}", run.Output);
+        if (!run.Sandboxed) return; // proved: the worker never ran, so it filled nothing
+
+        File.Delete(Live.RanMarker(root.Path));
+        var small = Live.Run(root.Path, Fill(1024 * 1024), limits);
+        Assert.True(small.Sandboxed);
+        Assert.Equal(0, small.ExitCode);
+        Assert.Contains("FILLED 1048576", small.Output);
     }
 
     // AC6: a worker that sleeps past a short timeout is reported as timed out within a bounded window,
@@ -433,11 +477,26 @@ public sealed class BwrapEscapeTests
         var result = await runner.CallAsync(timeout: timeout);
         clock.Stop();
 
-        Assert.Equal(WorkerCallStatus.TimedOut, result.Status);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), $"The call took {clock.Elapsed}, more than 20 seconds.");
+        if (result.Status != WorkerCallStatus.TimedOut)
+        {
+            // bwrap exited before the timeout. That is acceptable only if the sandbox cannot be created
+            // here and the worker never ran: run the same argv directly to get bwrap's error.
+            Assert.Equal(WorkerCallStatus.Completed, result.Status);
+            Assert.NotEqual(0, result.ExitCode);
+            Assert.False(File.Exists(Live.RanMarker(root.Path)), "bwrap exited early, yet the worker's first command ran.");
+            Assert.Empty(Holders(marker));
+            var direct = Live.Execute(root.Path, bwrap, arguments);
+            Assert.False(direct.Sandboxed, $"bwrap exited before the timeout with exit {result.ExitCode}, yet it can run the worker: {direct.Output.Trim()}");
+            Assert.False(IsAlive(result.ProcessId), $"The bwrap process {result.ProcessId} is still alive.");
+            Assert.Empty(Holders(marker));
+            return;
+        }
+
         Assert.True(result.TimedOut);
         Assert.Null(result.ExitCode);
         Assert.True(clock.Elapsed >= timeout - TimeSpan.FromMilliseconds(100), $"Returned after {clock.Elapsed}, before the {timeout} timeout.");
-        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), $"The timeout result took {clock.Elapsed}, more than 20 seconds.");
+        Assert.True(File.Exists(Live.RanMarker(root.Path)), "The call timed out, but the worker never started in the sandbox.");
 
         // The bwrap process is gone (or a zombie being reaped), and no process runs the worker's sleep.
         var deadline = Stopwatch.StartNew();

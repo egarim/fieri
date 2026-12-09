@@ -91,13 +91,15 @@ What works today:
 - `Fieri.Code.Apply` (Write effect, T-FIE-34) applies an already-approved patch on a new local `agent/change-*` branch with one local commit, git hooks off. It never pushes, fetches or touches a remote or `main`, and it does not approve, generate or score patches. It runs only when the `--policy` lists it and has a write root containing the repository (see below).
 - An optional MCP stdio server (`src/Fieri.Mcp`) exposes `analyze`, `validate_plan` and `run_plan` over JSON-RPC 2.0, limited by the `--policy` given at startup (see below).
 - An optional worker process (`fieri worker --token <token>`) speaks length-framed JSON over stdin/stdout with a 4-byte little-endian length prefix, a 1 MiB message size limit and a per-session token. It is disabled by default and no other command starts it (see below).
-- `fieri skill add|approve|revoke|list|reviewers` keeps durable approved memory in an append-only file. A candidate plan is approved only by a fieri review signed by a key different from the run's key; with `--reviewers keys.json`, only a listed reviewer of a different owner approves (T-FIE-37/38). Revocation is by fingerprint, and reuse is checked against the approved plan hash and the current policy (see below).
+- `fieri skill add|approve|revoke|list|reviewers` (`add <plan.json>`, `approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--reviewers keys.json]`, `revoke <fingerprint> [--reason text]`, `list [--reviewers keys.json]`, `reviewers <keys.json>`, each but `reviewers` with an optional `--store store.jsonl`) keeps durable approved memory in an append-only file. It is a store of approved plans, not a sandbox or worker entry point: it never starts a worker or runs C#. A candidate plan is approved only by a fieri review signed by a key different from the run's key; with `--reviewers keys.json`, only a listed reviewer of a different owner approves (T-FIE-37/38). Revocation is by fingerprint, and reuse is checked against the approved plan hash and the current policy (see below).
 - `fieri bench` times three fixed cases (a 10-step echo plan, the self-check plan, and 10 direct `echo` processes) and prints JSON with the median and p95 in ms and the commit, SDK, OS, architecture and machine. See [performance](docs/PERFORMANCE.md). It measures only those cases.
+- An opt-in, **unreviewed** Linux bwrap (bubblewrap) worker sandbox, `WorkerIsolation=bwrap` (T-FIE-32). It is off by default and has no fallback: a non-Linux host or a missing `bwrap` or `prlimit` refuses the run. Running work in it is reachable from code only (`IsolatedWorkerStarter`): no CLI command or MCP tool runs a plan, a skill or C# inside it. The one CLI contact is `fieri worker-call --worker-isolation bwrap`, a diagnostic that starts the sandboxed worker and sends it a single trusted `echo` request (see below); `fieri run`, the skill commands and the MCP server never use the sandbox.
+- An opt-in, **unreviewed** C# skill runner, `ScriptSkillRunner` (T-FIE-39), described in [running an approved C# skill](docs/CSHARP-EXECUTION.md). It is disabled by default, runs a skill only inside bwrap on Linux after a trust anchor, a reviewer-signed approval and an input-schema check all pass, and is reachable from code only: no CLI command, plan, capability or MCP tool uses it.
 
-What is not provided today:
+Neither the bwrap sandbox nor the C# skill runner has been independently reviewed (R-SEC1), so neither is evidence of isolation. Keep both off in real use until that review has been done.
 
-- OS sandboxing of any kind.
-- Arbitrary C# execution. Plans are not compiled or run as C#, and the script worker is disabled.
+What is still missing:
+
 - A trust anchor for approved memory by default. Without `--reviewers`, the skill store (below) requires that a review signed by a key other than the run's key approves a candidate, but it does not know whose keys those are. With `--reviewers`, the user's own reviewers file is the anchor; Fieri does not write or distribute it.
 - A trusted reviewer registry or key distribution. `fieri review` can sign a review with a different key, but deciding whose key to trust is outside the runtime. Key generation and distribution are not provided.
 - Independent reviewer authentication, or performance evidence beyond the executor-overhead bench below.
@@ -194,7 +196,7 @@ The step runs only with a `--policy` that lists `Fieri.Code.Apply` in `allowedCa
 
 Each message is a 4-byte little-endian unsigned length prefix followed by exactly that many UTF-8 bytes of JSON. A request is `{"id": ..., "token": "<session token>", "capability": "echo", "arguments": {"message": "..."}}`; the response carries the same `id` and either a `result` or a structured `error`. The token is checked before the capability is resolved or executed. A declared length above the 1 MiB limit is refused from the prefix alone, before the payload is read or parsed, and the session then ends.
 
-The worker process is not a sandbox. Untrusted code must run only under OS-enforced isolation. The token is a per-session protocol check, not authentication of a person, and the worker executes only host-registered capabilities.
+The worker process is not a sandbox. Untrusted code must run only under OS-enforced isolation. `fieri worker-call [--worker-isolation default|mxc|bwrap] [--root dir] message` starts a worker in the chosen isolation mode, sends it one `echo` request and prints the answer; it is a diagnostic, not a way to run plans or C#. The `bwrap` mode is the opt-in, unreviewed Linux sandbox described above, and it refuses (exit code 3) rather than fall back to a plain process. The token is a per-session protocol check, not authentication of a person, and the worker executes only host-registered capabilities.
 
 ## Quick start
 
@@ -220,6 +222,7 @@ Which platforms have really run restore, build and test is recorded in the [veri
 - [Factory handover](docs/FACTORY.md) — implementation order, acceptance gates and the handover prompt.
 - [Signed evidence](docs/SIGNED-EVIDENCE.md) — the signed evidence and independent review contract.
 - [Skill store](docs/SKILL-STORE.md) — durable approved memory: cross-key approval, revocation and the reuse replay check.
+- [Running an approved C# skill](docs/CSHARP-EXECUTION.md) — the opt-in, unreviewed C# skill runner and its checks.
 - [Implementation status](docs/IMPLEMENTATION-STATUS.md) — reproducible build, test and CLI records.
 - [Verification matrix](docs/VERIFICATION-MATRIX.md) — which platforms have run restore, build and test.
 - [Performance](docs/PERFORMANCE.md) — what `fieri bench` measures, one real run, and what it does not show.

@@ -380,3 +380,17 @@ State: tests written. **The sandbox is still not tested and not verified.** On t
   - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
   - `dotnet test Fieri.slnx -c Release`: Passed: 464, Failed: 0, Skipped: 3, Total: 467.
   - The 3 skipped are the T-FIE-32 live sandbox tests ("Not run: bwrap cannot create a sandbox on this host (exit 1): … No permissions to create new namespace …"). None of the T-FIE-40 tests is skipped.
+
+## C# skill escape tests under bubblewrap (T-FIE-44)
+
+State: tests written. **C# skill isolation is not tested and not verified**: on the only host where these tests ran, bwrap cannot create a sandbox, so every live test passed on the fail-closed outcome and no escape check ran inside a sandbox. `src/Fieri.Compiler/ScriptSkill.cs` is unchanged (no live test reached a point where it could show a defect); no file under `src/` changed. Tests in `tests/Fieri.Tests/ScriptSkillEscapeTests.cs`; description in `docs/SANDBOX-ESCAPE-TESTS.md`, "C# skills under bwrap (T-FIE-44)".
+
+- Live tests (`[LinuxBwrapFact]`, real C# skill, real `ScriptSkillRunner` and process starter, real bwrap): `Control_BenignSkill_SandboxedOrRefused`, `Live_HomeFileRead_Denied`, `Live_HomeDirectoryListing_Denied`, `Live_NetworkConnect_Denied`, `Live_HostEnvironment_Absent`, `Live_WriteOutsideSkillDirectory_Denied`, `Live_ProcessSpawn_Denied`, `Live_HostProcesses_Hidden`, `Live_MemoryLimit_Enforced`, `Live_Timeout_Enforced`. Each passes only on the blocked outcome or the fail-closed outcome (failed run with bwrap's namespace error, no skill output, marker file absent).
+- Plain tests (in-process starter, every OS): `FailClosedBwrapStartDenied`, `FailClosedBwrapMissing`, `FakeArgvIsClosed`, `FakeArgvHasNetworkUnshared`, `FakeArgvIgnoresInput`. Not checked by a deliberate break of the runner (no bite check was run).
+- Spec gap, open: the spec asks `FakeArgvIsClosed` for a `--ro-bind` of the skill directory and no host path outside it. The runner binds the run directory holding the skill writable (`--bind`) and binds the system paths read-only, so that does not hold as written; changing it needs a runner change the spec allows only after a live test proves a defect. The test asserts what the runner does: the run directory is the only writable bind, every other bind is a read-only system path or the dotnet directory, nothing binds `/` or `$HOME`.
+- Per host:
+  - Host A: Linux x86_64, kernel 7.0.0-44-generic, bubblewrap at `/usr/bin/bwrap`, `prlimit` at `/usr/bin/prlimit`, .NET SDK 10.0.115 (`/usr/lib/dotnet`), not root; commit 02eac06 plus this change. bwrap: "No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces." This host denies bwrap namespace creation.
+    - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
+    - `ScriptSkillEscapeTests`: all 15 ran, Passed 15, Failed 0, Skipped 0. The 10 live tests passed **on the fail-closed outcome only** (bwrap refused, the skill printed nothing, its marker was absent); the 5 plain tests passed.
+    - `dotnet test Fieri.slnx -c Release`: Passed 493, Failed 0, Skipped 8, Total 501. The 8 skipped are the 5 Windows Job Object tests and the 3 T-FIE-32 live bwrap tests (their own probe-based skip); none of the T-FIE-44 tests is skipped.
+  - No host with working unprivileged user namespaces has run these tests yet. Until one does and the live tests pass there on the blocked outcome, nothing here moves C# skills up a state for isolation.

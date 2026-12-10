@@ -21,8 +21,12 @@ namespace Fieri.Mcp;
 /// <c>trustedRepositories</c>. With no policy, or an untrusted start folder, such a plan is refused with an error result
 /// before any step runs. With no policy every <c>run_plan</c> is refused. <paramref name="testRunner"/> starts the
 /// test runners (default <see cref="TestRunnerProcess"/>, logging to <paramref name="log"/>).
+/// T-FIE-47: with a <paramref name="skillStore"/> (<c>--skill-store</c>, optionally with <c>--reviewers</c> as its
+/// <see cref="SkillStore.Reviewers"/>) two read-only tools are added: <c>list_skills</c> and <c>check_skill</c>. They
+/// only read the store's records; no tool adds, approves, revokes or runs a skill. Without a store the tool list
+/// is unchanged.
 /// </summary>
-public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWriter log, IProcessRunner? testRunner = null)
+public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWriter log, IProcessRunner? testRunner = null, SkillStore? skillStore = null)
 {
     const int ParseError = -32700;
     const int InvalidRequest = -32600;
@@ -35,6 +39,7 @@ public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWr
     readonly string workingDirectory = Path.GetFullPath(workingDirectory ?? throw new ArgumentNullException(nameof(workingDirectory)));
     readonly TextWriter log = log ?? throw new ArgumentNullException(nameof(log));
     readonly IProcessRunner? testRunner = testRunner;
+    readonly SkillStore? skillStore = skillStore;
 
     public async Task RunAsync(Stream input, Stream output, CancellationToken token = default)
     {
@@ -126,6 +131,8 @@ public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWr
                 "analyze" => AnalyzeTool(arguments, token),
                 "validate_plan" => ValidatePlanTool(arguments),
                 "run_plan" => await RunPlanToolAsync(arguments, token),
+                "list_skills" when skillStore is not null => ListSkillsTool(skillStore),
+                "check_skill" when skillStore is not null => CheckSkillTool(skillStore, arguments),
                 _ => (true, ErrorText($"Unknown tool '{name}'.")),
             };
         }
@@ -210,6 +217,94 @@ public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWr
         return (false, manifest.ToJsonString());
     }
 
+    // ---- T-FIE-47: read-only skill store tools ----
+
+    (bool IsError, string Text) ListSkillsTool(SkillStore store)
+    {
+        var skills = new JsonArray();
+        foreach (var entry in store.List())
+            skills.Add(SkillJson(store, entry));
+        var listing = new JsonObject { ["store"] = store.Location, ["reviewers"] = store.Reviewers is not null, ["skills"] = skills };
+        return (false, listing.ToJsonString());
+    }
+
+    (bool IsError, string Text) CheckSkillTool(SkillStore store, JsonElement arguments)
+    {
+        if (arguments.ValueKind != JsonValueKind.Object ||
+            !arguments.TryGetProperty("name", out var nameElement) || nameElement.ValueKind != JsonValueKind.String ||
+            string.IsNullOrWhiteSpace(nameElement.GetString()))
+            return (true, ErrorText("'name' must be a skill name or fingerprint."));
+
+        // A name matches the label of a live skill; the latest added wins. A fingerprint matches any entry, also a revoked one.
+        var name = nameElement.GetString()!.Trim();
+        var matches = store.List().Where(e => string.Equals(SkillLabels(e).Name, name, StringComparison.Ordinal)).ToArray();
+        var entry = matches.LastOrDefault() ?? store.Find(name);
+        if (entry is null)
+            return (false, new JsonObject
+            {
+                ["found"] = false,
+                ["name"] = name,
+                ["message"] = $"No skill named '{name}' is in the store.",
+            }.ToJsonString());
+
+        var details = SkillJson(store, entry);
+        // The replay check under the startup --policy only reads the store; nothing runs.
+        if (policy is null)
+        {
+            details["replayable"] = false;
+            details["replayRefusal"] = "there is no policy.";
+        }
+        else
+        {
+            details["replayable"] = store.CanReplay(entry.Fingerprint, policy, workingDirectory);
+            details["replayRefusal"] = store.ReplayRefusal;
+        }
+        return (false, new JsonObject { ["found"] = true, ["name"] = name, ["matches"] = Math.Max(matches.Length, 1), ["skill"] = details }.ToJsonString());
+    }
+
+    static JsonObject SkillJson(SkillStore store, SkillEntry entry)
+    {
+        var (name, title, version) = SkillLabels(entry);
+        var json = new JsonObject
+        {
+            ["name"] = name,
+            ["title"] = title,
+            ["version"] = version,
+            ["fingerprint"] = entry.Fingerprint,
+            ["status"] = entry.Status.ToString().ToLowerInvariant(),
+            ["capabilities"] = new JsonArray([.. entry.Capabilities.Select(c => (JsonNode?)c)]),
+            ["addedAt"] = entry.AddedAt,
+            ["approvedAt"] = entry.ApprovedAt,
+            ["revokedAt"] = entry.RevokedAt,
+        };
+        if (store.Reviewers is not null)
+        {
+            // An approval that no longer satisfies the --reviewers file does not count.
+            var refusal = store.AnchorRefusal(entry);
+            json["reusable"] = entry.Approved && refusal is null;
+            json["anchorRefusal"] = refusal;
+        }
+        return json;
+    }
+
+    // The optional top-level "name", "title" and "version" of the stored plan. They are labels only: the plan
+    // codec ignores them and they are not part of the fingerprint.
+    static (string? Name, string? Title, string? Version) SkillLabels(SkillEntry entry)
+    {
+        try
+        {
+            if (JsonNode.Parse(entry.Plan) is not JsonObject plan) return (null, null, null);
+            return (Label(plan, "name"), Label(plan, "title"), Label(plan, "version"));
+        }
+        catch (JsonException)
+        {
+            return (null, null, null);
+        }
+
+        static string? Label(JsonObject plan, string key) =>
+            plan[key] is JsonValue value && value.GetValueKind() is JsonValueKind.String or JsonValueKind.Number ? value.ToString() : null;
+    }
+
     static JsonObject ValidatePlan(JsonElement plan)
     {
         if (plan.ValueKind != JsonValueKind.Object)
@@ -276,7 +371,7 @@ public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWr
         };
     }
 
-    static JsonObject ToolsListResult()
+    JsonObject ToolsListResult()
     {
         static JsonObject Schema(params (string Name, string Type)[] properties)
         {
@@ -303,7 +398,7 @@ public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWr
             ["inputSchema"] = inputSchema,
         };
 
-        return new JsonObject
+        var result = new JsonObject
         {
             ["tools"] = new JsonArray
             {
@@ -327,6 +422,18 @@ public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWr
                     Schema(("steps", "array"))),
             },
         };
+        if (skillStore is not null)
+        {
+            // T-FIE-47: read-only. There is no tool that adds, approves, revokes or runs a skill.
+            var tools = result["tools"]!.AsArray();
+            tools.Add(Tool("list_skills",
+                "Read-only: list the live skills of the --skill-store (name, title, version, fingerprint, status). Nothing is changed or run.",
+                Schema()));
+            tools.Add(Tool("check_skill",
+                "Read-only: show one skill of the --skill-store by name or fingerprint, or report that it is absent. Nothing is changed or run.",
+                Schema(("name", "string"))));
+        }
+        return result;
     }
 
     static string ErrorText(string message) => new JsonObject { ["error"] = message }.ToJsonString();

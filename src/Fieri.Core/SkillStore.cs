@@ -77,6 +77,15 @@ public abstract class SkillStore
     /// </summary>
     public TrustedKeys? Reviewers { get; set; }
 
+    string? replayRefusal;
+
+    /// <summary>
+    /// T-FIE-47: why the most recent replay check on this instance (<see cref="TryReplay"/>, <see cref="CanReplay"/>
+    /// or <see cref="ReplayAsync"/>) refused, or null when it allowed the replay or none has run. Read-only: only
+    /// the replay check sets it, and reading it runs nothing.
+    /// </summary>
+    public string? ReplayRefusal => Volatile.Read(ref replayRefusal);
+
     /// <summary>Where the records live: an absolute file path, or <c>memory</c>.</summary>
     public abstract string Location { get; }
 
@@ -263,7 +272,15 @@ public abstract class SkillStore
     }
 
     // Null when the replay is allowed (skill and plan are then set); otherwise the reason, with both null.
+    // The outcome is kept in ReplayRefusal.
     string? ReplayCheck(string fingerprint, RunPolicy policy, string? writeBase, out SkillEntry? skill, out Plan? plan)
+    {
+        var refused = Check(fingerprint, policy, writeBase, out skill, out plan);
+        Volatile.Write(ref replayRefusal, refused);
+        return refused;
+    }
+
+    string? Check(string fingerprint, RunPolicy policy, string? writeBase, out SkillEntry? skill, out Plan? plan)
     {
         ArgumentNullException.ThrowIfNull(policy);
         skill = null;

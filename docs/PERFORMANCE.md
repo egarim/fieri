@@ -55,3 +55,88 @@ What it does not show:
 - It makes no claim about other plans, other capabilities, other machines, or Fieri compared with any other tool.
 - It does not benchmark isolation, untrusted code or malicious plans. Nothing like that exists to measure (R-SEC1).
 - A single sample is a single sample, and the timings come from a shared container. Use `--repeat` above 1 and read the p95 and the raw samples, not only the median.
+
+## Extended cases and baseline comparison (T-FIE-46)
+
+Two flags were added. Without them, `fieri bench` runs the same three cases and prints the same JSON as before.
+
+```sh
+dotnet run --project src/Fieri.Cli -- bench --extended                          # 3 default cases + 2 extended cases
+dotnet run --project src/Fieri.Cli -- bench --extended > baseline.json          # save a baseline
+dotnet run --project src/Fieri.Cli -- bench --extended --compare baseline.json  # compare a later run with it
+```
+
+### `--extended`
+
+After the three default cases, in this order:
+
+| Case | Steps | What one timed run does |
+|---|---|---|
+| `worker-protocol-echo-10` | 10 | 10 length-framed `echo` requests (token, id, capability, arguments) are read by a `Fieri.Core.WorkerServer` session from an in-memory stream. The session checks the token, validates the input and output schemas and writes 10 framed responses, and the bench then checks every response. The session runs **in this process**. No worker process is started, so this measures the protocol's framing and checks, not process start-up or isolation. |
+| `skill-store-lookup-100` | 100 | 100 `Find(fingerprint)` lookups in a `MemorySkillStore` that holds 100 pending candidates (one-step echo plans, each with its own fingerprint). Filling the store happens once and is not timed. `Find` re-reads and re-parses every record line on each call, so a lookup costs time proportional to the store's size. |
+
+A failing run in an extended case stops the bench with exit code 1, the same as a default case. Every case in the output, default or extended, carries `"result": "Passed"`: a case that fails is never reported, the bench stops instead.
+
+### `--compare baseline.json`
+
+The baseline is the JSON a previous `fieri bench` run printed. A relative path is resolved from the current directory. Only these fields are read:
+
+```json
+{
+  "commit": "…",
+  "sdk": "10.0.115", "os": "Ubuntu 24.04.1 LTS", "arch": "Arm64", "machine": "e28356a25b01",
+  "cases": [ { "name": "echo-10", "medianMs": 0.051 }, … ]
+}
+```
+
+`sdk`, `os`, `arch` and `machine` must be present, each a string or null. `cases` must be an array where every case has a non-empty, unique `name` and a finite, non-negative `medianMs`. Other fields, such as `p95Ms` and `samplesMs`, are allowed and ignored. A missing, unreadable or malformed baseline exits with code 2 before any case runs.
+
+**The same-environment rule.** The environment fingerprint is the four fields `sdk`, `os`, `arch` and `machine`. `commit` is not part of it, because comparing commits is the point. A regression is judged only when all four match the current run exactly. Then the comparison verdict is `same-environment`. Otherwise the verdict is `different-environment`, the outcome and every case are `not-judged`, no case is called a regression, and the exit code is 0: the mismatch is reported, but it does not fail the comparison. A timing from another machine, OS, architecture or SDK says nothing about this change.
+
+**Regression.** In the same environment, a case regresses when its current `medianMs` is above **1.5 ×** the baseline median **and** more than **1 ms** above it. The floor stops sub-millisecond jitter in cases such as `echo-10` from counting. If any case regresses, the verdict stays `same-environment`, the outcome is `regression`, the regressed case ids are listed in `regressions` and on stderr, and the exit code is **3**.
+
+**Output.** The usual JSON is printed with one extra top-level key, `comparison`:
+
+| Key | Meaning |
+|---|---|
+| `baseline` | the baseline's full path |
+| `baselineCommit` | the baseline's `commit` |
+| `sameEnvironment` | true when `sdk`, `os`, `arch` and `machine` all match |
+| `environmentDifferences` | `{ field, baseline, current }` for each field that differs |
+| `regressionRatio`, `regressionFloorMs` | 1.5 and 1.0 |
+| `verdict` | `same-environment` or `different-environment` |
+| `outcome` | `no-regression` or `regression` (same environment), `not-judged` (different environment) |
+| `regressions` | names of the regressed cases |
+| `cases` | `{ name, status, baselineMedianMs, currentMedianMs }` per case. `status` is `ok`, `regression`, `not-judged` (environments differ), `not-in-baseline` (ran now, absent from the baseline) or `not-run` (in the baseline, not run now, for example an extended case without `--extended`) |
+
+stderr ends with a one-line verdict, for example `fieri bench: same environment, regression against /path/baseline.json: direct-echo-10` or `fieri bench: different environment from /path/baseline.json (os); no regression is judged`.
+
+Exit codes: 0 means a run with no regression, or environments that differ. 1 means a case failed. 2 means bad arguments or a bad baseline. 3 means a regression in the same environment.
+
+### Real runs with `--extended` and `--compare`
+
+All four runs used the committed code at `3ef0fd1` with nothing uncommitted. Each one is a run of the Release build, made with `dotnet build Fieri.slnx -c Release`, from the repository root. Environment: `sdk` `10.0.115`, `os` `Ubuntu 24.04.1 LTS`, `arch` `Arm64`, in a container. The self-check ran for real, with other work on the machine. To repeat them:
+
+```sh
+dotnet src/Fieri.Cli/bin/Release/net10.0/Fieri.Cli.dll bench --extended --warmup 1 --repeat 3 > baseline.json
+dotnet src/Fieri.Cli/bin/Release/net10.0/Fieri.Cli.dll bench --extended --warmup 1 --repeat 3 --compare baseline.json
+```
+
+With `--warmup 1 --repeat 3`, the first run exited 0 with every case `Passed`. The second run, against that output, exited 0. Its verdict was `same-environment`, its outcome `no-regression`, and stderr ended with `fieri bench: same environment as <path>/baseline.json, no regression`.
+
+| Case | Steps | baseline `medianMs` | compared run `medianMs` |
+|---|---|---|---|
+| `echo-10` | 10 | 0.044 | 0.133 |
+| `self-check` | 3 | 43497.524 | 48143.648 |
+| `direct-echo-10` | 10 | 16.178 | 8.2 |
+| `worker-protocol-echo-10` | 10 | 0.154 | 0.066 |
+| `skill-store-lookup-100` | 100 | 121.847 | 124.584 |
+
+With `--warmup 0 --repeat 1`, using the same two commands with those flags, the first run exited 0 with every case `Passed`. The second run exited **3**: its verdict was `same-environment`, its outcome `regression`, and stderr ended with `fieri bench: same environment, regression against <path>/baseline.json: echo-10`. `echo-10` went from 22.747 ms to 71.704 ms. The code had not changed, so this regression is a false alarm, and it shows that one cold sample is noise. Use a warm-up and `--repeat` above 1 for both the baseline and the compared run.
+
+What this shows, and what it does not:
+
+- The in-process worker protocol handled 10 echo requests in well under a millisecond once warm. It does not start a process. The worker numbers do not include starting a `fieri worker` process, and they say nothing about isolation (R-SEC1).
+- 100 lookups in a 100-entry memory store took about 120 ms, roughly 1.2 ms per lookup, because each `Find` re-parses the whole record list. This measures the current store and is not a target.
+- The 1.5× / 1 ms rule catches only large slowdowns, and only when the samples are warm. A `regression` verdict means "look at this", and it is not proof, as the cold run above shows. A `no-regression` verdict does not prove that there is no smaller slowdown.
+- Regression, no-regression and different-environment verdicts on prepared baselines are covered by `BenchCompareTests`. These docs do not keep any hand-edited baseline files.

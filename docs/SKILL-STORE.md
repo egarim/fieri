@@ -99,6 +99,10 @@ store path is a symbolic link, it is refused.
 Any error returns `false` (fail closed). Execution keeps its own checks: the policy, the plan's rights
 and the process allow-list.
 
+`SkillStore.ReplayRefusal` (T-FIE-47) is a read-only property: the reason the most recent replay check on
+that store instance (`TryReplay`, `CanReplay` or `ReplayAsync`) refused, or null when it allowed the replay
+or no check has run yet. Only the replay check sets it; it has no setter, and reading it runs nothing.
+
 ## Trust anchor: listed reviewers (T-FIE-37)
 
 Without an anchor, any two different keys can approve. A library caller can narrow that by setting
@@ -172,6 +176,47 @@ not exist is not created.
 
 `SkillStore.AnchorRefusal(entry)` is the library form of the list check: null when no anchor is set or
 the entry is not approved, otherwise the same reason `Matches` and the replay check would refuse with.
+
+## Read-only MCP tools (T-FIE-47)
+
+The optional MCP server (`src/Fieri.Mcp`) can read a skill store:
+
+```sh
+fieri mcp --policy policy.json --skill-store skills.jsonl [--reviewers keys.json]
+```
+
+`--skill-store <file>` names the store file (relative to the folder the server starts in). `--reviewers
+<keys.json>` is optional, is accepted only together with `--skill-store`, and sets the file as
+`SkillStore.Reviewers`, with the same format and checks as on the command line. Both are checked once at
+startup: a malformed reviewers file, or a store that does not load (malformed, a symbolic link), prints the
+reason on stderr and exits 1 before anything is served; `--reviewers` without `--skill-store` is a usage
+error (exit 2). A store file that does not exist is an empty store and is not created. The store is read
+again on every call, so records appended by `fieri skill` while the server runs are seen.
+
+With `--skill-store` the server adds two **read-only** tools to `analyze`, `validate_plan` and `run_plan`.
+They only read the store's records: nothing is added, approved, revoked or run, and the store file is not
+written. There is no `add_skill`, `approve_skill`, `revoke_skill` or `run_skill` tool; approving a skill
+stays a `fieri skill approve` step with an independent review (R-NOREG1). Without `--skill-store` the tool
+list is unchanged.
+
+- `list_skills` takes `{}` and returns `{"store": <full path>, "reviewers": true|false, "skills": [...]}`
+  with the live (pending and approved) entries in the order they were added, like `skill list`.
+- `check_skill` takes `{"name": "..."}`, a skill name or a fingerprint. A name matches the `name` label of a
+  live entry (the latest added wins; `matches` counts them); a fingerprint matches any entry, also a revoked
+  one. A found skill returns `{"found": true, "name", "matches", "skill": {...}}`. An unknown name returns
+  `{"found": false, "name", "message": "No skill named '...' is in the store."}`, which is not an error.
+  The `skill` object also carries `replayable` and `replayRefusal`: the replay check (`CanReplay`, then
+  `ReplayRefusal`) under the startup `--policy`, with the start folder as the write base. It is a check only;
+  nothing runs.
+
+Each skill is shown as `name`, `title`, `version`, `fingerprint`, `status`, `capabilities`, `addedAt`,
+`approvedAt` and `revokedAt`; with `--reviewers`, also `reusable` and `anchorRefusal` as in `skill list
+--reviewers`. `name`, `title` and `version` are optional top-level string (or number) members of the stored
+plan JSON, for example `{"name": "demo", "title": "Demo echo skill", "version": "1.2.0", "steps": [...]}`;
+they are null when the plan has none. They are **labels only**: the plan codec ignores them and they are not
+part of the fingerprint, so two plans that differ only in their labels have the same fingerprint, and the
+first one added keeps its labels. A name is not an identity; the fingerprint is. Tests:
+`tests/Fieri.Tests/McpSkillToolsTests.cs`.
 
 ## What this is not
 

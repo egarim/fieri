@@ -24,7 +24,8 @@ public static class Program
     const string Usage =
         "Usage: fieri run [--policy policy.json] [--sign key] plan.json | " +
         "fieri verify-evidence [--trusted-keys keys.json] [--require host-run] evidence.json | " +
-        "fieri sign evidence.json --key key [--out signed.json] | fieri public-key key | fieri review evidence.json --key reviewer.key | " +
+        "fieri sign evidence.json --key key [--out signed.json] | fieri public-key key | " +
+        "fieri key new file | fieri key entry file --key-id id --owner name [--role role] | fieri review evidence.json --key reviewer.key | " +
         "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N] | " +
         "fieri skill add|approve|revoke|list ... | fieri worker --token <token> | " +
         "fieri worker-call [--worker-isolation default|mxc|bwrap] [--root dir] message";
@@ -81,6 +82,8 @@ public static class Program
                         return await SignCommandAsync(args, stdout, stderr, workingDirectory, token);
                     case "public-key":
                         return await PublicKeyAsync(args, stdout, stderr, workingDirectory);
+                    case "key":
+                        return await KeyCommand.RunAsync(args, stdout, stderr, workingDirectory, token);
                     case "review":
                         return await ReviewAsync(args, stdout, stderr, workingDirectory, token);
                     case "run":

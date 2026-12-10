@@ -134,7 +134,17 @@ fieri review evidence.json --key reviewer.key
 - `fieri verify-evidence <signed-evidence.json>` needs only the public key the evidence carries. It reports `environment mismatch` when the recorded commit differs from the current checkout, `signature mismatch` when the Ed25519 signature does not verify (for example after tampering or when a different key's signature was substituted), and `plan fingerprint mismatch` when `planHash` does not match the plan named by the evidence. It prints the attestation kind (`host-checked`, or `host-run` for legacy run evidence). With `--require host-run` it refuses host-checked evidence. On success it prints `signature OK`, the attestation and `plan fingerprint OK` and exits `0`.
 - `fieri review <signed-evidence.json> --key <reviewer.key>` verifies the evidence signature and signs an attestation with the reviewer's key, writing it next to the evidence as `<name>.review.json` (for example `evidence.review.json`). The review file carries the evidence identity, the reviewer's public key, and a signature over the canonical review content. Using the same key that signed the run is refused as `self-review refused`, and no review file is created or modified.
 
-Keys are Ed25519 private key files with Unix mode **600** (owner read and write only). A file with looser permissions is refused with a diagnostic that names mode 600, and the plan does not run for `run --sign`. The file may hold a base64 32-byte seed, 64 hex characters, or a PKCS#8 Ed25519 key in PEM or DER form. Fieri never generates or distributes keys and never prints private key material. Signing and verification use only .NET built-in cryptography and implement Ed25519 as specified by RFC 8032.
+Keys are Ed25519 private key files with Unix mode **600** (owner read and write only). A file with looser permissions is refused with a diagnostic that names mode 600, and the plan does not run for `run --sign`. The file may hold the raw 32-byte seed, a base64 32-byte seed, 64 hex characters, or a PKCS#8 Ed25519 key in PEM or DER form. Fieri never distributes keys and never prints private key material.
+
+Two commands make and list a key (T-FIE-48):
+
+```sh
+fieri key new dev.key
+fieri key entry dev.key --key-id dev-1 --owner ana --role reviewer
+```
+
+- `fieri key new <file>` writes a new random 32-byte Ed25519 seed (from the operating system's cryptographic random generator) to `<file>`, created with mode **600**, and prints **only the public key** (base64, one line). It refuses a path that already exists, including a symbolic link, exits non-zero and leaves that file unchanged.
+- `fieri key entry <file> --key-id <id> --owner <name> [--role <role>]` prints one trusted-keys entry for the key in `<file>` (mode 600): one line, a JSON array holding `{"keyId", "publicKey", "owner", "roles"}`, with the **public half only**. `--role` is `runner` or `reviewer` and may be repeated; without it the entry has no `roles` and is a runner. It writes no file: adding the entry to a trusted-keys or reviewers file stays the user's own step. Signing and verification use only .NET built-in cryptography and implement Ed25519 as specified by RFC 8032.
 
 Signed evidence is evidence of integrity, not of identity: verification trusts the public key embedded in the file, and `fieri` has no key registry or trust anchor. A review says a second key signed the evidence identity; it is not authentication of a person and it does not approve the run. The full contract, including canonicalization and the review file shape, is in [signed evidence](docs/SIGNED-EVIDENCE.md).
 

@@ -37,9 +37,20 @@ The full JSON shape and the exit codes are in `docs/PERFORMANCE.md`.
 
 Additional tests cover cases missing on either side, bad baselines (exit 2, nothing runs), bad flags, `--help`, and the ratio/floor rule. As in `BenchTests`, the `self-check` case uses a fake process runner in tests. The others run for real.
 
+## Check command
+
+The spec's check (`--filter FullyQualifiedName~BenchCompareTests`) was left out because `~` is not a plain word. This command runs the same tests by name using only plain words:
+
+```
+dotnet test Fieri.slnx -c Release --filter BenchCompareTests
+```
+
+A `--filter` value with no operator means `FullyQualifiedName~<value>` to VSTest. It ran 22 tests, all passed, and they include all five acceptance tests above: `ExtendedAddsWorkerProtocolAndSkillStoreCases`, `DefaultBenchCasesUnchanged`, `CompareSameEnvironmentPasses`, `CompareRegressionExitsThree` and `CompareDifferentEnvironmentRefusesRegression`.
+
 ## Evidence
 
 - `dotnet build Fieri.slnx -c Release`: 0 errors, 0 warnings.
+- `dotnet test Fieri.slnx -c Release --filter BenchCompareTests`: 22 passed, 0 failed.
 - `dotnet test Fieri.slnx -c Release --filter FullyQualifiedName~Bench`: 33 passed, 0 failed.
 - `dotnet test Fieri.slnx -c Release`: Passed 515, Failed 0, Skipped 8 (existing platform-gated tests), Total 523.
 - One real `--extended` run and one `--compare` run are recorded in `docs/PERFORMANCE.md`.

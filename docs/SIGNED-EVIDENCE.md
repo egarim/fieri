@@ -22,12 +22,15 @@ Two attestations are distinguished:
   A file with any group or other permission bits is refused with a diagnostic that names mode 600,
   and the plan does not run.
 - Accepted contents:
+  - the raw 32-byte Ed25519 seed (exactly 32 bytes; what `fieri key new` writes, T-FIE-48),
   - base64 of the 32-byte Ed25519 seed (the canonical form used by the tests),
   - 64 hexadecimal characters of the same seed,
   - a PKCS#8 Ed25519 private key, either PEM (`-----BEGIN PRIVATE KEY-----`) or the same DER bytes
     in base64. This is the format produced by common Ed25519 tools.
-- Fieri never generates, copies or distributes keys, and never prints private key material in any
-  output, log, error or file. Key creation and distribution happen outside Fieri.
+- Fieri never copies or distributes keys, and never prints private key material in any output, log,
+  error or file. The only command that creates a key is `fieri key new` (below), which writes a new
+  mode-600 file and prints the public key alone. Distributing keys and listing them as trusted
+  happen outside Fieri.
 - Signing and verification use only .NET built-in cryptography (SHA-512 and managed arithmetic) and
   implement Ed25519 as specified by RFC 8032. No external package is added.
 
@@ -259,3 +262,40 @@ is refused with exit `1`, a reason on stderr and nothing on stdout.
 With `--trusted-keys`, the limitation in the previous section is narrowed: a wholly re-signed file
 is still internally valid, but it is refused unless the key that re-signed it is one the user listed.
 A listed key shows which registered computer signed; it still does not approve the run.
+
+## `fieri key new <file>` and `fieri key entry <file>` (T-FIE-48)
+
+```sh
+fieri key new dev.key
+fieri key entry dev.key --key-id dev-1 --owner ana --role reviewer
+```
+
+`fieri key new <file>` creates a private key:
+
+- 32 random bytes from the operating system's cryptographic random generator
+  (`RandomNumberGenerator`) are the Ed25519 seed. They are written raw, so the file is exactly
+  32 bytes long.
+- The file is created new with mode **600** (owner read and write only; the mode is set when the
+  file is created, then set to exactly 600 so the umask cannot leave it different). On Windows there
+  are no permission bits, as for every key file.
+- A path that already exists is refused: a file, a directory or a symbolic link (the link is not
+  followed and its target is not created). The command exits `1` with `already exists` on stderr,
+  prints nothing on stdout, and the existing file's bytes are unchanged.
+- On success stdout is **one line: the base64 public key**, the same line `fieri public-key` prints
+  for that file. The seed is never printed, logged or returned; it is cleared from memory after use.
+
+`fieri key entry <file> --key-id <id> --owner <name> [--role <role>]` prints the trusted-keys entry for
+an existing key file (mode 600, any accepted format):
+
+```text
+[{"keyId":"dev-1","publicKey":"<base64 32 bytes>","owner":"ana","roles":["reviewer"]}]
+```
+
+- The line is a one-element JSON array, so it is itself a valid trusted-keys file, and its element
+  is the entry to add to an existing `"keys"` list. It holds the **public half only**.
+- `--role` is `runner` or `reviewer` and may be given twice for both. Without `--role` the entry has
+  no `roles` member, which `TrustedKeys` reads as runner only. An unknown role, or a missing
+  `--key-id` or `--owner`, is a usage error (exit `2`, nothing on stdout).
+- The printed line is checked with the same `TrustedKeys` parser that will later read it.
+- It **writes no file**. Fieri does not add the key to any trusted-keys or reviewers file: deciding
+  that a key is trusted stays a person's step (R-NOREG1).

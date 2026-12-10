@@ -20,7 +20,9 @@ namespace Fieri.Compiler;
 // The skill is then compiled by Roslyn to a DLL on disk (never loaded into this process) and run as
 // `dotnet skill.dll` inside bubblewrap, built by Fieri.Core's BwrapPolicy (--unshare-all, --unshare-net,
 // a fresh per-run directory as the only writable bind, prlimit limits). The input goes in on stdin as
-// canonical JSON. R-SEC1: bwrap isolation has not been verified independently; keep this off until it is.
+// canonical JSON. T-FIE-44: when bwrap itself fails because it cannot create its namespaces, the run is
+// reported as a refusal (SandboxUnavailable, "isolation could not be established"), not as a skill that ran.
+// R-SEC1: bwrap isolation has not been verified independently; keep this off until it is.
 // See docs/CSHARP-EXECUTION.md.
 
 /// <summary>
@@ -52,7 +54,11 @@ public enum ScriptSkillOutcome
     VerificationFailed,
     /// <summary>The input does not match the skill's input schema, or the schema is not supported.</summary>
     InputRejected,
-    /// <summary>The bwrap sandbox is not available (not Linux, or bwrap, prlimit or dotnet not found, or a bad work root).</summary>
+    /// <summary>
+    /// The bwrap sandbox is not available (not Linux, or bwrap, prlimit or dotnet not found, or a bad work root),
+    /// or bwrap started but could not create its namespaces, so isolation could not be established and the
+    /// skill did not run.
+    /// </summary>
     SandboxUnavailable,
     /// <summary>The skill source does not compile.</summary>
     CompileFailed,
@@ -386,7 +392,10 @@ public sealed class ScriptSkillRunner(ScriptSkillOptions? options = null, BwrapS
 
     public ScriptSkillOptions Options => options;
 
-    /// <summary>How many processes this runner has started. Every refusal leaves it unchanged.</summary>
+    /// <summary>
+    /// How many processes this runner has started. Every refusal leaves it unchanged, except a bwrap that
+    /// started and could not create its namespaces (counted: bwrap was started, the skill was not).
+    /// </summary>
     public int ProcessStarts => Volatile.Read(ref processStarts);
 
     /// <summary>
@@ -472,6 +481,10 @@ public sealed class ScriptSkillRunner(ScriptSkillOptions? options = null, BwrapS
 
             Interlocked.Increment(ref processStarts);
             var result = await starter.RunAsync(bwrap, arguments, CanonicalJson.Text(input), options.Timeout, cancellationToken);
+            if (IsIsolationFailure(result))
+                return new ScriptSkillResult(ScriptSkillOutcome.SandboxUnavailable,
+                    $"isolation could not be established: bwrap could not create its namespaces, so the skill did not run (there is no unsandboxed fallback). bwrap said: {result.StandardError.Trim()}",
+                    result.ExitCode, result.StandardOutput, result.StandardError);
             return new ScriptSkillResult(ScriptSkillOutcome.Ran, result.TimedOut ? "the skill timed out and was killed." : null,
                 result.ExitCode, result.StandardOutput, result.StandardError, result.TimedOut);
         }
@@ -483,6 +496,21 @@ public sealed class ScriptSkillRunner(ScriptSkillOptions? options = null, BwrapS
     }
 
     static ScriptSkillResult Refuse(ScriptSkillOutcome outcome, string reason) => new(outcome, reason);
+
+    /// <summary>
+    /// True when bwrap failed before running anything because it could not create its namespaces: a non-zero
+    /// exit, no output, and bwrap's own "bwrap: " error naming a namespace, the uid map or unshare. A skill
+    /// that printed such a line itself would be reported as refused rather than failed; neither succeeds.
+    /// </summary>
+    static bool IsIsolationFailure(ScriptSkillProcessResult result)
+    {
+        if (result.TimedOut || result.ExitCode == 0 || result.StandardOutput.Length != 0) return false;
+        var error = result.StandardError.TrimStart();
+        return error.StartsWith("bwrap: ", StringComparison.Ordinal) &&
+            (error.Contains("namespace", StringComparison.OrdinalIgnoreCase) ||
+             error.Contains("uid map", StringComparison.OrdinalIgnoreCase) ||
+             error.Contains("unshare", StringComparison.OrdinalIgnoreCase));
+    }
 
     /// <summary>The namespaces every skill can use without a using directive.</summary>
     public const string GlobalUsings =

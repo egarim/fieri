@@ -113,22 +113,30 @@ stderr ends with a one-line verdict, for example `fieri bench: same environment,
 
 Exit codes: 0 means a run with no regression, or environments that differ. 1 means a case failed. 2 means bad arguments or a bad baseline. 3 means a regression in the same environment.
 
-### One real run with `--extended`
+### Real runs with `--extended` and `--compare`
 
-`bench --extended --warmup 1 --repeat 5`, exit 0, on commit `19df0981f5618c930ff6b87ea8a9aa4bc6770e9c` with the T-FIE-46 changes uncommitted on top. The run used `sdk` `10.0.115`, `os` `Ubuntu 24.04.1 LTS`, `arch` `Arm64` and `machine` `e28356a25b01` (a container host name). The self-check ran for real here, with other work running on the machine.
+All four runs used the committed code at `3ef0fd1` with nothing uncommitted. Each one is a run of the Release build, made with `dotnet build Fieri.slnx -c Release`, from the repository root. Environment: `sdk` `10.0.115`, `os` `Ubuntu 24.04.1 LTS`, `arch` `Arm64`, in a container. The self-check ran for real, with other work on the machine. To repeat them:
 
-| Case | Steps | `medianMs` | `p95Ms` |
+```sh
+dotnet src/Fieri.Cli/bin/Release/net10.0/Fieri.Cli.dll bench --extended --warmup 1 --repeat 3 > baseline.json
+dotnet src/Fieri.Cli/bin/Release/net10.0/Fieri.Cli.dll bench --extended --warmup 1 --repeat 3 --compare baseline.json
+```
+
+With `--warmup 1 --repeat 3`, the first run exited 0 with every case `Passed`. The second run, against that output, exited 0. Its verdict was `same-environment`, its outcome `no-regression`, and stderr ended with `fieri bench: same environment as <path>/baseline.json, no regression`.
+
+| Case | Steps | baseline `medianMs` | compared run `medianMs` |
 |---|---|---|---|
-| `echo-10` | 10 | 0.051 | 0.483 |
-| `self-check` | 3 | 42259.56 | 49734.577 |
-| `direct-echo-10` | 10 | 9.35 | 11.598 |
-| `worker-protocol-echo-10` | 10 | 0.055 | 0.076 |
-| `skill-store-lookup-100` | 100 | 118.825 | 131.911 |
+| `echo-10` | 10 | 0.044 | 0.133 |
+| `self-check` | 3 | 43497.524 | 48143.648 |
+| `direct-echo-10` | 10 | 16.178 | 8.2 |
+| `worker-protocol-echo-10` | 10 | 0.154 | 0.066 |
+| `skill-store-lookup-100` | 100 | 121.847 | 124.584 |
 
-A second identical run with `--compare` against that output exited 0 with `fieri bench: same environment as /tmp/b.json, no regression`. Its medians were 0.04, 46669.7, 9.493, 0.051 and 118.434 ms.
+With `--warmup 0 --repeat 1`, using the same two commands with those flags, the first run exited 0 with every case `Passed`. The second run exited **3**: its verdict was `same-environment`, its outcome `regression`, and stderr ended with `fieri bench: same environment, regression against <path>/baseline.json: echo-10`. `echo-10` went from 22.747 ms to 71.704 ms. The code had not changed, so this regression is a false alarm, and it shows that one cold sample is noise. Use a warm-up and `--repeat` above 1 for both the baseline and the compared run.
 
 What this shows, and what it does not:
 
-- On this run, the in-process worker protocol handled 10 echo requests in about the same time as the 10-step `PlanExecutor` plan. Neither starts a process. The worker numbers do not include starting a `fieri worker` process, and they say nothing about isolation (R-SEC1).
-- 100 lookups in a 100-entry memory store took about 119 ms, roughly 1.2 ms per lookup, because each `Find` re-parses the whole record list. This is a measurement of the current store, not a target.
-- `--compare` with `--repeat 5` uses medians of 5 samples. The 1.5× / 1 ms rule catches large slowdowns, not small ones. A `regression` verdict means "look at this", not proof. A `no-regression` verdict does not prove there is no smaller slowdown.
+- The in-process worker protocol handled 10 echo requests in well under a millisecond once warm. It does not start a process. The worker numbers do not include starting a `fieri worker` process, and they say nothing about isolation (R-SEC1).
+- 100 lookups in a 100-entry memory store took about 120 ms, roughly 1.2 ms per lookup, because each `Find` re-parses the whole record list. This measures the current store and is not a target.
+- The 1.5× / 1 ms rule catches only large slowdowns, and only when the samples are warm. A `regression` verdict means "look at this", and it is not proof, as the cold run above shows. A `no-regression` verdict does not prove that there is no smaller slowdown.
+- Regression, no-regression and different-environment verdicts on prepared baselines are covered by `BenchCompareTests`. These docs do not keep any hand-edited baseline files.

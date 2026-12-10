@@ -53,17 +53,17 @@ A `--filter` value with no operator means `FullyQualifiedName~<value>` to VSTest
 
 ## Evidence
 
-Real results from round 5, on commit `7da3ea6` with the round-5 changes uncommitted on top (sdk `10.0.115`, `Ubuntu 24.04.4 LTS`, `X64`):
+Real results from round 6, on the committed code at `3ef0fd1`. Round 6 changed only these two docs, with no code or test change (sdk `10.0.115`, `Ubuntu 24.04.1 LTS`, `Arm64`). Every item here can be run again from the repository root:
 
 - `dotnet build Fieri.slnx -c Release`: 0 errors, 0 warnings.
+- `dotnet test Fieri.slnx -c Release`: Passed 526, Failed 0, Skipped 8 (existing platform-gated bwrap and Job Object tests), Total 534.
 - `dotnet test Fieri.slnx -c Release --filter BenchCompareTests`: 25 passed, 0 failed.
 - `--filter .BenchCompareTests.ExtendedCaseIdsAddWorkerProtocolAndSkillStore`: 1 passed. `--filter .BenchCompareTests.ExtendedRunReportsPassedForNewCases`: 1 passed. `--filter .BenchCompareTests.DefaultRunCaseIdsUnchanged`: 1 passed.
-- `dotnet test Fieri.slnx -c Release`: Passed 526, Failed 0, Skipped 8 (existing platform-gated tests), Total 534.
-- The built CLI, `bench --extended --warmup 0 --repeat 1` (self-check for real): exit 0, all five cases `Passed`, one sample each. Then, against that output:
-  - unchanged: exit 0, `fieri bench: same environment as /tmp/b46.json, no regression`
-  - `direct-echo-10` median set to 0.001 ms: exit 3, `fieri bench: same environment, regression against /tmp/b46-fast.json: direct-echo-10`
-  - `os` changed: exit 0, `fieri bench: different environment from /tmp/b46-other.json (os); no regression is judged`
-- The earlier real `--extended` run and `--compare` run are recorded in `docs/PERFORMANCE.md`.
+- The built CLI, using the two commands in `docs/PERFORMANCE.md` ("Real runs with `--extended` and `--compare`"), with the self-check run for real:
+  - `--warmup 1 --repeat 3`: the baseline run exited 0 with all five cases `Passed`. The `--compare` run exited 0, with verdict `same-environment` and outcome `no-regression`.
+  - `--warmup 0 --repeat 1`: the baseline run exited 0. The `--compare` run exited **3**, with verdict `same-environment`, outcome `regression` and `echo-10` flagged (22.747 → 71.704 ms). The code was the same, so this was a false alarm from one cold sample, and it is recorded as it happened.
+
+The round-5 evidence was dropped. It cited hand-edited baseline files in `/tmp` and a tree with uncommitted changes, so nobody could run it again. The regression and different-environment cases are proven by the `BenchCompareTests` tests above, which write their own baselines.
 
 ## Left for others
 

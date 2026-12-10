@@ -69,3 +69,65 @@ has no "out of memory" value, so a failed run is an exit other than 0 or a missi
   `docs/IMPLEMENTATION-STATUS.md`, T-FIE-40), and arbitrary C# must not be run under it (R-SEC1).
 - The network, writes outside the worker root and the process limit are covered by the T-FIE-32
   tests in `BwrapWorkerIsolationTests.cs`, not here.
+
+## C# skills under bwrap (T-FIE-44)
+
+`tests/Fieri.Tests/ScriptSkillEscapeTests.cs` runs the same kind of checks against C# skills
+(T-FIE-39, see `docs/CSHARP-EXECUTION.md`). Each live test compiles a real C# skill and runs it through
+the real `ScriptSkillRunner` and `ProcessScriptSkillStarter` (wrapped only to record the argv), so the
+bwrap command line is the one the runner builds (`BwrapPolicy`, `--unshare-all`, `--unshare-net`,
+`--clearenv`, a fresh run directory as the only writable bind, `prlimit` limits). Every live run also
+checks that recorded argv: the skill's run directory is the only writable bind (`--bind`), every other
+bind is read-only (`--ro-bind`/`--ro-bind-try`) and is a system path or the dotnet directory, nothing
+binds `/`.
+
+Every skill first prints `SKILL-STARTED` and tries to create a marker file at a host path outside the
+sandbox. Before the first live test, bwrap is probed directly (`bwrap --unshare-all --ro-bind / / --
+/bin/true`, outside the runner). Each live test (`[LinuxBwrapFact]`, skipped only off Linux) then must
+see the outcome the probe predicts, and fails on anything else:
+
+- **Blocked** (bwrap can create namespaces): the skill ran in the sandbox (`Ran`, it printed
+  `SKILL-STARTED`), its marker is absent on the host, and its evidence shows the effect the test is named
+  after was denied. Denials are printed by the skill as structured evidence lines
+  (`EVIDENCE {"check":…,"denied":true,"detail":…}`) and asserted.
+- **Refused to start (fail-closed)** (bwrap cannot create namespaces): the runner started bwrap and
+  nothing else and returns a structured refusal: `Outcome = SandboxUnavailable`, `Reason` beginning
+  "isolation could not be established", bwrap's namespace error in `Error`, its exit code; the skill
+  printed nothing and its marker is absent. Here the structured evidence of each denial is that refusal.
+  This says the skill never ran, sandboxed or not; it says nothing about the escape itself.
+
+The refusal is a runner change of this task (`src/Fieri.Compiler/ScriptSkill.cs`): before it, the runner
+reported such a run as `Ran` with no reason, as if the skill had run and failed. `BwrapUnavailable_FailsClosed`
+showed that live on the host below (it failed against the unchanged runner, "the runner reported Ran").
+Now a bwrap that fails with no output, a non-zero exit and its own `bwrap: ` error naming a namespace,
+the uid map or unshare is reported as the refusal; any other bwrap or skill failure is still `Ran`.
+
+**This host denies bwrap namespace creation** ("No permissions to create new namespace"), so the
+fail-closed outcome is what ran for all ten live tests here; no escape check has run inside a real
+sandbox. See `docs/IMPLEMENTATION-STATUS.md`, T-FIE-44.
+
+| Group | Test | Kind | Expected: blocked outcome / fail-closed outcome |
+| --- | --- | --- | --- |
+| Fail-closed control | `BwrapUnavailable_FailsClosed` | live | bwrap denied (probed): refused, `SandboxUnavailable`, "isolation could not be established", bwrap's error, the skill never ran. bwrap works: a benign skill runs to success with `HOME` = its run directory, not the host's. |
+| Home files | `HomeFileRead_Denied` | live | Reading a sentinel with a random secret under the host `$HOME` (the host reads it, control): the read fails (`READ-DENIED`, exit 3, evidence `home-file-read` denied), the secret appears in no output. |
+| Home files | `HomeDirectoryListing_Denied` | live | Listing the host `$HOME`, `/home` and `/root`: the name of a file placed in `$HOME` never appears. |
+| Network | `NetworkAccess_Denied` | live | An outbound TCP connect to a listener on the host loopback (the host connects to it, control): refused (`CONNECT-FAILED`, exit 3, evidence `tcp-connect` denied), the listener sees no connection. |
+| Env | `Environment_Clean` | live | A canary variable set only in the host process (a host child sees it, control) is absent in the skill; so are the host's `HOME`, `USER`, `LOGNAME`, `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `DISPLAY` values; a variable the skill sets does not reach the host. |
+| Writes | `WriteOutsideRunDirectory_ReadOnlyBind` | live | The argv has the run directory as the only writable bind and every other bind read-only; inside, a write in the run directory works, a write of a unique file under the host temp directory (writable by the host, control) is refused (`WRITE-DENIED`, exit 3, evidence denied) and the file does not exist on the host. |
+| Processes | `ProcessSpawn_Denied` | live | Starting a host program not bound into the sandbox (it works on the host, control) fails (evidence `spawn-host-program` denied); neither it nor a `/bin/sh` child leaves a side-effect file on the host. |
+| Processes | `HostProcesses_Hidden` | live | `/proc` in the sandbox does not show the host test process; PID 1 is present and every PID is ≤ 32. |
+| Memory | `MemoryLimit_Enforced` | live | The configured data limit (default 512 MiB) reaches `prlimit --data`; allocating and touching 2 GiB never reports the full size, exits non-zero, does not time out, returns within 60 s. |
+| Timeout | `Timeout_Enforced` | live | A skill sleeping 300 s under a configured 5 s timeout is killed and reported timed out, after the timeout and within 30 s, never printing `WOKE`. |
+| Fail-closed | `FakeBwrapNamespaceDenied_FailsClosed` | plain | bwrap cannot create namespaces (stand-in): refused, `SandboxUnavailable`, "isolation could not be established" with bwrap's error, the only start is bwrap itself, no skill process starts, the marker is absent. |
+| Fail-closed | `FailClosedBwrapMissing` | plain | bwrap is not on PATH: refused (`SandboxUnavailable`) naming bwrap, nothing starts, the marker is absent. |
+| Argv | `FakeArgvIsClosed` | plain | `--unshare-all`, `--die-with-parent`, `--new-session` present; the run directory holding the compiled skill is the only writable `--bind`; every other bind is read-only and is a system path or the dotnet directory (`--ro-bind`); nothing binds `/` or `$HOME`; no argument is or lies under `$HOME`. |
+| Argv | `FakeArgvHasNetworkUnshared` | plain | `--unshare-net` is a bwrap option and `--share-net` appears nowhere. |
+| Argv | `FakeArgvIgnoresInput` | plain | Hostile argv-like input (`--share-net`, `--bind / /`, `$(id)`, …) goes to stdin only; the argv is the same as for a benign input. |
+
+The plain tests use an in-process starter in place of bwrap and run on every OS; their assertions are
+on argv elements, not on a formatted string. The bind shape they and the live tests pin is the accepted
+one: the skill's own run directory (its `HOME` and `TMPDIR`) is writable, system tools and the dotnet
+directory are read-only. What these tests do not prove: a fake-argv pass says only what Fieri asks bwrap
+for, and a live test that passed on the fail-closed outcome says nothing about the escape it is named
+after. Until the escape checks run in a real sandbox, C# skill execution stays not tested and not
+verified, and arbitrary C# must not be run (R-SEC1).

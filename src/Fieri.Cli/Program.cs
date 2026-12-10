@@ -107,14 +107,31 @@ public static class Program
     // T-FIE-16: "bench" times three fixed cases and prints JSON; it never runs a plan from a file.
     static async Task<int> BenchAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, IProcessRunner processes, CancellationToken token)
     {
-        var (warmup, repeat, help, error) = Bench.Parse(args[1..]);
-        if (help) { await stdout.WriteLineAsync(Bench.Usage); return 0; }
-        if (error is not null) { await stderr.WriteLineAsync($"fieri bench: {error}"); await stderr.WriteLineAsync(Bench.Usage); return 2; }
+        var options = Bench.ParseOptions(args[1..]);
+        if (options.Help) { await stdout.WriteLineAsync(Bench.Usage); return 0; }
+        if (options.Error is not null) { await stderr.WriteLineAsync($"fieri bench: {options.Error}"); await stderr.WriteLineAsync(Bench.Usage); return 2; }
+        // T-FIE-46: the baseline is read and checked before anything runs, so a bad baseline costs no bench time.
+        JsonObject? baseline = null;
+        string? baselinePath = null;
+        if (options.Compare is not null)
+        {
+            baselinePath = Path.GetFullPath(options.Compare, workingDirectory);
+            try { baseline = BenchCompare.Load(baselinePath); }
+            catch (BenchBaselineException ex) { await stderr.WriteLineAsync($"fieri bench: {ex.Message}"); return 2; }
+        }
         try
         {
-            var report = await Bench.RunAsync(warmup, repeat, Bench.FindRoot(workingDirectory), processes, stderr, token);
+            var report = await Bench.RunAsync(options.Warmup, options.Repeat, options.Extended, Bench.FindRoot(workingDirectory), processes, stderr, token);
+            if (baseline is null)
+            {
+                await stdout.WriteLineAsync(report.ToJsonString(IndentedJson));
+                return 0;
+            }
+            var comparison = BenchCompare.Compare(report, baseline, baselinePath!);
+            report["comparison"] = comparison;
             await stdout.WriteLineAsync(report.ToJsonString(IndentedJson));
-            return 0;
+            await stderr.WriteLineAsync(BenchCompare.Summary(comparison));
+            return comparison["verdict"]!.GetValue<string>() == BenchCompare.Regression ? Bench.RegressionExitCode : 0;
         }
         catch (OperationCanceledException) { return 130; }
         catch (Exception ex) { await stderr.WriteLineAsync($"fieri bench: {ex.Message}"); return 1; }

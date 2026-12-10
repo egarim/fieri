@@ -19,6 +19,8 @@ public sealed record BenchCase(string Name, int Steps, int Warmup, int Repeat, d
 /// <item><c>direct-echo-10</c>: the same 10 echo messages as direct OS process invocations of <c>echo</c>, without Fieri.</item>
 /// </list>
 /// The output is a JSON object with the keys commit, sdk, os, arch, machine and cases. Timings are only what was measured.
+/// T-FIE-46: <c>--extended</c> appends two opt-in cases (<c>worker-protocol-echo-10</c>, <c>skill-store-lookup-100</c>),
+/// and <c>--compare</c> adds a <c>comparison</c> key (see <see cref="BenchCompare"/>). Without them the output is unchanged.
 /// </summary>
 public static class Bench
 {
@@ -27,54 +29,101 @@ public static class Bench
     public const int EchoSteps = 10;
     public static readonly string[] CaseNames = ["echo-10", "self-check", "direct-echo-10"];
 
+    // T-FIE-46: the opt-in cases `--extended` adds after the default three.
+    public const string WorkerProtocolCase = "worker-protocol-echo-10";
+    public const string SkillStoreCase = "skill-store-lookup-100";
+    public const int SkillStoreEntries = 100;
+    public static readonly string[] ExtendedCaseNames = [WorkerProtocolCase, SkillStoreCase];
+
+    // T-FIE-46: a case regresses when its current median is above RegressionRatio times the baseline median
+    // and also more than RegressionFloorMs above it (the floor keeps sub-millisecond jitter from counting).
+    public const double RegressionRatio = 1.5;
+    public const double RegressionFloorMs = 1.0;
+    public const int RegressionExitCode = 3;
+    public static readonly string[] EnvironmentKeys = ["sdk", "os", "arch", "machine"];
+
     public static string Usage =>
         $"""
-        Usage: fieri bench [--warmup N] [--repeat N]
+        Usage: fieri bench [--warmup N] [--repeat N] [--extended] [--compare baseline.json]
 
         Runs three fixed cases and prints JSON (commit, sdk, os, arch, machine, cases) to stdout:
           echo-10         a {EchoSteps}-step echo plan through the PlanExecutor
           self-check      the self-check plan (dotnet restore, build, test) through the PlanExecutor; writes no evidence file
           direct-echo-10  the same {EchoSteps} echo messages as direct process invocations of 'echo'
 
+        With --extended, two more cases run after those three:
+          {WorkerProtocolCase}  {EchoSteps} framed echo requests through an in-process WorkerServer session (no process is started)
+          {SkillStoreCase}   {SkillStoreEntries} lookups by fingerprint in an in-memory skill store holding {SkillStoreEntries} candidates
+
         Options:
           --warmup N   untimed runs of each case before timing (default: {DefaultWarmup}, minimum 0)
           --repeat N   timed runs of each case; median and p95 are taken over them (default: {DefaultRepeat}, minimum 1)
+          --extended   also run the two extended cases
+          --compare F  compare this run with a saved `fieri bench` JSON F. Only when sdk, os, arch and machine all
+                       match is a regression judged: a case regresses when its median is above {RegressionRatio}x the
+                       baseline median and more than {RegressionFloorMs} ms above it; then the exit code is {RegressionExitCode}.
+                       When the environments differ nothing is judged and the exit code is 0.
           --help       show this help
         """;
 
     /// <summary>Parses bench arguments (without the leading "bench"). Error is non-null on bad input.</summary>
     public static (int Warmup, int Repeat, bool Help, string? Error) Parse(IReadOnlyList<string> args)
     {
+        var options = ParseOptions(args);
+        return (options.Warmup, options.Repeat, options.Help, options.Error);
+    }
+
+    /// <summary>T-FIE-46: parses every bench option, including --extended and --compare. Error is non-null on bad input.</summary>
+    public static BenchOptions ParseOptions(IReadOnlyList<string> args)
+    {
         int warmup = DefaultWarmup, repeat = DefaultRepeat;
-        bool seenWarmup = false, seenRepeat = false;
+        bool seenWarmup = false, seenRepeat = false, extended = false;
+        string? compare = null;
+        static BenchOptions Fail(string error) => new(0, 0, false, null, false, error);
         for (var i = 0; i < args.Count; i++)
         {
             switch (args[i])
             {
                 case "--help" or "-h":
-                    return (warmup, repeat, true, null);
+                    return new BenchOptions(warmup, repeat, extended, compare, true, null);
+                case "--extended":
+                    if (extended) return Fail("--extended is given twice.");
+                    extended = true;
+                    break;
+                case "--compare":
+                    if (compare is not null) return Fail("--compare is given twice.");
+                    if (i + 1 >= args.Count || args[i + 1].Length == 0) return Fail("--compare needs a baseline file.");
+                    compare = args[++i];
+                    break;
                 case "--warmup" or "--repeat":
                     var name = args[i];
-                    if ((name == "--warmup" && seenWarmup) || (name == "--repeat" && seenRepeat)) return (0, 0, false, $"{name} is given twice.");
-                    if (i + 1 >= args.Count) return (0, 0, false, $"{name} needs a value.");
+                    if ((name == "--warmup" && seenWarmup) || (name == "--repeat" && seenRepeat)) return Fail($"{name} is given twice.");
+                    if (i + 1 >= args.Count) return Fail($"{name} needs a value.");
                     if (!int.TryParse(args[++i], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var value))
-                        return (0, 0, false, $"{name} must be a whole number, not '{args[i]}'.");
+                        return Fail($"{name} must be a whole number, not '{args[i]}'.");
                     if (name == "--warmup") { warmup = value; seenWarmup = true; }
                     else
                     {
-                        if (value < 1) return (0, 0, false, "--repeat must be at least 1.");
+                        if (value < 1) return Fail("--repeat must be at least 1.");
                         repeat = value; seenRepeat = true;
                     }
                     break;
                 default:
-                    return (0, 0, false, $"unknown argument '{args[i]}'.");
+                    return Fail($"unknown argument '{args[i]}'.");
             }
         }
-        return (warmup, repeat, false, null);
+        return new BenchOptions(warmup, repeat, extended, compare, false, null);
     }
 
     /// <summary>Runs the three cases and returns the JSON document. Throws <see cref="BenchFailedException"/> when a run fails.</summary>
-    public static async Task<JsonObject> RunAsync(int warmup, int repeat, string root, IProcessRunner processes, TextWriter log, CancellationToken token)
+    public static Task<JsonObject> RunAsync(int warmup, int repeat, string root, IProcessRunner processes, TextWriter log, CancellationToken token) =>
+        RunAsync(warmup, repeat, false, root, processes, log, token);
+
+    /// <summary>
+    /// Runs the three default cases and, when <paramref name="extended"/> is true, the two extended cases after them.
+    /// Throws <see cref="BenchFailedException"/> when a run fails.
+    /// </summary>
+    public static async Task<JsonObject> RunAsync(int warmup, int repeat, bool extended, string root, IProcessRunner processes, TextWriter log, CancellationToken token)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(warmup);
         ArgumentOutOfRangeException.ThrowIfLessThan(repeat, 1);
@@ -106,6 +155,33 @@ public static class Bench
                 for (var i = 0; i < EchoSteps; i++) await DirectEchoAsync(Message(i), token);
             }, token),
         };
+
+        if (extended)
+        {
+            // T-FIE-46: the worker session runs in this process over in-memory streams; no worker process is started.
+            var workerToken = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
+            var workerRequests = WorkerRequests(workerToken);
+            var workerServer = new WorkerServer(new WorkerConfiguration(true, workerToken), EchoRegistry());
+            cases.Add(await MeasureAsync(WorkerProtocolCase, EchoSteps, warmup, repeat, log, async () =>
+            {
+                using var input = new MemoryStream(workerRequests, writable: false);
+                using var output = new MemoryStream();
+                await workerServer.RunAsync(input, output, token);
+                await CheckWorkerResponsesAsync(output, token);
+            }, token));
+
+            // The store is filled once, untimed; a timed run is the 100 lookups only.
+            var store = new MemorySkillStore();
+            var fingerprints = new string[SkillStoreEntries];
+            for (var i = 0; i < SkillStoreEntries; i++) fingerprints[i] = store.Add(SkillPlan(i)).Fingerprint;
+            cases.Add(await MeasureAsync(SkillStoreCase, SkillStoreEntries, warmup, repeat, log, () =>
+            {
+                foreach (var fingerprint in fingerprints)
+                    if (store.Find(fingerprint)?.Fingerprint != fingerprint)
+                        throw new BenchFailedException(SkillStoreCase, $"skill '{fingerprint}' was not found.");
+                return Task.CompletedTask;
+            }, token));
+        }
 
         return new JsonObject
         {
@@ -161,6 +237,47 @@ public static class Bench
     }
 
     static string Message(int i) => $"bench message {i + 1}";
+
+    // Ten framed echo requests, one after another, as a client would write them to the worker's stdin.
+    static byte[] WorkerRequests(string workerToken)
+    {
+        using var buffer = new MemoryStream();
+        for (var i = 0; i < EchoSteps; i++)
+        {
+            var request = new JsonObject
+            {
+                ["token"] = workerToken,
+                ["id"] = i + 1,
+                ["capability"] = "echo",
+                ["arguments"] = new JsonObject { ["message"] = Message(i) },
+            };
+            WorkerProtocol.WriteFrameAsync(buffer, System.Text.Encoding.UTF8.GetBytes(request.ToJsonString())).AsTask().GetAwaiter().GetResult();
+        }
+        return buffer.ToArray();
+    }
+
+    // Every request must have come back as a result echoing its message, in order.
+    static async Task CheckWorkerResponsesAsync(MemoryStream output, CancellationToken token)
+    {
+        output.Position = 0;
+        for (var i = 0; i < EchoSteps; i++)
+        {
+            var frame = await WorkerProtocol.ReadFrameAsync(output, WorkerProtocol.DefaultMaxMessageBytes, token);
+            if (!frame.IsMessage) throw new BenchFailedException(WorkerProtocolCase, $"response {i + 1}: {frame.Status} {frame.Error}");
+            var response = JsonNode.Parse(frame.Payload);
+            if (response?["id"]?.GetValue<int>() != i + 1 || response["result"]?["message"]?.GetValue<string>() != Message(i))
+                throw new BenchFailedException(WorkerProtocolCase, $"response {i + 1} is not the echoed message: {response?.ToJsonString()}");
+        }
+        if ((await WorkerProtocol.ReadFrameAsync(output, WorkerProtocol.DefaultMaxMessageBytes, token)).Status != WorkerFrameStatus.EndOfStream)
+            throw new BenchFailedException(WorkerProtocolCase, "the worker wrote more responses than requests.");
+    }
+
+    // A distinct one-step echo plan per index, so each has its own fingerprint.
+    static string SkillPlan(int i) =>
+        new JsonObject
+        {
+            ["steps"] = new JsonArray(new JsonObject { ["id"] = "echo", ["capability"] = "echo", ["arguments"] = new JsonObject { ["message"] = $"skill {i + 1}" } }),
+        }.ToJsonString();
 
     static Plan EchoPlan()
     {
@@ -220,6 +337,129 @@ public static class Bench
         for (var dir = new DirectoryInfo(Path.GetFullPath(start)); dir is not null; dir = dir.Parent)
             if (File.Exists(Path.Combine(dir.FullName, "Fieri.slnx"))) return dir.FullName;
         return Path.GetFullPath(start);
+    }
+}
+
+/// <summary>T-FIE-46: the parsed bench options. <see cref="Compare"/> is the baseline path, or null.</summary>
+public sealed record BenchOptions(int Warmup, int Repeat, bool Extended, string? Compare, bool Help, string? Error);
+
+/// <summary>T-FIE-46: a baseline that cannot be used (missing, unreadable, or not a bench JSON).</summary>
+public sealed class BenchBaselineException(string message) : Exception(message);
+
+/// <summary>
+/// T-FIE-46: <c>fieri bench --compare baseline.json</c>. The baseline is a saved <c>fieri bench</c> JSON. Its
+/// environment fingerprint is the four fields <c>sdk</c>, <c>os</c>, <c>arch</c> and <c>machine</c> (the commit is
+/// not part of it: comparing commits is the point). Per case, only <c>name</c> and <c>medianMs</c> are read.
+/// Regressions are judged only when all four environment fields match exactly; otherwise the verdict is
+/// <c>environments-differ</c> and no case is called a regression.
+/// </summary>
+public static class BenchCompare
+{
+    public const string NoRegression = "no-regression";
+    public const string Regression = "regression";
+    public const string EnvironmentsDiffer = "environments-differ";
+
+    /// <summary>Reads and checks a baseline file. Throws <see cref="BenchBaselineException"/> when it cannot be used.</summary>
+    public static JsonObject Load(string path)
+    {
+        string text;
+        try { text = File.ReadAllText(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            throw new BenchBaselineException($"cannot read baseline '{path}': {ex.Message}");
+        }
+        JsonNode? node;
+        try { node = JsonNode.Parse(text); }
+        catch (JsonException ex) { throw new BenchBaselineException($"baseline '{path}' is not valid JSON: {ex.Message}"); }
+        if (node is not JsonObject baseline) throw new BenchBaselineException($"baseline '{path}' is not a JSON object.");
+        foreach (var key in Bench.EnvironmentKeys)
+        {
+            if (!baseline.ContainsKey(key)) throw new BenchBaselineException($"baseline '{path}' has no '{key}'.");
+            if (baseline[key] is { } value && value.GetValueKind() != JsonValueKind.String)
+                throw new BenchBaselineException($"baseline '{path}': '{key}' must be a string or null.");
+        }
+        if (baseline["cases"] is not JsonArray cases) throw new BenchBaselineException($"baseline '{path}' has no 'cases' array.");
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in cases)
+        {
+            if (item is not JsonObject c || c["name"] is not JsonValue nameValue || !nameValue.TryGetValue<string>(out var name) || name.Length == 0)
+                throw new BenchBaselineException($"baseline '{path}': every case needs a non-empty string 'name'.");
+            if (!names.Add(name)) throw new BenchBaselineException($"baseline '{path}': case '{name}' appears twice.");
+            if (c["medianMs"] is not JsonValue median || !median.TryGetValue<double>(out var ms) || !double.IsFinite(ms) || ms < 0)
+                throw new BenchBaselineException($"baseline '{path}': case '{name}' needs a finite, non-negative number 'medianMs'.");
+        }
+        return baseline;
+    }
+
+    /// <summary>Compares a current bench report with a baseline and returns the <c>comparison</c> object.</summary>
+    public static JsonObject Compare(JsonObject current, JsonObject baseline, string baselinePath)
+    {
+        var differences = new JsonArray();
+        foreach (var key in Bench.EnvironmentKeys)
+        {
+            var was = baseline[key]?.GetValue<string>();
+            var now = current[key]?.GetValue<string>();
+            if (!string.Equals(was, now, StringComparison.Ordinal))
+                differences.Add(new JsonObject { ["field"] = key, ["baseline"] = was, ["current"] = now });
+        }
+        var sameEnvironment = differences.Count == 0;
+
+        var baselineMedians = ((JsonArray)baseline["cases"]!).ToDictionary(
+            c => c!["name"]!.GetValue<string>(), c => c!["medianMs"]!.GetValue<double>(), StringComparer.Ordinal);
+        var currentNames = new HashSet<string>(StringComparer.Ordinal);
+        var rows = new JsonArray();
+        var regressions = new JsonArray();
+        foreach (var c in (JsonArray)current["cases"]!)
+        {
+            var name = c!["name"]!.GetValue<string>();
+            currentNames.Add(name);
+            var now = c["medianMs"]!.GetValue<double>();
+            if (!baselineMedians.TryGetValue(name, out var was))
+            {
+                rows.Add(new JsonObject { ["name"] = name, ["status"] = "not-in-baseline", ["baselineMedianMs"] = null, ["currentMedianMs"] = now });
+                continue;
+            }
+            string status;
+            if (!sameEnvironment) status = "not-judged";
+            else if (IsRegression(was, now)) { status = "regression"; regressions.Add(name); }
+            else status = "ok";
+            rows.Add(new JsonObject { ["name"] = name, ["status"] = status, ["baselineMedianMs"] = was, ["currentMedianMs"] = now });
+        }
+        foreach (var (name, was) in baselineMedians)
+            if (!currentNames.Contains(name))
+                rows.Add(new JsonObject { ["name"] = name, ["status"] = "not-run", ["baselineMedianMs"] = was, ["currentMedianMs"] = null });
+
+        return new JsonObject
+        {
+            ["baseline"] = baselinePath,
+            ["baselineCommit"] = baseline["commit"]?.DeepClone(),
+            ["sameEnvironment"] = sameEnvironment,
+            ["environmentDifferences"] = differences,
+            ["regressionRatio"] = Bench.RegressionRatio,
+            ["regressionFloorMs"] = Bench.RegressionFloorMs,
+            ["verdict"] = !sameEnvironment ? EnvironmentsDiffer : regressions.Count > 0 ? Regression : NoRegression,
+            ["regressions"] = regressions,
+            ["cases"] = rows,
+        };
+    }
+
+    /// <summary>True when <paramref name="currentMs"/> is above ratio × baseline and more than the floor above it.</summary>
+    public static bool IsRegression(double baselineMs, double currentMs) =>
+        currentMs > baselineMs * Bench.RegressionRatio && currentMs - baselineMs > Bench.RegressionFloorMs;
+
+    /// <summary>A one-line summary of a comparison for stderr.</summary>
+    public static string Summary(JsonObject comparison)
+    {
+        var verdict = comparison["verdict"]!.GetValue<string>();
+        return verdict switch
+        {
+            Regression => $"fieri bench: regression against {comparison["baseline"]}: " +
+                          string.Join(", ", ((JsonArray)comparison["regressions"]!).Select(n => n!.GetValue<string>())),
+            EnvironmentsDiffer => $"fieri bench: environments differ from {comparison["baseline"]} (" +
+                                  string.Join(", ", ((JsonArray)comparison["environmentDifferences"]!).Select(d => d!["field"]!.GetValue<string>())) +
+                                  "); no regression is judged",
+            _ => $"fieri bench: same environment as {comparison["baseline"]}, no regression",
+        };
     }
 }
 

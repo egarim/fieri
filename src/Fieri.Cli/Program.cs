@@ -131,7 +131,7 @@ public static class Program
             report["comparison"] = comparison;
             await stdout.WriteLineAsync(report.ToJsonString(IndentedJson));
             await stderr.WriteLineAsync(BenchCompare.Summary(comparison));
-            return comparison["verdict"]!.GetValue<string>() == BenchCompare.Regression ? Bench.RegressionExitCode : 0;
+            return BenchCompare.ExitCode(comparison);
         }
         catch (OperationCanceledException) { return 130; }
         catch (Exception ex) { await stderr.WriteLineAsync($"fieri bench: {ex.Message}"); return 1; }

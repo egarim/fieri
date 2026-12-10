@@ -4,6 +4,8 @@ using Fieri.Cli;
 using Fieri.Core;
 using Xunit;
 
+namespace Fieri.Tests;
+
 // T-FIE-46: fieri bench --extended adds worker-protocol-echo-10 and skill-store-lookup-100 after the default
 // cases, and --compare baseline.json judges regressions only against a baseline from the same environment.
 // As in BenchTests, the self-check case uses a fake process runner; every other case runs for real.
@@ -63,7 +65,39 @@ public sealed class BenchCompareTests : IDisposable
     }
 
     [Fact]
-    public async Task ExtendedAddsWorkerProtocolAndSkillStoreCases()
+    public async Task ExtendedCaseIdsAddWorkerProtocolAndSkillStore()
+    {
+        var selected = Bench.SelectedCaseNames(extended: true);
+        Assert.Contains("worker-protocol-echo-10", selected);
+        Assert.Contains("skill-store-lookup-100", selected);
+        Assert.Equal([.. DefaultCases, "worker-protocol-echo-10", "skill-store-lookup-100"], selected);
+        Assert.Equal([.. Bench.SelectedCaseNames(extended: false), .. ExtendedCases], selected);
+
+        // The same ids, in the same order, are what `fieri bench --extended` actually runs.
+        var (exit, output, error) = await Invoke("bench", "--extended", "--warmup", "0", "--repeat", "1");
+        Assert.True(exit == 0, error);
+        using var document = JsonDocument.Parse(output);
+        Assert.Equal(selected, CaseNames(document.RootElement));
+    }
+
+    [Fact]
+    public async Task ExtendedRunReportsPassedForNewCases()
+    {
+        var (exit, output, error) = await Invoke("bench", "--extended");
+        Assert.True(exit == 0, error);
+        using var document = JsonDocument.Parse(output);
+        var cases = document.RootElement.GetProperty("cases").EnumerateArray()
+            .ToDictionary(c => c.GetProperty("name").GetString()!);
+        foreach (var name in ExtendedCases)
+        {
+            Assert.True(cases.TryGetValue(name, out var entry), $"no evidence entry for {name}");
+            Assert.Equal("Passed", entry.GetProperty("result").GetString());
+            Assert.True(entry.GetProperty("samplesMs").GetArrayLength() > 0, $"{name} has no samples");
+        }
+    }
+
+    [Fact]
+    public async Task ExtendedOutputShape()
     {
         var (exit, output, error) = await Invoke("bench", "--extended");
         Assert.True(exit == 0, error);
@@ -85,25 +119,38 @@ public sealed class BenchCompareTests : IDisposable
     }
 
     [Fact]
-    public async Task DefaultBenchCasesUnchanged()
+    public async Task DefaultRunCaseIdsUnchanged()
     {
+        // The fixed default list, hard-coded here on purpose rather than read from Bench.
+        string[] expected = ["echo-10", "self-check", "direct-echo-10"];
+        Assert.Equal(expected, Bench.SelectedCaseNames(extended: false));
+        Assert.False(Bench.ParseOptions([]).Extended);
+
         var (exit, output, error) = await Invoke("bench");
         Assert.True(exit == 0, error);
         using var document = JsonDocument.Parse(output);
         var names = CaseNames(document.RootElement);
-        Assert.Equal(DefaultCases, names);
-        foreach (var name in ExtendedCases) Assert.DoesNotContain(name, names);
+        Assert.Equal(expected, names);
+        Assert.DoesNotContain("worker-protocol-echo-10", names);
+        Assert.DoesNotContain("skill-store-lookup-100", names);
         Assert.Equal(
             new[] { "arch", "cases", "commit", "machine", "os", "sdk" },
             document.RootElement.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal).ToArray());
     }
 
     [Fact]
-    public async Task CompareSameEnvironmentPasses()
+    public async Task CompareSameEnvironmentEqualMedianVerdictAndExitZero()
     {
         var current = await CurrentRun();
-        // Medians from a real run in this environment, with headroom (x4 + 1 s) so other tests running in
-        // parallel cannot make this run look slower than its own baseline.
+
+        // A baseline recorded in this environment whose medians equal the current run's: same-environment, exit 0.
+        var equal = WriteBaseline(current, current["cases"]!.AsArray().Select(c => (c!["name"]!.GetValue<string>(), c["medianMs"]!.GetValue<double>())));
+        var equalComparison = BenchCompare.Compare(current, BenchCompare.Load(equal), equal);
+        Assert.Equal("same-environment", equalComparison["verdict"]!.GetValue<string>());
+        Assert.Equal("no-regression", equalComparison["outcome"]!.GetValue<string>());
+        Assert.Equal(0, BenchCompare.ExitCode(equalComparison));
+        // End to end through `fieri bench --compare`: a fresh run is timed again, so the baseline gets headroom
+        // (x4 + 1 s) to keep tests running in parallel from making this run look slower than its own baseline.
         var cases = current["cases"]!.AsArray().Select(c => (c!["name"]!.GetValue<string>(), c["medianMs"]!.GetValue<double>() * 4 + 1000));
         var path = WriteBaseline(current, cases);
 
@@ -112,7 +159,8 @@ public sealed class BenchCompareTests : IDisposable
         var comparison = JsonNode.Parse(output)!["comparison"]!;
         Assert.True(comparison["sameEnvironment"]!.GetValue<bool>());
         Assert.Empty(comparison["environmentDifferences"]!.AsArray());
-        Assert.Equal("no-regression", comparison["verdict"]!.GetValue<string>());
+        Assert.Equal("same-environment", comparison["verdict"]!.GetValue<string>());
+        Assert.Equal("no-regression", comparison["outcome"]!.GetValue<string>());
         Assert.Empty(comparison["regressions"]!.AsArray());
         Assert.All(comparison["cases"]!.AsArray(), c => Assert.Equal("ok", c!["status"]!.GetValue<string>()));
         Assert.Contains("same environment", error);
@@ -136,7 +184,8 @@ public sealed class BenchCompareTests : IDisposable
         Assert.Equal(3, exit);
         var comparison = JsonNode.Parse(output)!["comparison"]!;
         Assert.True(comparison["sameEnvironment"]!.GetValue<bool>());
-        Assert.Equal("regression", comparison["verdict"]!.GetValue<string>());
+        Assert.Equal("same-environment", comparison["verdict"]!.GetValue<string>());
+        Assert.Equal("regression", comparison["outcome"]!.GetValue<string>());
         Assert.Equal(["direct-echo-10"], comparison["regressions"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray());
         var row = comparison["cases"]!.AsArray().Single(c => c!["name"]!.GetValue<string>() == "direct-echo-10")!;
         Assert.Equal("regression", row["status"]!.GetValue<string>());
@@ -144,12 +193,14 @@ public sealed class BenchCompareTests : IDisposable
         Assert.Contains("direct-echo-10", error);
     }
 
-    [Fact]
-    public async Task CompareDifferentEnvironmentRefusesRegression()
+    [Theory]
+    [InlineData("os")]
+    [InlineData("sdk")]
+    public async Task CompareDifferentEnvironmentDoesNotRegress(string field)
     {
         var current = await CurrentRun();
         var other = current.DeepClone().AsObject();
-        other["machine"] = "some-other-machine-" + Guid.NewGuid().ToString("N");
+        other[field] = "some-other-" + field + "-" + Guid.NewGuid().ToString("N");
         // Every baseline case is far faster than any real run: in the same environment all of them would regress.
         var path = WriteBaseline(other, DefaultCases.Select(n => (n, 0.0)));
 
@@ -158,11 +209,13 @@ public sealed class BenchCompareTests : IDisposable
         Assert.True(exit == 0, error);
         var comparison = JsonNode.Parse(output)!["comparison"]!;
         Assert.False(comparison["sameEnvironment"]!.GetValue<bool>());
-        Assert.Equal("environments-differ", comparison["verdict"]!.GetValue<string>());
-        Assert.Equal(["machine"], comparison["environmentDifferences"]!.AsArray().Select(d => d!["field"]!.GetValue<string>()).ToArray());
+        Assert.Equal("different-environment", comparison["verdict"]!.GetValue<string>());
+        Assert.NotEqual("same-environment", comparison["verdict"]!.GetValue<string>());
+        Assert.Equal("not-judged", comparison["outcome"]!.GetValue<string>());
+        Assert.Equal([field], comparison["environmentDifferences"]!.AsArray().Select(d => d!["field"]!.GetValue<string>()).ToArray());
         Assert.Empty(comparison["regressions"]!.AsArray());
         Assert.All(comparison["cases"]!.AsArray(), c => Assert.Equal("not-judged", c!["status"]!.GetValue<string>()));
-        Assert.Contains("environments differ", error);
+        Assert.Contains("different environment", error);
     }
 
     [Fact]

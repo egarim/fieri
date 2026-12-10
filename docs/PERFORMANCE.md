@@ -75,7 +75,7 @@ After the three default cases, in this order:
 | `worker-protocol-echo-10` | 10 | 10 length-framed `echo` requests (token, id, capability, arguments) are read by a `Fieri.Core.WorkerServer` session from an in-memory stream. The session checks the token, validates the input and output schemas and writes 10 framed responses, and the bench then checks every response. The session runs **in this process**. No worker process is started, so this measures the protocol's framing and checks, not process start-up or isolation. |
 | `skill-store-lookup-100` | 100 | 100 `Find(fingerprint)` lookups in a `MemorySkillStore` that holds 100 pending candidates (one-step echo plans, each with its own fingerprint). Filling the store happens once and is not timed. `Find` re-reads and re-parses every record line on each call, so a lookup costs time proportional to the store's size. |
 
-A failing run in an extended case stops the bench with exit code 1, the same as a default case.
+A failing run in an extended case stops the bench with exit code 1, the same as a default case. Every case in the output, default or extended, carries `"result": "Passed"`: a case that fails is never reported, the bench stops instead.
 
 ### `--compare baseline.json`
 
@@ -91,9 +91,9 @@ The baseline is the JSON a previous `fieri bench` run printed. A relative path i
 
 `sdk`, `os`, `arch` and `machine` must be present, each a string or null. `cases` must be an array where every case has a non-empty, unique `name` and a finite, non-negative `medianMs`. Other fields, such as `p95Ms` and `samplesMs`, are allowed and ignored. A missing, unreadable or malformed baseline exits with code 2 before any case runs.
 
-**The same-environment rule.** The environment fingerprint is the four fields `sdk`, `os`, `arch` and `machine`. `commit` is not part of it, because comparing commits is the point. A regression is judged only when all four match the current run exactly. Otherwise the verdict is `environments-differ`, every case is `not-judged`, no case is called a regression, and the exit code is 0. A timing from another machine, OS, architecture or SDK says nothing about this change.
+**The same-environment rule.** The environment fingerprint is the four fields `sdk`, `os`, `arch` and `machine`. `commit` is not part of it, because comparing commits is the point. A regression is judged only when all four match the current run exactly. Then the comparison verdict is `same-environment`. Otherwise the verdict is `different-environment`, the outcome and every case are `not-judged`, no case is called a regression, and the exit code is 0: the mismatch is reported, but it does not fail the comparison. A timing from another machine, OS, architecture or SDK says nothing about this change.
 
-**Regression.** In the same environment, a case regresses when its current `medianMs` is above **1.5 ×** the baseline median **and** more than **1 ms** above it. The floor stops sub-millisecond jitter in cases such as `echo-10` from counting. If any case regresses, the verdict is `regression` and the exit code is **3**.
+**Regression.** In the same environment, a case regresses when its current `medianMs` is above **1.5 ×** the baseline median **and** more than **1 ms** above it. The floor stops sub-millisecond jitter in cases such as `echo-10` from counting. If any case regresses, the verdict stays `same-environment`, the outcome is `regression`, the regressed case ids are listed in `regressions` and on stderr, and the exit code is **3**.
 
 **Output.** The usual JSON is printed with one extra top-level key, `comparison`:
 
@@ -104,11 +104,12 @@ The baseline is the JSON a previous `fieri bench` run printed. A relative path i
 | `sameEnvironment` | true when `sdk`, `os`, `arch` and `machine` all match |
 | `environmentDifferences` | `{ field, baseline, current }` for each field that differs |
 | `regressionRatio`, `regressionFloorMs` | 1.5 and 1.0 |
-| `verdict` | `no-regression`, `regression` or `environments-differ` |
+| `verdict` | `same-environment` or `different-environment` |
+| `outcome` | `no-regression` or `regression` (same environment), `not-judged` (different environment) |
 | `regressions` | names of the regressed cases |
 | `cases` | `{ name, status, baselineMedianMs, currentMedianMs }` per case. `status` is `ok`, `regression`, `not-judged` (environments differ), `not-in-baseline` (ran now, absent from the baseline) or `not-run` (in the baseline, not run now, for example an extended case without `--extended`) |
 
-stderr ends with a one-line verdict, for example `fieri bench: regression against /path/baseline.json: direct-echo-10`.
+stderr ends with a one-line verdict, for example `fieri bench: same environment, regression against /path/baseline.json: direct-echo-10` or `fieri bench: different environment from /path/baseline.json (os); no regression is judged`.
 
 Exit codes: 0 means a run with no regression, or environments that differ. 1 means a case failed. 2 means bad arguments or a bad baseline. 3 means a regression in the same environment.
 

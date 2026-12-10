@@ -20,7 +20,8 @@ public sealed record BenchCase(string Name, int Steps, int Warmup, int Repeat, d
 /// </list>
 /// The output is a JSON object with the keys commit, sdk, os, arch, machine and cases. Timings are only what was measured.
 /// T-FIE-46: <c>--extended</c> appends two opt-in cases (<c>worker-protocol-echo-10</c>, <c>skill-store-lookup-100</c>),
-/// and <c>--compare</c> adds a <c>comparison</c> key (see <see cref="BenchCompare"/>). Without them the output is unchanged.
+/// and <c>--compare</c> adds a <c>comparison</c> key (see <see cref="BenchCompare"/>). Every case also carries
+/// <c>result</c> = <c>Passed</c>: a case that fails throws <see cref="BenchFailedException"/> and is never reported.
 /// </summary>
 public static class Bench
 {
@@ -41,6 +42,10 @@ public static class Bench
     public const double RegressionFloorMs = 1.0;
     public const int RegressionExitCode = 3;
     public static readonly string[] EnvironmentKeys = ["sdk", "os", "arch", "machine"];
+    public const string PassedResult = "Passed";
+
+    /// <summary>T-FIE-46: the case names a run selects: the default three, then the two extended ones with <c>--extended</c>.</summary>
+    public static string[] SelectedCaseNames(bool extended) => extended ? [.. CaseNames, .. ExtendedCaseNames] : [.. CaseNames];
 
     public static string Usage =>
         $"""
@@ -62,7 +67,8 @@ public static class Bench
           --compare F  compare this run with a saved `fieri bench` JSON F. Only when sdk, os, arch and machine all
                        match is a regression judged: a case regresses when its median is above {RegressionRatio}x the
                        baseline median and more than {RegressionFloorMs} ms above it; then the exit code is {RegressionExitCode}.
-                       When the environments differ nothing is judged and the exit code is 0.
+                       The comparison verdict is same-environment or different-environment; when the
+                       environments differ nothing is judged and the exit code is 0.
           --help       show this help
         """;
 
@@ -193,6 +199,7 @@ public static class Bench
             ["cases"] = new JsonArray(cases.Select(c => (JsonNode)new JsonObject
             {
                 ["name"] = c.Name,
+                ["result"] = PassedResult,
                 ["steps"] = c.Steps,
                 ["warmup"] = c.Warmup,
                 ["repeat"] = c.Repeat,
@@ -350,14 +357,17 @@ public sealed class BenchBaselineException(string message) : Exception(message);
 /// T-FIE-46: <c>fieri bench --compare baseline.json</c>. The baseline is a saved <c>fieri bench</c> JSON. Its
 /// environment fingerprint is the four fields <c>sdk</c>, <c>os</c>, <c>arch</c> and <c>machine</c> (the commit is
 /// not part of it: comparing commits is the point). Per case, only <c>name</c> and <c>medianMs</c> are read.
-/// Regressions are judged only when all four environment fields match exactly; otherwise the verdict is
-/// <c>environments-differ</c> and no case is called a regression.
+/// The verdict is <c>same-environment</c> when all four environment fields match exactly, and only then are
+/// regressions judged; otherwise it is <c>different-environment</c>, no case is called a regression and the exit code is 0.
+/// The <c>outcome</c> is <c>no-regression</c>, <c>regression</c> (exit code 3) or <c>not-judged</c>.
 /// </summary>
 public static class BenchCompare
 {
+    public const string SameEnvironment = "same-environment";
+    public const string DifferentEnvironment = "different-environment";
     public const string NoRegression = "no-regression";
     public const string Regression = "regression";
-    public const string EnvironmentsDiffer = "environments-differ";
+    public const string NotJudged = "not-judged";
 
     /// <summary>Reads and checks a baseline file. Throws <see cref="BenchBaselineException"/> when it cannot be used.</summary>
     public static JsonObject Load(string path)
@@ -420,7 +430,7 @@ public static class BenchCompare
                 continue;
             }
             string status;
-            if (!sameEnvironment) status = "not-judged";
+            if (!sameEnvironment) status = NotJudged;
             else if (IsRegression(was, now)) { status = "regression"; regressions.Add(name); }
             else status = "ok";
             rows.Add(new JsonObject { ["name"] = name, ["status"] = status, ["baselineMedianMs"] = was, ["currentMedianMs"] = now });
@@ -437,7 +447,8 @@ public static class BenchCompare
             ["environmentDifferences"] = differences,
             ["regressionRatio"] = Bench.RegressionRatio,
             ["regressionFloorMs"] = Bench.RegressionFloorMs,
-            ["verdict"] = !sameEnvironment ? EnvironmentsDiffer : regressions.Count > 0 ? Regression : NoRegression,
+            ["verdict"] = sameEnvironment ? SameEnvironment : DifferentEnvironment,
+            ["outcome"] = !sameEnvironment ? NotJudged : regressions.Count > 0 ? Regression : NoRegression,
             ["regressions"] = regressions,
             ["cases"] = rows,
         };
@@ -447,15 +458,19 @@ public static class BenchCompare
     public static bool IsRegression(double baselineMs, double currentMs) =>
         currentMs > baselineMs * Bench.RegressionRatio && currentMs - baselineMs > Bench.RegressionFloorMs;
 
+    /// <summary>The exit code of <c>fieri bench --compare</c>: 3 when a case regressed in the same environment, else 0.</summary>
+    public static int ExitCode(JsonObject comparison) =>
+        comparison["outcome"]!.GetValue<string>() == Regression ? Bench.RegressionExitCode : 0;
+
     /// <summary>A one-line summary of a comparison for stderr.</summary>
     public static string Summary(JsonObject comparison)
     {
-        var verdict = comparison["verdict"]!.GetValue<string>();
-        return verdict switch
+        var outcome = comparison["outcome"]!.GetValue<string>();
+        return outcome switch
         {
-            Regression => $"fieri bench: regression against {comparison["baseline"]}: " +
+            Regression => $"fieri bench: same environment, regression against {comparison["baseline"]}: " +
                           string.Join(", ", ((JsonArray)comparison["regressions"]!).Select(n => n!.GetValue<string>())),
-            EnvironmentsDiffer => $"fieri bench: environments differ from {comparison["baseline"]} (" +
+            NotJudged => $"fieri bench: different environment from {comparison["baseline"]} (" +
                                   string.Join(", ", ((JsonArray)comparison["environmentDifferences"]!).Select(d => d!["field"]!.GetValue<string>())) +
                                   "); no regression is judged",
             _ => $"fieri bench: same environment as {comparison["baseline"]}, no regression",

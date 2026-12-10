@@ -89,7 +89,7 @@ What works today:
 - A self-check plan runs restore, build and test through the same checked executor (see below).
 - `Fieri.Process.Run` also allows `npm test`, `node --test <files>` and `python3 -m unittest <modules>`, but only in a repository the owner lists in the policy's `trustedRepositories`. Each request becomes an argument array with no shell and no inline code, anything else is refused with a stable code, and the evidence lists each test's name and outcome from TAP or unittest output (T-FIE-29, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)). Since T-FIE-33 `fieri run --policy` and the MCP `run_plan` tool use the folder Fieri starts in as that work tree, only when the policy lists exactly that folder; otherwise, or with no policy, such a plan is refused before any step runs.
 - `Fieri.Code.Apply` (Write effect, T-FIE-34) applies an already-approved patch on a new local `agent/change-*` branch with one local commit, git hooks off. It never pushes, fetches or touches a remote or `main`, and it does not approve, generate or score patches. It runs only when the `--policy` lists it and has a write root containing the repository (see below).
-- An optional MCP stdio server (`src/Fieri.Mcp`) exposes `analyze`, `validate_plan` and `run_plan` over JSON-RPC 2.0, limited by the `--policy` given at startup (see below).
+- An optional MCP stdio server (`src/Fieri.Mcp`) exposes `analyze`, `validate_plan` and `run_plan` over JSON-RPC 2.0, limited by the `--policy` given at startup, and with `--skill-store` (optionally `--reviewers`) the read-only `list_skills` and `check_skill` (see below).
 - An optional worker process (`fieri worker --token <token>`) speaks length-framed JSON over stdin/stdout with a 4-byte little-endian length prefix, a 1 MiB message size limit and a per-session token. It is disabled by default and no other command starts it (see below).
 - `fieri skill add|approve|revoke|list|reviewers` (`add <plan.json>`, `approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--reviewers keys.json]`, `revoke <fingerprint> [--reason text]`, `list [--reviewers keys.json]`, `reviewers <keys.json>`, each but `reviewers` with an optional `--store store.jsonl`) keeps durable approved memory in an append-only file. It is a store of approved plans, not a sandbox or worker entry point: it never starts a worker or runs C#. A candidate plan is approved only by a fieri review signed by a key different from the run's key; with `--reviewers keys.json`, only a listed reviewer of a different owner approves (T-FIE-37/38). Revocation is by fingerprint, and reuse is checked against the approved plan hash and the current policy (see below).
 - `fieri bench` times three fixed cases (a 10-step echo plan, the self-check plan, and 10 direct `echo` processes) and prints JSON with the median and p95 in ms and the commit, SDK, OS, architecture and machine. See [performance](docs/PERFORMANCE.md). It measures only those cases.
@@ -174,13 +174,24 @@ dotnet run --project src/Fieri.Mcp -- --policy examples/echo-policy.json
 
 The equivalent entry point, once the project is packaged as the `fieri` tool, is `fieri mcp --policy <file>`. The policy is loaded once at startup and `run_plan` enforces it for every call: a call cannot add capabilities, write roots or network access, and an extra `policy` field in the call arguments is ignored.
 
-After the `initialize` handshake the server offers exactly three tools:
+After the `initialize` handshake the server offers exactly three tools (two more, read-only, with `--skill-store`; see below):
 
 - `analyze` — takes `{"script": "..."}` and returns Roslyn compile diagnostics (`severity`, `code`, `message`, `line`, `column`). The script is never executed.
 - `validate_plan` — takes a plan object with a `steps` array and returns `{"valid": true|false, "message": "..."}` without running anything. An object without a `steps` array is `valid: false`.
 - `run_plan` — takes a plan object with a `steps` array, runs it on the same `PlanExecutor` as the CLI, and returns the published evidence manifest ([`docs/evidence-schema.json`](docs/evidence-schema.json)) as text in `result.content[0].text`. A plan the startup policy refuses comes back as evidence with `"status": "Refused"` and `"succeeded": false`, and no step has run.
 
 A malformed JSON line gets a JSON-RPC parse error (`-32700`), and the same connection keeps serving the next message. The integration tests in `McpServerTests` drive a real server process over stdin/stdout.
+
+**Read-only skill tools (T-FIE-47).** Started with `--skill-store <skills.jsonl>` (and optionally `--reviewers <keys.json>`, the same trust-anchor file as `fieri skill list --reviewers`), the server also offers two read-only tools over that [skill store](docs/SKILL-STORE.md#read-only-mcp-tools-t-fie-47):
+
+```sh
+fieri mcp --policy policy.json --skill-store skills.jsonl [--reviewers keys.json]
+```
+
+- `list_skills` — takes `{}` and returns the live skills of the store with their `name`, `title`, `version` (optional labels in the stored plan, not part of the fingerprint), `fingerprint`, `status` and capabilities; with `--reviewers`, also `reusable` and `anchorRefusal`.
+- `check_skill` — takes `{"name": "..."}` (a name or a fingerprint) and returns that skill's details, including whether the replay check under the startup policy would allow it (`replayable`, `replayRefusal` from `SkillStore.ReplayRefusal`), or `{"found": false, ...}` when it is absent.
+
+Both only read the store: no tool adds, approves, revokes or runs a skill, and there is no `add_skill`, `approve_skill`, `revoke_skill` or `run_skill` tool. Without `--skill-store` the server offers exactly the three tools above. A malformed `--reviewers` file or store stops the server at startup with exit 1. Tests: `McpSkillToolsTests`.
 
 ## Applying an approved patch (`Fieri.Code.Apply`)
 

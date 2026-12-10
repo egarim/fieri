@@ -395,3 +395,17 @@ State: tests written. **C# skill isolation is not tested and not verified**: on 
     - `ScriptSkillEscapeTests`: all 15 ran, Passed 15, Failed 0, Skipped 0. `BwrapUnavailable_FailsClosed` ran (not skipped) and passed: refused with `SandboxUnavailable`, "isolation could not be established", bwrap's namespace error, the skill printed nothing, its marker was absent. The other 9 live tests passed **on the fail-closed outcome only**, recording that refusal as their evidence (`home-file-read`, `tcp-connect`, `spawn-host-program`, `write-outside-run-directory`, `home-directory-list` denied, outcome `fail-closed`); the 5 plain tests passed.
     - `dotnet test Fieri.slnx -c Release`: Passed 493, Failed 0, Skipped 8, Total 501. The 8 skipped are the 5 Windows Job Object tests and the 3 T-FIE-32 live bwrap tests (their own probe-based skip); none of the T-FIE-44 tests is skipped.
   - No host with working unprivileged user namespaces has run these tests yet. Until one does and the live tests pass there on the blocked outcome, nothing here moves C# skills up a state for isolation.
+
+## Key creation and trusted-keys entry: `fieri key new` and `fieri key entry` (T-FIE-48)
+
+State: tested. Code in `src/Fieri.Core/KeyGeneration.cs` (`KeyGeneration.CreateNew`), `src/Fieri.Cli/KeyCommand.cs` and the `key` case in `src/Fieri.Cli/Program.cs`; `SigningKey.Load` (`src/Fieri.Core/Signing.cs`) now also reads a raw 32-byte seed file. Tests in `tests/Fieri.Tests/KeyCommandTests.cs`; contract in `docs/SIGNED-EVIDENCE.md` and the README's signed-evidence section.
+
+- `KeyNewWritesSeedAndPrintsOnlyPublicKey`: the file is 32 bytes, mode exactly 600 (no group or other bits), stdout is one line equal to the Ed25519 public key of the seed, and neither stdout nor stderr holds the seed (base64, hex or raw). Passed.
+- `KeyNewRefusesToOverwriteExistingFile`: an existing file (and a generated key, and a symbolic link) is refused with a nonzero exit; the existing bytes and mode are unchanged and a link target is not created. Passed.
+- `KeyEntryPrintsOneParsableEntry`: `--key-id dev-1 --owner ana --role reviewer` prints one line that `TrustedKeys.Parse` reads back as dev-1, ana, reviewer and the key file's public key; the temp folder listing is unchanged. Passed.
+- `GeneratedKeySignsReviewAndApproves`: a `KeyGeneration.CreateNew` key signs evidence that `EvidenceSigning.TryVerify` and `Ed25519.Verify` accept; a second generated key's review approves the skill in a `MemorySkillStore` whose `Reviewers` anchor lists it as a reviewer. Passed.
+- Every test key is written into a temporary folder the test class creates and deletes (`Directory.CreateTempSubdirectory`); no key file is added to the repository.
+- Evidence (.NET SDK 10.0.115, Linux aarch64 under WSL2, run as root; commit d9555a1 plus this change), from the repository root:
+  - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
+  - `dotnet test Fieri.slnx -c Release`: Passed 505, Failed 0, Skipped 8, Total 513. The 8 skipped are the 5 Windows Job Object tests and the 3 T-FIE-32 live bwrap tests (their own probe-based skips); none of the T-FIE-48 tests is skipped.
+- Not run: the mode check on Windows (no permission bits there; the assertion is skipped on Windows only), and no host other than this one.

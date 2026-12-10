@@ -10,7 +10,8 @@ namespace Fieri.Core;
 // T-FIE-17: Ed25519 signatures, canonical JSON and private-key files for signed evidence and
 // independent reviews. Everything here uses only .NET built-in cryptography (SHA-512, random
 // numbers are not generated here) and managed integer arithmetic; no external package is added.
-// Keys are supplied by the caller and are never generated, written to output or printed.
+// Keys are supplied by the caller and are never written to output or printed. T-FIE-48: the only
+// place a key is created is KeyGeneration.CreateNew (a new mode-600 file); this file only loads keys.
 
 /// <summary>Thrown when a signing key file is missing, has unsafe permissions, or is not an Ed25519 key.</summary>
 public sealed class SigningKeyException(string message) : Exception(message);
@@ -324,16 +325,19 @@ public sealed class SigningKey : IDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         RequireMode600(path);
-        string text;
-        try { text = File.ReadAllText(path); }
+        byte[] bytes;
+        try { bytes = File.ReadAllBytes(path); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             throw new SigningKeyException($"signing key '{path}' could not be read: {ex.Message}");
         }
-        var seed = ParseSeed(text);
+        // T-FIE-48: a file of exactly 32 bytes is the raw seed written by "fieri key new". No text form
+        // (base64 is 44 characters, hex 64, PEM longer) is 32 bytes long, so this cannot shadow one.
+        var seed = bytes.Length == Ed25519.SeedSize ? bytes : ParseSeed(System.Text.Encoding.UTF8.GetString(bytes));
+        if (!ReferenceEquals(seed, bytes)) CryptographicOperations.ZeroMemory(bytes);
         if (seed is null)
             throw new SigningKeyException(
-                $"signing key '{path}' is not a supported Ed25519 private key; expected a base64 32-byte seed, 64 hex characters, or a PKCS#8 PEM/DER Ed25519 key.");
+                $"signing key '{path}' is not a supported Ed25519 private key; expected a raw 32-byte seed, a base64 32-byte seed, 64 hex characters, or a PKCS#8 PEM/DER Ed25519 key.");
         return new SigningKey(seed, Ed25519.PublicKeyFromSeed(seed));
     }
 

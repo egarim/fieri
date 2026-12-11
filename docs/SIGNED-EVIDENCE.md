@@ -193,7 +193,7 @@ at `<name>.review.json` is refused rather than followed, leaving its target unto
 If the reviewer key is the same key that signed the evidence, the command exits `1`, prints
 `self-review refused`, and does not create or modify any review file.
 
-## `fieri verify-review <review.json> --evidence <e.json> [--reviewers keys.json]`
+## `fieri verify-review <review.json> --evidence <e.json> [--reviewers keys.json | --reviewers-root dir]`
 
 T-FIE-49: checks a review that `fieri review` wrote against the signed evidence it reviews, without a skill
 store. The options may come before or after the review path. The check is `ReviewVerification.Verify`
@@ -215,7 +215,11 @@ prints the result. It runs, in this order:
    `fieri skill --reviewers`), the review key must be listed with the `reviewer` role
    (`unlisted reviewer` otherwise), the evidence key must be listed so that its owner is known, and the
    two owners must differ (compared case-insensitively; the same owner is `self-review refused`). On
-   success the listed reviewer and evidence key are printed:
+   success the listed reviewer and evidence key are printed. `--reviewers-root dir` (T-FIE-56; not
+   together with `--reviewers`) takes the reviewers from a signed `fieri-reviewers/1` envelope instead
+   (see "Signed reviewers file" below); a tampered, wrong-root or expired envelope is refused with
+   `fieri: reviewers root refused: <reason>` on stderr and exit `2`, before the review or evidence is
+   read and with no file written:
 
    ```text
    fieri: evidence signature OK
@@ -339,3 +343,73 @@ an existing key file (mode 600, any accepted format):
 - The printed line is checked with the same `TrustedKeys` parser that will later read it.
 - It **writes no file**. Fieri does not add the key to any trusted-keys or reviewers file: deciding
   that a key is trusted stays a person's step (R-NOREG1).
+
+## Signed reviewers file: `fieri-reviewers/1` and `fieri key sign-reviewers` (T-FIE-56)
+
+A reviewers file can be signed by a **root key**, so a changed list is detected rather than trusted.
+The signed form lives in a *reviewers root* directory named by `--reviewers-root` (on `fieri skill
+approve|list|reviewers` and `fieri verify-review`):
+
+```text
+<dir>/root.pub                 the pinned root public key: one line, base64 Ed25519 (32 bytes)
+<dir>/reviewers.signed.json    the fieri-reviewers/1 envelope
+```
+
+The envelope:
+
+```json
+{
+  "format": "fieri-reviewers/1",
+  "root": "sha256:<lower-case hex SHA-256 of the root public key>",
+  "issuedAt": "2026-12-11T10:00:00Z",
+  "expires": "2027-12-11T00:00:00Z",
+  "reviewers": [ {"keyId": "bo-review", "publicKey": "<base64>", "owner": "Bo", "roles": ["reviewer"]} ],
+  "signature": {"algorithm": "Ed25519", "publicKey": "<root public key, base64>", "signature": "<base64>"}
+}
+```
+
+`reviewers` is a trusted-keys list in the usual format (with roles). The signature covers the
+canonical JSON (`CanonicalJson`) of every member except `signature`, so the list, the root claim and both
+times are all signed.
+
+### `fieri key sign-reviewers <keys.json> --key <root key file> --root <dir> --expires <time>`
+
+```sh
+fieri key new root-signing-key
+fieri key sign-reviewers reviewers.json --key root-signing-key --root reviewers-root --expires 2027-12-11T00:00:00Z
+```
+
+- `keys.json` is checked with the `TrustedKeys` parser first; a bad file is refused (exit `1`).
+- `--key` is a mode-600 private key file, as for `--sign`. It is the root key and is never printed.
+- `--expires` must be an ISO-8601 time in the future (otherwise exit `2`, nothing written); `issuedAt` is
+  the current UTC time.
+- The command creates `<dir>` if needed, writes `root.pub` **only when the root has none**, and writes
+  `reviewers.signed.json` (through a temporary file, then a rename). When `root.pub` already pins a
+  different key the command is refused (exit `1`) and neither file changes: a root is never re-pinned.
+- On success stdout is one JSON line: `format`, `root`, `reviewersRoot`, `envelope`, `issuedAt`,
+  `expires` and the number of `reviewers`.
+
+Signing a reviewers file is the user's act with their own root key. Fieri never signs one by itself,
+and the command approves nothing (R-NOREG1).
+
+### Loading: `ReviewerRegistry.FromRoot(dir)`
+
+Loading reads `root.pub` and the envelope and refuses, with `ReviewerRegistryException`, in this order:
+
+1. a missing root directory, `root.pub` or envelope, or one that is not valid (a `root.pub` that is not a
+   32-byte key, an envelope that is not a JSON object or whose `format` is not `fieri-reviewers/1`);
+2. **wrong root**: the `root` claim is not the SHA-256 of the pinned key, or the envelope is signed by
+   another key;
+3. **tampered**: the signature does not verify with the pinned key (a single changed byte anywhere in
+   the signed members is enough);
+4. **expired**: the current time is at or after `expires` (or before `issuedAt`);
+5. a `reviewers` list that the `TrustedKeys` parser refuses.
+
+**Refusal before write.** Loading only reads; it never rewrites, repairs or re-pins a file. Every command
+that takes `--reviewers-root` loads the root before it opens a store or reads the review and evidence, so
+a refused root writes nothing: no approval record, no new store file, no file under the root. `skill`
+commands exit `1` with `reviewers root refused: <reason>`; `verify-review` exits `2`, like a bad
+`--reviewers` file.
+
+The pin is `root.pub`: whoever can replace both `root.pub` and the envelope can still substitute a list,
+so keep the reviewers root where only its owner can write, as for any trusted-keys file.

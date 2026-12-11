@@ -530,6 +530,12 @@ test file that does not exist, or (for T-FIE-39 and T-FIE-42) stops saying unrev
   - Run: `dotnet test Fieri.slnx -c Release --filter .BenchDirectTests.`: Passed: 7, Failed: 0, Skipped: 0, Total: 7.
   - Run: `dotnet test Fieri.slnx -c Release --filter .ReadmeClaimsTests.`: Passed: 6, Failed: 0, Skipped: 0, Total: 6.
   - Run: `dotnet test Fieri.slnx -c Release --filter "FullyQualifiedName~ImplementationStatusTests"`: Passed: 24, Failed: 0, Skipped: 0, Total: 24.
+- Evidence after merging main at 2166410 (T-FIE-56) into this branch (merge commit 73f592e; same host and SDK):
+  - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
+  - Run: `dotnet test Fieri.slnx -c Release`: Passed: 622, Failed: 0, Skipped: 8, Total: 630 (the same 8 probe-based skips).
+  - Run: `dotnet test Fieri.slnx -c Release --filter .BenchDirectTests.`: Passed: 7, Failed: 0, Skipped: 0, Total: 7.
+  - Run: `dotnet test Fieri.slnx -c Release --filter .ReadmeClaimsTests.`: Passed: 6, Failed: 0, Skipped: 0, Total: 6.
+  - Run: `dotnet test Fieri.slnx -c Release --filter "FullyQualifiedName~ImplementationStatusTests"`: Passed: 24, Failed: 0, Skipped: 0, Total: 24.
 
 | Slice | Part | State |
 |---|---|---|

@@ -29,7 +29,11 @@ public static class Program
         "fieri verify-review review.json --evidence evidence.json [--reviewers keys.json] | " +
         "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N] | " +
         "fieri skill add|approve|revoke|list ... | fieri worker --token <token> | " +
-        "fieri worker-call [--worker-isolation default|mxc|bwrap] [--root dir] message";
+        WorkerCallUsage;
+
+    // T-FIE-54: the one worker-call usage line, shared by the top-level usage and worker-call's own
+    // invalid-usage output, so neither can drop an isolation mode the parser accepts.
+    internal const string WorkerCallUsage = "fieri worker-call [--worker-isolation default|mxc|bwrap|jobobject] [--root dir] message";
 
     // T-FIE-09: the checked-in self-check is the same restore/build/test sequence the acceptance gate
     // runs. It is kept in code so the command works in any checkout without an examples/ file.
@@ -187,9 +191,12 @@ public static class Program
     // T-FIE-32: WorkerIsolation=bwrap starts the worker under bubblewrap on Linux and refuses, exit
     // code 3, when bwrap or prlimit is absent or the host is not Linux. It is opt-in, has no fallback
     // and stays off until an independent review (docs/ARCHITECTURE.md).
+    // T-FIE-42: WorkerIsolation=jobobject starts the worker in a Windows Job Object with memory and
+    // process limits and refuses, exit code 3 (JobObjectIsolation.NotWindowsRefusal), on a host that
+    // is not Windows. Limits, not a sandbox; it has no fallback to another mode.
     static async Task<int> WorkerCallAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
     {
-        const string usage = "Usage: fieri worker-call [--worker-isolation default|mxc|bwrap] [--root dir] message";
+        const string usage = "Usage: " + WorkerCallUsage;
         string? isolationText = null, root = null, message = null;
         for (var i = 1; i < args.Length; i++)
         {

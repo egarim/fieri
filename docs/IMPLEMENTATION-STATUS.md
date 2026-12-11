@@ -427,3 +427,94 @@ State: tested. Code in `src/Fieri.Core/Plans.cs` (`PlanCodec.ParseStrict`, `Plan
   - `dotnet test Fieri.slnx -c Release`: Passed 558, Failed 0, Skipped 8, Total 566. The 8 skipped are the 5 Windows Job Object tests and the 3 T-FIE-32 live bwrap tests (their own probe-based skips); none of the T-FIE-52 tests is skipped.
   - `dotnet test Fieri.slnx -c Release --filter .PlanIntakeTests.`: Passed 10, Failed 0.
 - Not checked: duplicate or unknown fields inside step `arguments` (each capability validates its own arguments), and no host other than this one.
+
+## Merged slices recorded after the fact (T-FIE-55)
+
+The ten sections below record slices that were merged into main without an entry here. Each one keeps
+the state its own evidence supports and no higher; no slice below is moved to verified or benchmarked.
+Every `Run:` line is a filtered run made for T-FIE-55 on this host (.NET SDK 10.0.115, Linux aarch64
+under WSL2, run as root; commit d1bdd7a plus the T-FIE-55 change, which touches no file under `src/`),
+from the repository root, after `dotnet build Fieri.slnx -c Release` (0 warnings, 0 errors), with
+`dotnet test Fieri.slnx -c Release --no-build --filter "FullyQualifiedName~<ClassName>"`.
+`tests/Fieri.Tests/ImplementationStatusTests.cs` fails when one of these sections is missing, names a
+test file that does not exist, or (for T-FIE-39 and T-FIE-42) stops saying unreviewed under R-SEC1.
+
+## T-FIE-37: Trust anchor for approved memory
+
+- State: tested. With `SkillStore.Reviewers` set, only a key listed as a reviewer, of an owner other than the evidence key's owner, approves a skill, and replay checks the approval against the anchor again. With no anchor, the T-FIE-18 rules are unchanged.
+- Code: `src/Fieri.Core/SkillStore.cs`, `src/Fieri.Core/TrustedKeys.cs` (key roles: Runner by default, Reviewer when listed); contract in `docs/SKILL-STORE.md`.
+- Tests: `SkillStoreTrustAnchorTests` (`tests/Fieri.Tests/SkillStoreTrustAnchorTests.cs`).
+- Run: `FullyQualifiedName~SkillStoreTrustAnchorTests` Passed: 8, Failed: 0, Skipped: 0, Total: 8.
+- Not done: no revocation list beyond removing a key from the anchor; no host other than this one.
+
+## T-FIE-38: `fieri skill approve` and `list` take `--reviewers`
+
+- State: tested. `fieri skill approve|list --reviewers <keys.json>` and `fieri skill reviewers <keys.json>` bring the T-FIE-37 trust anchor to the command line; without `--reviewers` the commands are unchanged.
+- Code: `src/Fieri.Cli/Skill.cs`, `src/Fieri.Core/SkillStore.cs`; README and `docs/SKILL-STORE.md`.
+- Tests: `CliSkillAnchorTests` (`tests/Fieri.Tests/CliSkillAnchorTests.cs`).
+- Run: `FullyQualifiedName~CliSkillAnchorTests` Passed: 12, Failed: 0, Skipped: 0, Total: 12.
+- Not done: no host other than this one.
+
+## T-FIE-39: Run an approved C# skill, opt-in
+
+- State: implemented and tested with a counting process starter only; **unreviewed under R-SEC1**. The bwrap sandbox it relies on has not been independently reviewed, so the runner stays off by default (`ScriptSkillOptions.Enabled = false`) and no command, plan, capability, CLI verb or MCP tool uses it.
+- Code: `src/Fieri.Compiler/ScriptSkill.cs` (`ScriptSkillRunner`), `src/Fieri.Compiler/Fieri.Compiler.csproj`; contract in `docs/CSHARP-EXECUTION.md`.
+- Tests: `ScriptSkillExecutionTests` (`tests/Fieri.Tests/ScriptSkillExecutionTests.cs`). They prove the approval and input checks, the refusals and the bwrap argument list; they do not start a real sandbox. The live escape tests are T-FIE-44's `ScriptSkillEscapeTests`, recorded above.
+- Run: `FullyQualifiedName~ScriptSkillExecutionTests` Passed: 9, Failed: 0, Skipped: 0, Total: 9.
+- Not done: an independent review of the bwrap sandbox (R-SEC1); any run of a skill inside a working sandbox. Until both happen, C# skills do not move up a state for isolation.
+
+## T-FIE-41: README and AUDIT say what exists now
+
+- State: tested (documentation claims). README, `docs/AUDIT.md` and `docs/ROADMAP.md` describe the opt-in bwrap worker sandbox and the opt-in C# skill runner as existing and unreviewed, and the stale "not provided today" claims are gone.
+- Code: no code; `README.md`, `docs/AUDIT.md`, `docs/ROADMAP.md`.
+- Tests: `ReadmeClaimsTests` (`tests/Fieri.Tests/ReadmeClaimsTests.cs`).
+- Run: `FullyQualifiedName~ReadmeClaimsTests` Passed: 4, Failed: 0, Skipped: 0, Total: 4.
+- Not done: nothing beyond the claims these tests pin.
+
+## T-FIE-42: Windows worker limits, opt-in (`WorkerIsolation=jobobject`)
+
+- State: implemented and tested on Linux with fakes and pure data only; **unreviewed under R-SEC1**. A Job Object sets limits (active processes, per-process memory, kill on close); it is not a sandbox and isolates no untrusted code. The five live Windows tests have never run.
+- Code: `src/Fieri.Core/JobObjectIsolation.cs`, `src/Fieri.Core/WorkerIsolation.cs`; contract in `docs/WINDOWS-WORKER-LIMITS.md`.
+- Tests: `JobObjectWorkerLimitsTests` (`tests/Fieri.Tests/JobObjectWorkerLimitsTests.cs`).
+- Run: `FullyQualifiedName~JobObjectWorkerLimitsTests` Passed: 10, Failed: 0, Skipped: 5, Total: 15. The 5 skipped are the live Windows tests (`LiveCaps_KillWorker_WhenLimitsExceeded`, `Closing_the_job_ends_the_worker_and_its_children`, `Worker_that_exceeds_the_memory_limit_is_terminated`, `Worker_in_a_job_with_active_process_limit_P_cannot_start_a_P_plus_first_process`, `JobObject_HasKillOnCloseAndLimits`), **not run**: this host is not Windows.
+- Not done: a run of the live tests on Windows by a person; any review of the mode (R-SEC1). Windows stays unverified.
+
+## T-FIE-46: `fieri bench --extended` and `--compare`
+
+- State: tested. `--extended` adds `worker-protocol-echo-10` and `skill-store-lookup-100`; `--compare <baseline.json>` judges regressions only in the same environment (exit 3 on a regression, `not-judged` otherwise). The bench numbers themselves are recorded in `docs/PERFORMANCE.md`; this entry claims no benchmark state.
+- Code: `src/Fieri.Cli/Bench.cs` (`Bench.ParseOptions`, `Bench.SelectedCaseNames`, `BenchCompare`), `src/Fieri.Cli/Program.cs` (`BenchAsync`); `docs/PERFORMANCE.md`, `docs/HANDOVER-T-FIE-46.md`.
+- Tests: `BenchCompareTests` (`tests/Fieri.Tests/BenchCompareTests.cs`).
+- Run: `FullyQualifiedName~BenchCompareTests` Passed: 25, Failed: 0, Skipped: 0, Total: 25.
+- Not done: no baseline from another machine has been compared; the extended cases run in process (no worker process, no isolation).
+
+## T-FIE-47: MCP skill tools, read only
+
+- State: tested. `fieri-mcp --skill-store <file> [--reviewers <file>]` adds the read-only tools `list_skills` and `check_skill`; without `--skill-store` the tool list is unchanged.
+- Code: `src/Fieri.Mcp/McpServer.cs`, `src/Fieri.Mcp/Program.cs`, `src/Fieri.Core/SkillStore.cs`; `docs/SKILL-STORE.md`, `docs/HANDOVER-T-FIE-47.md`.
+- Tests: `McpSkillToolsTests` (`tests/Fieri.Tests/McpSkillToolsTests.cs`), which start the real server process.
+- Run: `FullyQualifiedName~McpSkillToolsTests` Passed: 8, Failed: 0, Skipped: 0, Total: 8.
+- Not done: the tools have not been tried with a real MCP client; only the JSON-RPC integration tests drive them.
+
+## T-FIE-49: `fieri verify-review`
+
+- State: tested. `fieri verify-review <review.json> --evidence <e.json> [--reviewers keys.json]` checks a review against its evidence (and, with `--reviewers`, against a listed reviewer of another owner) without a skill store; self-reviews fail.
+- Code: `src/Fieri.Core/ReviewVerification.cs`, `src/Fieri.Cli/VerifyReviewCommand.cs`, `src/Fieri.Cli/Program.cs`; `docs/SIGNED-EVIDENCE.md`, `docs/HANDOVER-T-FIE-49.md`.
+- Tests: `VerifyReviewTests` (`tests/Fieri.Tests/VerifyReviewTests.cs`).
+- Run: `FullyQualifiedName~VerifyReviewTests` Passed: 6, Failed: 0, Skipped: 0, Total: 6.
+- Not done: the MCP server has no matching tool; `ReviewVerification` repeats the skill store's rules instead of sharing them.
+
+## T-FIE-50: `fieri-mcp --bench`
+
+- State: tested. `fieri-mcp --bench` compares ten one-step `run_plan` calls with one ten-step call, in process over pipes, reporting round trips, bytes and time. The numbers are in `docs/PERFORMANCE.md`; this entry claims no benchmark state.
+- Code: `src/Fieri.Mcp/McpBench.cs`, `src/Fieri.Mcp/Program.cs`; `docs/PERFORMANCE.md`, `docs/HANDOVER-T-FIE-50.md`.
+- Tests: `McpBenchTests` (`tests/Fieri.Tests/McpBenchTests.cs`).
+- Run: `FullyQualifiedName~McpBenchTests` Passed: 12, Failed: 0, Skipped: 0, Total: 12.
+- Not done: cross-process cost (no `fieri-mcp` process is started) and any network transport are not measured.
+
+## T-FIE-53: A failed Job Object start is a jobobject refusal
+
+- State: tested on Linux with an injected `IWorkerJob` and the Windows host check forced on. A job that cannot be created, or cannot take the worker, is returned as a jobobject refusal, not thrown; no worker is left running and nothing falls back. Like T-FIE-42 this is limits, not a sandbox (R-SEC1).
+- Code: `src/Fieri.Core/JobObjectIsolation.cs`, `src/Fieri.Core/WorkerIsolation.cs`; `docs/WINDOWS-WORKER-LIMITS.md`.
+- Tests: `JobObjectStartRefusalTests` (`tests/Fieri.Tests/JobObjectStartRefusalTests.cs`), with a real shell worker.
+- Run: `FullyQualifiedName~JobObjectStartRefusalTests` Passed: 4, Failed: 0, Skipped: 0, Total: 4.
+- Not done: the real `JobObject.Create` path on Windows; it needs the Windows run recorded under T-FIE-42.

@@ -277,6 +277,8 @@ public sealed record WorkerStartResult(IWorkerProcess? Worker, string? Refusal, 
 /// and prlimit; any refusal starts no process and falls back neither to the plain launcher nor to MXC.
 /// T-FIE-42: JobObject mode refuses on a non-Windows host, then builds the worker policy for its
 /// limits, then starts the worker in a Job Object; it never falls back to any other launch.
+/// T-FIE-53: a Win32 or I/O failure creating the job or assigning the worker is a jobobject refusal
+/// with no worker left running; any other exception propagates.
 /// </summary>
 public sealed class IsolatedWorkerStarter(
     WorkerIsolation isolation,
@@ -328,7 +330,10 @@ public sealed class IsolatedWorkerStarter(
         try { policy = WorkerPolicy.Build(workerRoot, options, limits); }
         catch (WorkerPolicyException ex) { return new WorkerStartResult(null, $"WorkerIsolation=jobobject refused: {ex.Message}", null); }
 
-        return new WorkerStartResult(jobObject.Start(policy, workerFileName, workerArguments, configuration), null, policy);
+        // T-FIE-53: a Job Object that cannot be created or cannot take the worker is a refusal, not an
+        // exception. Start has already ended the worker and the job; nothing falls back.
+        try { return new WorkerStartResult(jobObject.Start(policy, workerFileName, workerArguments, configuration), null, policy); }
+        catch (Exception ex) when (JobObjectIsolation.IsStartFailure(ex)) { return new WorkerStartResult(null, JobObjectIsolation.StartFailedRefusal(ex), policy); }
     }
 
     WorkerStartResult StartBwrap(BwrapSandbox sandbox, WorkerConfiguration configuration, string workerRoot, WorkerExecutionOptions? options, WorkerProcessLimits? limits)

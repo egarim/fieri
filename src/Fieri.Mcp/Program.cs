@@ -12,10 +12,13 @@ namespace Fieri.Mcp;
 /// </summary>
 public static class Program
 {
-    const string Usage = "Usage: fieri mcp --policy policy.json [--skill-store skills.jsonl [--reviewers keys.json]]";
+    const string Usage = "Usage: fieri mcp --policy policy.json [--skill-store skills.jsonl [--reviewers keys.json]]\n       fieri-mcp --bench [--warmup N] [--repeat N]";
 
     public static async Task<int> Main(string[] args)
     {
+        // T-FIE-50: `--bench [--warmup N] [--repeat N]` runs the in-process MCP benchmark and prints JSON; no server is started.
+        if (args.Contains("--bench")) return await BenchAsync(args);
+
         string? policyPath = null, storePath = null, reviewersPath = null;
         for (var i = 0; i < args.Length; i++)
         {
@@ -87,6 +90,32 @@ public static class Program
         catch (OperationCanceledException)
         {
             return 130;
+        }
+    }
+
+    static async Task<int> BenchAsync(string[] args)
+    {
+        BenchOptions options;
+        try
+        {
+            options = BenchOptions.Parse(args)!;
+        }
+        catch (ArgumentException ex)
+        {
+            await Console.Error.WriteLineAsync($"fieri-mcp: {ex.Message}");
+            await Console.Error.WriteLineAsync(BenchOptions.Usage);
+            return 2;
+        }
+        try
+        {
+            var result = await McpBench.RunAsync(options, Console.Error);
+            await Console.Out.WriteLineAsync(result.ToJsonString());
+            return 0;
+        }
+        catch (InvalidOperationException ex)
+        {
+            await Console.Error.WriteLineAsync($"fieri-mcp bench: {ex.Message}");
+            return 1;
         }
     }
 }

@@ -140,3 +140,32 @@ What this shows, and what it does not:
 - 100 lookups in a 100-entry memory store took about 120 ms, roughly 1.2 ms per lookup, because each `Find` re-parses the whole record list. This measures the current store and is not a target.
 - The 1.5× / 1 ms rule catches only large slowdowns, and only when the samples are warm. A `regression` verdict means "look at this", and it is not proof, as the cold run above shows. A `no-regression` verdict does not prove that there is no smaller slowdown.
 - Regression, no-regression and different-environment verdicts on prepared baselines are covered by `BenchCompareTests`. These docs do not keep any hand-edited baseline files.
+
+## MCP bench (T-FIE-50)
+
+`fieri-mcp --bench` compares ten separate MCP tool calls with one ten-step `run_plan` call. It drives the real `McpServer` (the same newline-delimited JSON-RPC loop `fieri-mcp` runs on stdio) **in this process**, over in-memory pipes, with an echo-only policy built in memory.
+
+```sh
+dotnet run --project src/Fieri.Mcp -c Release -- --bench                          # defaults: --warmup 1 --repeat 5
+dotnet run --project src/Fieri.Mcp -c Release -- --bench --warmup 2 --repeat 20
+```
+
+| Case | Round trips | What one timed run does |
+|---|---|---|
+| `mcp-calls-10` | 10 | Ten `tools/call` `run_plan` requests, each a one-step `echo` plan; each response is read and checked before the next request is sent. |
+| `mcp-plan-10` | 1 | One `tools/call` `run_plan` request with a ten-step `echo` plan. |
+
+The `initialize` handshake is done once per case and is not timed. Each response must be `Completed`, `succeeded` and carry the expected number of steps, or the bench stops with exit code 1 and prints no JSON. Bad arguments exit 2. Progress goes to stderr, JSON to stdout: a top-level `env` object (`os`, `arch`, `framework`, `cpus`) and a `cases` array with `name`, `steps`, `stepsPerCall`, `roundTrips`, `requestBytes`, `responseBytes` (UTF-8 bytes of the JSON-RPC lines, newline included, of one timed run), `warmup`, `repeat`, `medianMs`, `p95Ms` (nearest rank) and `samplesMs`.
+
+### One real run
+
+`dotnet run --project src/Fieri.Mcp -c Release -- --bench` at commit `d6905846c0d696b2fcd70c02b2ae7d7482fee67e`, exit 0. Environment: `Ubuntu 24.04.1 LTS`, `Arm64`, `.NET 10.0.15`, 2 CPUs, in a shared container.
+
+| Case | Steps | Round trips | `requestBytes` | `responseBytes` | `medianMs` | `p95Ms` | `samplesMs` |
+|---|---|---|---|---|---|---|---|
+| `mcp-calls-10` | 10 | 10 | 1780 | 9290 | 2.146 | 3.853 | 2.576, 3.853, 1.901, 1.226, 2.146 |
+| `mcp-plan-10` | 10 | 1 | 870 | 2800 | 0.386 | 0.463 | 0.326, 0.417, 0.463, 0.386, 0.366 |
+
+What this shows, for this run only: ten one-step calls sent about 2× the request bytes and 3.3× the response bytes of one ten-step call (each call carries its own JSON-RPC envelope and its own evidence manifest), and took about 5.6× the median time in process.
+
+What it does not show: cross-process cost (no `fieri-mcp` process is started; stdio and pipe buffers of a real client are not measured), any network transport, and model latency (in a real agent each round trip is also one model turn, which this bench does not include). Five samples are few; use a larger `--repeat` and read p95 and the raw samples.

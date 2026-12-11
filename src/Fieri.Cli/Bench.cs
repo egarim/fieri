@@ -22,6 +22,8 @@ public sealed record BenchCase(string Name, int Steps, int Warmup, int Repeat, d
 /// T-FIE-46: <c>--extended</c> appends two opt-in cases (<c>worker-protocol-echo-10</c>, <c>skill-store-lookup-100</c>),
 /// and <c>--compare</c> adds a <c>comparison</c> key (see <see cref="BenchCompare"/>). Every case also carries
 /// <c>result</c> = <c>Passed</c>: a case that fails throws <see cref="BenchFailedException"/> and is never reported.
+/// T-FIE-57: <c>--direct</c> adds an <c>overhead</c> key (see <see cref="RunDirectAsync"/>): the self-check plan's
+/// commands run directly, without Fieri, and their median is set against the <c>self-check</c> case's median.
 /// </summary>
 public static class Bench
 {
@@ -49,7 +51,7 @@ public static class Bench
 
     public static string Usage =>
         $"""
-        Usage: fieri bench [--warmup N] [--repeat N] [--extended] [--compare baseline.json]
+        Usage: fieri bench [--warmup N] [--repeat N] [--extended] [--compare baseline.json] [--direct]
 
         Runs three fixed cases and prints JSON (commit, sdk, os, arch, machine, cases) to stdout:
           echo-10         a {EchoSteps}-step echo plan through the PlanExecutor
@@ -69,6 +71,10 @@ public static class Bench
                        baseline median and more than {RegressionFloorMs} ms above it; then the exit code is {RegressionExitCode}.
                        The comparison verdict is same-environment or different-environment; when the
                        environments differ nothing is judged and the exit code is 0.
+          --direct     also run the self-check plan's commands (command followed by argv) directly, without
+                       Fieri, with the same warm-up and repeat, and add an 'overhead' object: commandCount, each
+                       command's argv and exit code, the direct timings, and the self-check median minus the
+                       direct median (overheadMs) and their ratio
           --help       show this help
         """;
 
@@ -83,7 +89,7 @@ public static class Bench
     public static BenchOptions ParseOptions(IReadOnlyList<string> args)
     {
         int warmup = DefaultWarmup, repeat = DefaultRepeat;
-        bool seenWarmup = false, seenRepeat = false, extended = false;
+        bool seenWarmup = false, seenRepeat = false, extended = false, direct = false;
         string? compare = null;
         static BenchOptions Fail(string error) => new(0, 0, false, null, false, error);
         for (var i = 0; i < args.Count; i++)
@@ -91,10 +97,14 @@ public static class Bench
             switch (args[i])
             {
                 case "--help" or "-h":
-                    return new BenchOptions(warmup, repeat, extended, compare, true, null);
+                    return new BenchOptions(warmup, repeat, extended, compare, true, null, direct);
                 case "--extended":
                     if (extended) return Fail("--extended is given twice.");
                     extended = true;
+                    break;
+                case "--direct":
+                    if (direct) return Fail("--direct is given twice.");
+                    direct = true;
                     break;
                 case "--compare":
                     if (compare is not null) return Fail("--compare is given twice.");
@@ -118,7 +128,7 @@ public static class Bench
                     return Fail($"unknown argument '{args[i]}'.");
             }
         }
-        return new BenchOptions(warmup, repeat, extended, compare, false, null);
+        return new BenchOptions(warmup, repeat, extended, compare, false, null, direct);
     }
 
     /// <summary>Runs the three cases and returns the JSON document. Throws <see cref="BenchFailedException"/> when a run fails.</summary>
@@ -208,6 +218,121 @@ public static class Bench
                 ["samplesMs"] = new JsonArray(c.SamplesMs.Select(s => (JsonNode)s).ToArray()),
             }).ToArray()),
         };
+    }
+
+    /// <summary>
+    /// T-FIE-57: the command lines of a plan's <c>Fieri.Process.Run</c> steps, in plan order: the step's
+    /// <c>command</c> followed by its <c>argv</c>, or, when the step has no <c>command</c>, its <c>argv</c> alone
+    /// (the first item is then the program). Any other step, or an empty command line, throws <see cref="BenchFailedException"/>.
+    /// </summary>
+    public static IReadOnlyList<BenchDirectCommand> DirectCommands(Plan plan)
+    {
+        var commands = new List<BenchDirectCommand>();
+        foreach (var step in plan.Steps)
+        {
+            if (step.Capability != ProcessCapability.Name)
+                throw new BenchFailedException(DirectCase, $"step '{step.Id}' is not a {ProcessCapability.Name} step.");
+            var argv = new List<string>();
+            if (step.Arguments.TryGetProperty("command", out var command))
+            {
+                if (command.ValueKind != JsonValueKind.String) throw new BenchFailedException(DirectCase, $"step '{step.Id}': command is not a string.");
+                argv.Add(command.GetString()!);
+            }
+            if (!step.Arguments.TryGetProperty("argv", out var items) || items.ValueKind != JsonValueKind.Array)
+                throw new BenchFailedException(DirectCase, $"step '{step.Id}' has no argv array.");
+            foreach (var item in items.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String) throw new BenchFailedException(DirectCase, $"step '{step.Id}': argv holds a non-string.");
+                argv.Add(item.GetString()!);
+            }
+            if (argv.Count == 0 || argv[0].Length == 0) throw new BenchFailedException(DirectCase, $"step '{step.Id}' has an empty command line.");
+            commands.Add(new BenchDirectCommand(step.Id, [.. argv]));
+        }
+        return commands;
+    }
+
+    /// <summary>
+    /// T-FIE-57: runs the command lines of <paramref name="plan"/> (see <see cref="DirectCommands"/>) directly as OS
+    /// processes in <paramref name="root"/>, one after the other, with no Fieri preflight, executor or evidence:
+    /// <paramref name="warmup"/> times untimed, then <paramref name="repeat"/> times timed. Each process gets the same
+    /// environment switches the Fieri process runner sets and its output is read and dropped; nothing goes through a
+    /// shell. A command that does not start or exits nonzero throws <see cref="BenchFailedException"/>. The returned
+    /// overhead object holds <c>commandCount</c>, <c>commands</c> (step, argv, exitCode of the last timed run), the direct
+    /// timings, and, when <paramref name="throughFieriMedianMs"/> is given, <c>overheadMs</c> (that median minus the
+    /// direct median) and <c>overheadRatio</c>; otherwise those three are null.
+    /// The CLI calls this only with the built-in self-check plan; it never runs a plan from a file.
+    /// </summary>
+    public static async Task<JsonObject> RunDirectAsync(Plan plan, double? throughFieriMedianMs, int warmup, int repeat, string root, TextWriter log, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(warmup);
+        ArgumentOutOfRangeException.ThrowIfLessThan(repeat, 1);
+        root = Path.GetFullPath(root);
+        var commands = DirectCommands(plan);
+        var exitCodes = new int[commands.Count];
+        var timing = await MeasureAsync(DirectCase, commands.Count, warmup, repeat, log, async () =>
+        {
+            for (var i = 0; i < commands.Count; i++) exitCodes[i] = await DirectCommandAsync(commands[i], root, token);
+        }, token);
+        double? overhead = throughFieriMedianMs is { } fieri ? Math.Round(fieri - timing.MedianMs, 3) : null;
+        double? ratio = throughFieriMedianMs is { } f && timing.MedianMs > 0 ? Math.Round(f / timing.MedianMs, 3) : null;
+        return new JsonObject
+        {
+            ["commandCount"] = commands.Count,
+            ["commands"] = new JsonArray(commands.Select((c, i) => (JsonNode)new JsonObject
+            {
+                ["step"] = c.StepId,
+                ["argv"] = new JsonArray(c.Argv.Select(a => (JsonNode)a!).ToArray()),
+                ["exitCode"] = exitCodes[i],
+            }).ToArray()),
+            ["warmup"] = timing.Warmup,
+            ["repeat"] = timing.Repeat,
+            ["directMedianMs"] = timing.MedianMs,
+            ["directP95Ms"] = timing.P95Ms,
+            ["directSamplesMs"] = new JsonArray(timing.SamplesMs.Select(s => (JsonNode)s).ToArray()),
+            ["throughFieriMedianMs"] = throughFieriMedianMs,
+            ["overheadMs"] = overhead,
+            ["overheadRatio"] = ratio,
+        };
+    }
+
+    public const string DirectCase = "self-check-direct";
+
+    /// <summary>T-FIE-57: the built-in self-check plan (the one <c>fieri self-check</c> runs), parsed; <c>--direct</c> takes its commands from it.</summary>
+    public static Plan SelfCheckPlan() => PlanCodec.Parse(Program.SelfCheckPlan);
+
+    static async Task<int> DirectCommandAsync(BenchDirectCommand command, string root, CancellationToken token)
+    {
+        var start = new ProcessStartInfo(command.Argv[0])
+        {
+            WorkingDirectory = root,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (var argument in command.Argv.Skip(1)) start.ArgumentList.Add(argument);
+        start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+        start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+        start.Environment["DOTNET_NOLOGO"] = "1";
+        Process? process;
+        try { process = Process.Start(start); }
+        catch (System.ComponentModel.Win32Exception ex) { throw new BenchFailedException(DirectCase, $"step '{command.StepId}': {command.Argv[0]} did not start: {ex.Message}"); }
+        using (process)
+        {
+            if (process is null) throw new BenchFailedException(DirectCase, $"step '{command.StepId}': {command.Argv[0]} did not start.");
+            var output = process.StandardOutput.ReadToEndAsync(token);
+            var error = process.StandardError.ReadToEndAsync(token);
+            try { await process.WaitForExitAsync(token); }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                throw;
+            }
+            await output;
+            var errorText = (await error).Trim();
+            if (process.ExitCode != 0)
+                throw new BenchFailedException(DirectCase, $"step '{command.StepId}': {string.Join(' ', command.Argv)} exited {process.ExitCode}: {errorText}");
+            return process.ExitCode;
+        }
     }
 
     static async Task<BenchCase> MeasureAsync(string name, int steps, int warmup, int repeat, TextWriter log, Func<Task> body, CancellationToken token)
@@ -348,7 +473,10 @@ public static class Bench
 }
 
 /// <summary>T-FIE-46: the parsed bench options. <see cref="Compare"/> is the baseline path, or null.</summary>
-public sealed record BenchOptions(int Warmup, int Repeat, bool Extended, string? Compare, bool Help, string? Error);
+public sealed record BenchOptions(int Warmup, int Repeat, bool Extended, string? Compare, bool Help, string? Error, bool Direct = false);
+
+/// <summary>T-FIE-57: one command line <c>fieri bench --direct</c> runs directly: the plan step it came from and its full argv.</summary>
+public sealed record BenchDirectCommand(string StepId, string[] Argv);
 
 /// <summary>T-FIE-46: a baseline that cannot be used (missing, unreadable, or not a bench JSON).</summary>
 public sealed class BenchBaselineException(string message) : Exception(message);

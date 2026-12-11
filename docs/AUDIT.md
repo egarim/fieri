@@ -17,6 +17,7 @@ This record follows the technical review of `egarim/fieri` and the source availa
 - `DisabledScriptWorker` fails closed, so arbitrary script execution is not available through the script worker.
 - An opt-in, unreviewed Linux bwrap worker sandbox exists in code (`WorkerIsolation=bwrap`, T-FIE-32, `IsolatedWorkerStarter`). It is off by default. Running work in it is reachable from code only: no CLI command or MCP tool runs a plan, a skill or C# inside it. The one CLI contact is the `fieri worker-call --worker-isolation bwrap` diagnostic, which starts the sandboxed worker and sends it a single trusted `echo` request; `fieri run`, `fieri skill` and the MCP server never use the sandbox.
 - An opt-in, unreviewed C# skill runner exists in code (`ScriptSkillRunner`, T-FIE-39, see [CSHARP-EXECUTION.md](CSHARP-EXECUTION.md)). It is disabled by default (`ScriptSkillOptions.Enabled = false`), runs only inside bwrap on Linux after a trust anchor, a reviewer-signed approval and an input-schema check pass, and is reachable from code only: no CLI command, plan, capability or MCP tool uses it.
+- `fieri bench --direct` (T-FIE-57) runs the self-check plan's commands directly, without Fieri, and reports their timings and exit codes next to the self-check case's median as an `overhead` object.
 
 ### Not evidenced and must not be claimed
 
@@ -27,6 +28,7 @@ This record follows the technical review of `egarim/fieri` and the source availa
 - No effect-aware optimizer beyond identity behavior.
 - No MCP integration or production capability catalog.
 - No comparative benchmark results, platform matrix or performance advantage.
+- A trustworthy `bench --direct` overhead measurement is a current known gap. The one recorded run ([PERFORMANCE.md](PERFORMANCE.md)) is a single cold sample on one machine; its overhead figure is within the run-to-run noise of `dotnet restore`, `build` and `test`, and includes the TRX logger the Fieri side adds to the test step, so it is not evidence of the executor's own cost.
 
 ## Reproduction
 

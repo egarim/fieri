@@ -175,7 +175,8 @@ public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWr
         Plan plan;
         try
         {
-            plan = PlanCodec.Parse(PlanElement(arguments).GetRawText());
+            // T-FIE-52: strict intake; an oversize plan, a field named twice or an unknown step field runs nothing.
+            plan = PlanCodec.ParseStrict(PlanElement(arguments).GetRawText());
         }
         catch (Exception ex) when (ex is ArgumentException or JsonException)
         {
@@ -315,7 +316,8 @@ public sealed class McpServer(RunPolicy? policy, string workingDirectory, TextWr
         Plan parsed;
         try
         {
-            parsed = PlanCodec.Parse(plan.GetRawText());
+            // T-FIE-52: the same strict intake run_plan uses.
+            parsed = PlanCodec.ParseStrict(plan.GetRawText());
         }
         catch (Exception ex) when (ex is ArgumentException or JsonException)
         {

@@ -326,7 +326,14 @@ public static class Program
         using var key = signingKey;
 
         var source = await File.ReadAllTextAsync(Path.Combine(workingDirectory, planPath), token);
-        var plan = PlanCodec.Parse(source);
+        // T-FIE-52: a plan that is about to run goes through strict intake; a refused plan runs no step.
+        Plan plan;
+        try { plan = PlanCodec.ParseStrict(source); }
+        catch (Exception ex) when (ex is ArgumentException or JsonException)
+        {
+            await stderr.WriteLineAsync($"fieri run: {ex.Message}");
+            return 1;
+        }
         var blocking = new AnalysisPipeline([new DuplicateIdAnalyzer()]).Analyze(plan);
         if (blocking.Any(f => f.Blocking)) { await stdout.WriteLineAsync(JsonSerializer.Serialize(blocking, Json)); return 1; }
         // T-FIE-08: every plan, echo included, runs on the registry-backed PlanExecutor.

@@ -26,6 +26,7 @@ public static class Program
         "fieri verify-evidence [--trusted-keys keys.json] [--require host-run] evidence.json | " +
         "fieri sign evidence.json --key key [--out signed.json] | fieri public-key key | " +
         "fieri key new file | fieri key entry file --key-id id --owner name [--role role] | fieri review evidence.json --key reviewer.key | " +
+        "fieri verify-review review.json --evidence evidence.json [--reviewers keys.json] | " +
         "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N] | " +
         "fieri skill add|approve|revoke|list ... | fieri worker --token <token> | " +
         "fieri worker-call [--worker-isolation default|mxc|bwrap] [--root dir] message";
@@ -86,6 +87,8 @@ public static class Program
                         return await KeyCommand.RunAsync(args, stdout, stderr, workingDirectory, token);
                     case "review":
                         return await ReviewAsync(args, stdout, stderr, workingDirectory, token);
+                    case "verify-review":
+                        return await VerifyReviewCommand.RunAsync(args, stdout, stderr, workingDirectory, token);
                     case "run":
                         return await RunCommandAsync(args, stdout, stderr, workingDirectory, processes, testRunner, token);
                     case "analyze":

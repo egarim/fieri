@@ -193,6 +193,46 @@ at `<name>.review.json` is refused rather than followed, leaving its target unto
 If the reviewer key is the same key that signed the evidence, the command exits `1`, prints
 `self-review refused`, and does not create or modify any review file.
 
+## `fieri verify-review <review.json> --evidence <e.json> [--reviewers keys.json]`
+
+T-FIE-49: checks a review that `fieri review` wrote against the signed evidence it reviews, without a skill
+store. The options may come before or after the review path. The check is `ReviewVerification.Verify`
+in Fieri.Core, which takes the two JSON objects and an optional key list; the command only reads files and
+prints the result. It runs, in this order:
+
+1. **Evidence signature.** The evidence must verify as in `verify-evidence` (`evidence signature mismatch`
+   otherwise). The commit and plan fingerprint are **not** compared with a checkout or plan file here; use
+   `verify-evidence` for that.
+2. **Review signature.** The review must have `"kind": "review"`, an Ed25519 `signature` whose public key
+   equals `reviewerPublicKey`, and that signature must cover the canonical JSON of every other review
+   member (`review signature mismatch` otherwise).
+3. **Evidence binding.** The review's `evidenceSignature`, `evidencePlanHash` and `evidenceCommit` must
+   equal the evidence's signature, `planHash` and `commit` (`evidence mismatch` otherwise). The review's
+   `evidence` path is informational and is not compared.
+4. **No self-review.** A review signed by the key that signed the evidence is refused as
+   `self-review refused`.
+5. **Reviewers file (optional).** With `--reviewers keys.json` (a trusted-keys file, as for
+   `fieri skill --reviewers`), the review key must be listed with the `reviewer` role
+   (`unlisted reviewer` otherwise), the evidence key must be listed so that its owner is known, and the
+   two owners must differ (compared case-insensitively; the same owner is `self-review refused`). On
+   success the listed reviewer and evidence key are printed:
+
+   ```text
+   fieri: evidence signature OK
+   fieri: review signature OK
+   fieri: review matches the evidence
+   fieri: reviewed by listed reviewer 'bo-review' (owner: Bo) for evidence key 'ana-run' (owner: Ana)
+   ```
+
+Exit codes: `0` when the review verifies; `1` when it is refused, with `fieri: review refused: <reason>` on
+stderr and nothing on stdout; `2` for missing or invalid arguments (no review file, no `--evidence`, an
+unknown option) or an input or reviewers file that cannot be read or is not valid JSON, with the usage or
+the error on stderr.
+
+Verification does not store reviews. It writes no file, keeps no record of the review, evidence or keys,
+and approves nothing: approving a skill stays with `fieri skill approve`. It never creates or signs a
+review.
+
 ## What this does and does not prove
 
 A valid signature shows that the holder of the corresponding private key produced the evidence (or

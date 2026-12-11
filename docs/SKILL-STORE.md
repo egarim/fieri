@@ -18,7 +18,7 @@ existing signing primitives (`EvidenceSigning`, `Ed25519`, `CanonicalJson`); the
 ```sh
 fieri skill add <plan.json> [--store store.jsonl]
 fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--reviewers keys.json | --reviewers-root dir] [--store store.jsonl]
-fieri skill revoke <fingerprint> [--reason <text>] [--store store.jsonl]
+fieri skill revoke <fingerprint|name> [--reason <text>] [--key reviewer.key (--reviewers keys.json | --reviewers-root dir)] [--store store.jsonl]
 fieri skill list [--reviewers keys.json | --reviewers-root dir] [--store store.jsonl]
 fieri skill reviewers <keys.json>
 fieri skill reviewers --reviewers-root <dir>
@@ -64,7 +64,9 @@ modify that repository. Every command prints JSON on stdout. An entry is printed
   candidate record is appended only together with its approval, so a store that was empty stays empty.
 - `revoke` appends a `revoked` record for the fingerprint, with an optional reason, and prints the entry
   with `revoked: true`. Earlier records stay in the file. Revoking an entry that is already revoked, or
-  an unknown fingerprint, is refused.
+  an unknown fingerprint, is refused. With `--key` the record is signed and names who revoked it; see
+  [signed revocations](#signed-revocations-t-fie-58) below. In place of the fingerprint, `revoke` also takes
+  the `name` label of exactly one live skill (T-FIE-58).
 - `list` prints `{"store": path, "skills": [entries]}` with the pending and approved entries in the order
   they were added. **A revoked entry is not listed**: after `revoke`, its fingerprint is absent from the
   list. Its records stay in the file, and `SkillStore.Find` still reports it as Revoked. `reusable` is true
@@ -179,7 +181,8 @@ not exist is not created.
   key that may approve. It never opens a store. A bad file exits 1 as above.
 - **Without `--reviewers`** nothing changes: `approve` follows the two-different-keys rule only, and
   `list` prints exactly what it printed before (no `anchorRefusal` or `reviewers` fields; `reusable`
-  equals `approved`). `revoke` and `add` do not take `--reviewers`.
+  equals `approved`). `add` does not take `--reviewers`; `revoke` takes it only together with `--key`
+  (T-FIE-58, [signed revocations](#signed-revocations-t-fie-58)).
 
 `SkillStore.AnchorRefusal(entry)` is the library form of the list check: null when no anchor is set or
 the entry is not approved, otherwise the same reason `Matches` and the replay check would refuse with.
@@ -217,6 +220,58 @@ or the working folder is written. When the root verifies:
 
 `--reviewers` and `--reviewers-root` together are a usage error (exit 2). Without `--reviewers-root`
 every command behaves as before.
+
+## Signed revocations (T-FIE-58)
+
+A revocation can say who revoked, and a store can insist that only a listed reviewer may revoke.
+
+**Record format.** A signed revocation is a `revoked` record with three more members:
+
+```json
+{"kind":"revoked","fingerprint":"<64 hex>","at":"<time>","reason":"retired",
+ "revokedBy":"reviewer-a","revokerKey":"<base64 Ed25519 public key>","signature":"<base64 Ed25519 signature>"}
+```
+
+- `revokedBy` is the key id of the reviewer, as listed in the reviewers file.
+- `revokerKey` is that reviewer's public key.
+- `signature` is the Ed25519 signature over the canonical JSON (`CanonicalJson`) of the record without
+  `signature` and without the hash-chain `prev`, so a chained store links the record without breaking its
+  signature. `SkillStore.RevocationPayload(record)` returns exactly those bytes.
+
+An unsigned record (no `revokedBy`, `revokerKey` or `signature`) is the legacy form and is unchanged.
+
+**Checked on every read.** Like approvals, revocations are checked each time the store is read, with the
+store's `Reviewers` and `RequireSignedRevocations`:
+
+- A signed revocation counts only when its signature verifies over its record and, when `Reviewers` is set,
+  its `revokerKey` is listed there with the Reviewer role under the key id `revokedBy`. Without `Reviewers`, a
+  signed revocation whose signature verifies counts (unless `RequireSignedRevocations` is set), but nothing
+  says whose key it is.
+- `RequireSignedRevocations` (a `SkillStore` property, false by default): when **true**, an unsigned
+  revocation does not count, and neither does a signed one unless `Reviewers` lists its key as above.
+  When **false**, legacy unsigned revocations load exactly as before and the entry's `RevokedBy` is null.
+  No migration is needed.
+- A revocation that does not count is read but revokes nothing: the entry keeps its status (pending or
+  approved), and the store still loads. Once an entry is revoked, a later revocation record for it leaves the
+  first one in place (before T-FIE-58 a second revocation record made the store refuse to load).
+
+A revoked `SkillEntry` carries `RevokedBy`, `RevokerKey` and `RevocationSignature` (base64;
+`RevocationSignatureBytes` decodes it), all null for an unsigned revocation.
+
+**Library.** `SkillStore.Revoke(fingerprint, reason, signingKey, revokedBy)` writes a signed revocation. It
+is refused, and nothing is written, when the record would not count under the store's rule (for example the
+key is not a listed reviewer). `Revoke(fingerprint, reason)` writes an unsigned one and is refused when
+`RequireSignedRevocations` is set.
+
+**Command line.** `fieri skill revoke <fingerprint|name> --key <reviewer key file> --reviewers <keys.json>`
+(or `--reviewers-root <dir>`) loads the private key (mode 600) and looks up its public key in the reviewers
+file. If the key is not listed with the Reviewer role, the command prints the reason on stderr and
+`{"fingerprint", "revoked": false, "error"}` on stdout, exits 1, and writes nothing. Otherwise it appends the
+signed record with `revokedBy` set to the listed key id. `--key` without `--reviewers`/`--reviewers-root`, or
+either of those without `--key`, is a usage error (exit 2). `revoke` prints the entry plus `name`,
+`revokedBy`, `revokerKey` and `revocationSignature`. The CLI does not set `RequireSignedRevocations`; a
+library caller chooses it. Tests: `tests/Fieri.Tests/SkillStoreSignedRevocationTests.cs`,
+`tests/Fieri.Tests/CliSkillRevokeTests.cs`.
 
 ## The hash chain and head pinning (T-FIE-51)
 
@@ -323,6 +378,7 @@ first one added keeps its labels. A name is not an identity; the fingerprint is.
   and trust decisions stay outside the runtime, as they do for [signed evidence](SIGNED-EVIDENCE.md).
 - **Not tamper-proof storage.** Anyone with write access to the file can append lines. Re-verification
   rejects unsigned or self-signed approvals, but not a correctly signed approval made with two keys the
-  writer controls. Revocations are not signed.
+  writer controls. Revocations are signed only when written with a key (T-FIE-58); without
+  `RequireSignedRevocations`, an unsigned revocation still counts.
 - **Not a sandbox.** Reusing an approved skill does not make a plan safe to run. It only allows the
   plan to be offered to the normal checked executor (R-SEC1).

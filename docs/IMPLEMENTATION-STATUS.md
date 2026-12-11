@@ -518,3 +518,29 @@ test file that does not exist, or (for T-FIE-39 and T-FIE-42) stops saying unrev
 - Tests: `JobObjectStartRefusalTests` (`tests/Fieri.Tests/JobObjectStartRefusalTests.cs`), with a real shell worker.
 - Run: `FullyQualifiedName~JobObjectStartRefusalTests` Passed: 4, Failed: 0, Skipped: 0, Total: 4.
 - Not done: the real `JobObject.Create` path on Windows; it needs the Windows run recorded under T-FIE-42.
+
+## T-FIE-57: `fieri bench --direct`
+
+- State: implemented and tested. `fieri bench --direct` takes the command lines from the built-in self-check plan (each step's `command` followed by its `argv`), runs the same commands directly as OS processes with the same `--warmup` and `--repeat`, and adds an `overhead` object (`commandCount`, each command's `argv` and `exitCode`, the direct timings, `throughFieriMedianMs`, `overheadMs`, `overheadRatio`). Plan execution, the self-check plan and its format are unchanged. The one real run is recorded in `docs/PERFORMANCE.md`. This entry claims no benchmark state: a trustworthy overhead measurement is a known gap.
+- Code: `src/Fieri.Cli/Bench.cs` (`Bench.ParseOptions`, `Bench.DirectCommands`, `Bench.RunDirectAsync`, `Bench.SelfCheckPlan`), `src/Fieri.Cli/Program.cs` (`BenchAsync`); `README.md`, `docs/AUDIT.md`, `docs/ROADMAP.md`, `docs/PERFORMANCE.md`, `docs/HANDOVER-T-FIE-57.md`.
+- Tests: `BenchDirectTests` (`tests/Fieri.Tests/BenchDirectTests.cs`), plus two new `ReadmeClaimsTests` (the stale key-generation claim is gone; README, AUDIT and ROADMAP state the `bench --direct` gap). `ReadmeClaimsTests` was moved into the `Fieri.Tests` namespace so the `.ReadmeClaimsTests.` filter selects it.
+- Evidence (.NET SDK 10.0.115, Linux x86_64, Ubuntu 24.04.4 LTS; commit a059c16 plus the T-FIE-57 tests and docs), from the repository root:
+  - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
+  - Run: `dotnet test Fieri.slnx -c Release`: Passed: 615, Failed: 0, Skipped: 8, Total: 623. The 8 skipped are the 5 Windows Job Object tests and the 3 T-FIE-32 live bwrap tests (their own probe-based skips).
+  - Run: `dotnet test Fieri.slnx -c Release --filter .BenchDirectTests.`: Passed: 7, Failed: 0, Skipped: 0, Total: 7.
+  - Run: `dotnet test Fieri.slnx -c Release --filter .ReadmeClaimsTests.`: Passed: 6, Failed: 0, Skipped: 0, Total: 6.
+  - Run: `dotnet test Fieri.slnx -c Release --filter "FullyQualifiedName~ImplementationStatusTests"`: Passed: 24, Failed: 0, Skipped: 0, Total: 24.
+- Evidence after merging main at 2166410 (T-FIE-56) into this branch (merge commit 73f592e; same host and SDK):
+  - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
+  - Run: `dotnet test Fieri.slnx -c Release`: Passed: 622, Failed: 0, Skipped: 8, Total: 630 (the same 8 probe-based skips).
+  - Run: `dotnet test Fieri.slnx -c Release --filter .BenchDirectTests.`: Passed: 7, Failed: 0, Skipped: 0, Total: 7.
+  - Run: `dotnet test Fieri.slnx -c Release --filter .ReadmeClaimsTests.`: Passed: 6, Failed: 0, Skipped: 0, Total: 6.
+  - Run: `dotnet test Fieri.slnx -c Release --filter "FullyQualifiedName~ImplementationStatusTests"`: Passed: 24, Failed: 0, Skipped: 0, Total: 24.
+
+| Slice | Part | State |
+|---|---|---|
+| T-FIE-57 | CLI `bench --direct` (`Bench.RunDirectAsync`, `Program.BenchAsync`) | implemented, tested |
+| T-FIE-57 | `BenchDirectTests` (7 tests) | implemented, tested |
+| T-FIE-57 | docs (README, AUDIT, ROADMAP, PERFORMANCE, this section) and `ReadmeClaimsTests` | implemented, tested |
+
+- Not done: a trustworthy overhead figure. The one run is a single cold sample on one machine, smaller than the run-to-run noise of `dotnet restore`, `build` and `test`, and the Fieri side adds `--logger trx` to the test step. No test runs the real self-check commands directly, because `dotnet test` would then run the suite inside itself.

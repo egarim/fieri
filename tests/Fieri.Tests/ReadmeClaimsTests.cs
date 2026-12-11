@@ -1,9 +1,13 @@
 using System.Text.RegularExpressions;
 using Xunit;
 
+namespace Fieri.Tests;
+
 // T-FIE-41: README, AUDIT and ROADMAP describe what exists now: an opt-in, unreviewed bwrap worker
 // sandbox and an opt-in, unreviewed C# skill runner. These tests keep the README's links honest and
 // keep the stale "not provided today" claims from coming back.
+// T-FIE-57: `fieri key new` exists, so the README no longer says key generation is not provided, and
+// README, AUDIT and ROADMAP name the bench --direct overhead measurement as a current known gap.
 public sealed class ReadmeClaimsTests
 {
     static string RepoRoot()
@@ -68,6 +72,34 @@ public sealed class ReadmeClaimsTests
         Assert.Contains(RelativeLinkTargets(readme),
             t => t.Replace('\\', '/').TrimStart('.', '/').Equals("docs/CSHARP-EXECUTION.md", StringComparison.Ordinal));
         Assert.True(File.Exists(Path.Combine(RepoRoot(), "docs", "CSHARP-EXECUTION.md")));
+    }
+
+    [Fact]
+    public void ReadmeHasNoStaleKeyGenerationClaim()
+    {
+        var readme = Read("README.md");
+        Assert.DoesNotContain("Key generation and distribution are not provided", readme, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Key generation is not provided", readme, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("fieri key new", readme, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ReadmeAuditAndRoadmapStateBenchDirectGap()
+    {
+        foreach (var relative in new[] { "README.md", Path.Combine("docs", "AUDIT.md"), Path.Combine("docs", "ROADMAP.md") })
+        {
+            var text = Read(relative);
+            Assert.Contains("bench --direct", text, StringComparison.Ordinal);
+            Assert.True(Regex.IsMatch(text, @"`bench --direct` overhead measurement[^\n]*known gap|known gap[^\n]*`bench --direct` overhead measurement"),
+                $"{relative} does not state the bench --direct overhead measurement as a known gap");
+        }
+        // In the README the gap sits in the "What is still missing" list.
+        var readme = Read("README.md");
+        var missing = readme.IndexOf("What is still missing:", StringComparison.Ordinal);
+        Assert.True(missing >= 0, "README.md has no 'What is still missing:' list");
+        var gap = readme.IndexOf("`bench --direct` overhead measurement", missing, StringComparison.Ordinal);
+        var nextHeading = readme.IndexOf("\n## ", missing, StringComparison.Ordinal);
+        Assert.True(gap > missing && (nextHeading < 0 || gap < nextHeading), "README.md does not list the bench --direct gap under 'What is still missing:'");
     }
 
     [Fact]

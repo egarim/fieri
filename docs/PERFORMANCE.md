@@ -169,3 +169,30 @@ The `initialize` handshake is done once per case and is not timed. Each response
 What this shows, for this run only: ten one-step calls sent about 2× the request bytes and 3.3× the response bytes of one ten-step call (each call carries its own JSON-RPC envelope and its own evidence manifest), and took about 5.6× the median time in process.
 
 What it does not show: cross-process cost (no `fieri-mcp` process is started; stdio and pipe buffers of a real client are not measured), any network transport, and model latency (in a real agent each round trip is also one model turn, which this bench does not include). Five samples are few; use a larger `--repeat` and read p95 and the raw samples.
+
+## Self-check through Fieri vs the same commands run directly: `bench --direct` (T-FIE-57)
+
+```sh
+dotnet src/Fieri.Cli/bin/Release/net10.0/Fieri.Cli.dll bench --direct --warmup 0 --repeat 1
+```
+
+`--direct` runs the usual three cases (and the extended ones with `--extended`), then takes the command lines from the built-in self-check plan, each step's `command` followed by its `argv` (`dotnet restore Fieri.slnx`, `dotnet build Fieri.slnx -c Release`, `dotnet test Fieri.slnx -c Release`), and runs them directly as OS processes in the repository root, one after the other, with the same `--warmup` and `--repeat`. There is no preflight, executor, TRX logger or evidence, and no shell. Their output is read and dropped, and they get the same `MSBUILDDISABLENODEREUSE`, `DOTNET_CLI_TELEMETRY_OPTOUT` and `DOTNET_NOLOGO` settings the Fieri process runner sets. A command that exits nonzero stops the bench with exit code 1, as a failing case does. Progress for this part is the stderr line `fieri bench: self-check-direct: …`.
+
+The JSON gets one more top-level key, `overhead`: `commandCount`, `commands` (`step`, `argv`, `exitCode` of the last timed run), `warmup`, `repeat`, `directMedianMs`, `directP95Ms`, `directSamplesMs`, `throughFieriMedianMs` (the `self-check` case's median), `overheadMs` (that median minus `directMedianMs`) and `overheadRatio` (that median divided by `directMedianMs`).
+
+### One real run
+
+The command above, run on 11 December 2026 at commit `a059c16494d7cb3da70f767a9187bdb1eb80fa2a` (the T-FIE-57 code, nothing uncommitted), Release build, from the repository root, exit 0. Environment: `sdk` `10.0.115`, `os` `Ubuntu 24.04.4 LTS`, `arch` `X64`, `machine` `f0f1b6296ffa` (a container). Values are copied from the printed JSON:
+
+| Field | Value |
+|---|---|
+| `commandCount` | 3 |
+| `commands` | `dotnet restore Fieri.slnx` exit 0, `dotnet build Fieri.slnx -c Release` exit 0, `dotnet test Fieri.slnx -c Release` exit 0 |
+| `throughFieriMedianMs` (`self-check` case) | 38174.055 |
+| `directMedianMs` | 36934.634 |
+| `overheadMs` | 1239.421 |
+| `overheadRatio` | 1.034 |
+
+The default cases in the same run: `echo-10` 35.47 ms, `self-check` 38174.055 ms, `direct-echo-10` 10.187 ms (one cold sample each).
+
+What this shows, for this run only: the self-check plan through Fieri took about 1.2 s (3.4 %) longer than the same three commands started directly. What it does not show: the executor's own cost. This is one cold sample of each side. The through-Fieri side ran first, so it met any cold caches. Its `dotnet test` also writes a TRX file (`--logger trx`), which the direct side does not. The run-to-run spread of `dotnet restore`, `build` and `test` (see the 43.5 s and 48.1 s self-check medians of the same code above) is larger than this difference. A trustworthy overhead figure is still a known gap: it needs warm, repeated samples, `--repeat` above 1, on more than one machine.

@@ -409,3 +409,21 @@ State: tested. Code in `src/Fieri.Core/KeyGeneration.cs` (`KeyGeneration.CreateN
   - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
   - `dotnet test Fieri.slnx -c Release`: Passed 505, Failed 0, Skipped 8, Total 513. The 8 skipped are the 5 Windows Job Object tests and the 3 T-FIE-32 live bwrap tests (their own probe-based skips); none of the T-FIE-48 tests is skipped.
 - Not run: the mode check on Windows (no permission bits there; the assertion is skipped on Windows only), and no host other than this one.
+
+## Strict plan intake: `PlanCodec.ParseStrict` (T-FIE-52)
+
+State: tested. Code in `src/Fieri.Core/Plans.cs` (`PlanCodec.ParseStrict`, `PlanCodec.MaxPlanBytes` = 1048576), used by `fieri run` (`src/Fieri.Cli/Program.cs`) and by MCP `run_plan` and `validate_plan` (`src/Fieri.Mcp/McpServer.cs`). `PlanCodec.Parse` is unchanged and still lenient. Tests in `tests/Fieri.Tests/PlanIntakeTests.cs`; format and intake rules in `docs/PLAN-FORMAT.md`.
+
+- `ExamplesPassStrict`: `examples/echo.json` passes strict intake and gives the same plan (same fingerprint, id, capability and arguments) as `Parse`. Passed.
+- `DuplicateCapabilityAnyCaseRefused`: `capability`/`Capability`, `capability`/`capability` and `CAPABILITY`/`capability` in one step are refused. Passed (3 cases).
+- `UnknownStepFieldRefused`: a step with a `command` field is refused; a step with every defined field, in mixed case, is accepted. Passed.
+- `CliRunRefusesDuplicateNothingRuns`: `fieri run` on a `Fieri.Process.Run` plan with a duplicate capability exits 1, the process runner is never called, nothing is printed to stdout and no evidence file is written; the same plan without the duplicate reaches the runner. Passed.
+- `McpRunPlanRefusesDuplicate`: `run_plan` (echo policy) returns an error result with no steps; the plan without the duplicate completes with one step. Passed.
+- `ParseStillLenient`: `Parse` accepts the duplicate, unknown-field and oversize plans that `ParseStrict` refuses. Passed.
+- `OversizePlanRefused`: a plan over `MaxPlanBytes` is refused, the limit counts UTF-8 bytes (a plan under the limit in characters but over it in bytes is refused), and a plan of exactly `MaxPlanBytes` is accepted. Passed.
+- `McpValidatePlanRefusesStrict`: `validate_plan` returns `"valid": false` for the duplicate, unknown-field and oversize plans and `true` for `examples/echo.json`. Passed.
+- Evidence (.NET SDK 10.0.115, Linux x86_64; commit f265c1d plus this change), from the repository root:
+  - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
+  - `dotnet test Fieri.slnx -c Release`: Passed 558, Failed 0, Skipped 8, Total 566. The 8 skipped are the 5 Windows Job Object tests and the 3 T-FIE-32 live bwrap tests (their own probe-based skips); none of the T-FIE-52 tests is skipped.
+  - `dotnet test Fieri.slnx -c Release --filter .PlanIntakeTests.`: Passed 10, Failed 0.
+- Not checked: duplicate or unknown fields inside step `arguments` (each capability validates its own arguments), and no host other than this one.

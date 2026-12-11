@@ -8,10 +8,15 @@ namespace Fieri.Cli;
 // "fieri key entry <file> --key-id <id> --owner <name> [--role <role>]" prints the trusted-keys entry for
 // an existing key file and writes nothing. Neither command prints, copies or logs the private seed, and
 // neither adds a key to any trusted-keys file: listing a key stays the user's decision (R-NOREG1).
+// T-FIE-56: "fieri key sign-reviewers <keys.json> --key <root.key> --root <dir> --expires <time>" signs a
+// reviewers file into a fieri-reviewers/1 envelope (<dir>/reviewers.signed.json) with the root key, and pins
+// that key as <dir>/root.pub when the root has none. A root that already pins another key is refused, so a
+// root is never silently re-pinned. It signs only when the user runs it with their own key.
 public static class KeyCommand
 {
     internal const string Usage =
-        "Usage: fieri key new <file> | fieri key entry <file> --key-id <id> --owner <name> [--role runner|reviewer]";
+        "Usage: fieri key new <file> | fieri key entry <file> --key-id <id> --owner <name> [--role runner|reviewer] | " +
+        "fieri key sign-reviewers <keys.json> --key <root.key> --root <dir> --expires <time>";
 
     static readonly JsonSerializerOptions OneLine = new()
     {
@@ -25,6 +30,7 @@ public static class KeyCommand
         token.ThrowIfCancellationRequested();
         if (args.Length >= 3 && args[1] == "new") return await NewAsync(args, stdout, stderr, workingDirectory);
         if (args.Length >= 3 && args[1] == "entry") return await EntryAsync(args, stdout, stderr, workingDirectory);
+        if (args.Length >= 3 && args[1] == "sign-reviewers") return await SignReviewersAsync(args, stdout, stderr, workingDirectory);
         await stderr.WriteLineAsync(Usage);
         return 2;
     }
@@ -128,5 +134,88 @@ public static class KeyCommand
         }
         await stdout.WriteLineAsync(line);
         return 0;
+    }
+
+    static async Task<int> SignReviewersAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory)
+    {
+        string? file = null, keyArg = null, rootArg = null, expiresArg = null;
+        for (var i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--key" when i + 1 < args.Length && keyArg is null: keyArg = args[++i]; break;
+                case "--root" when i + 1 < args.Length && rootArg is null: rootArg = args[++i]; break;
+                case "--expires" when i + 1 < args.Length && expiresArg is null: expiresArg = args[++i]; break;
+                default:
+                    if (file is null && !args[i].StartsWith("--", StringComparison.Ordinal)) { file = args[i]; break; }
+                    await stderr.WriteLineAsync(Usage);
+                    return 2;
+            }
+        }
+        if (file is null || keyArg is null || rootArg is null || expiresArg is null)
+        {
+            await stderr.WriteLineAsync(Usage);
+            return 2;
+        }
+        var now = DateTimeOffset.UtcNow;
+        if (!DateTimeOffset.TryParse(expiresArg, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeUniversal, out var expires) || expires <= now)
+        {
+            await stderr.WriteLineAsync($"fieri: sign-reviewers refused: --expires '{expiresArg}' is not a time in the future.");
+            return 2;
+        }
+
+        // The reviewers file is checked with the same parser that reads trusted keys, before any key is loaded.
+        var reviewersPath = Path.Combine(workingDirectory, file);
+        JsonArray reviewers;
+        try
+        {
+            TrustedKeys.Load(reviewersPath);
+            var root = JsonNode.Parse(File.ReadAllText(reviewersPath));
+            reviewers = (root is JsonObject obj ? obj["keys"] : root)!.AsArray();
+        }
+        catch (TrustedKeysException ex)
+        {
+            await stderr.WriteLineAsync($"fieri: sign-reviewers refused: {ex.Message}");
+            return 1;
+        }
+
+        var rootDirectory = Path.GetFullPath(Path.Combine(workingDirectory, rootArg));
+        var pinPath = Path.Combine(rootDirectory, ReviewerRegistry.RootKeyFileName);
+        var envelopePath = Path.Combine(rootDirectory, ReviewerRegistry.EnvelopeFileName);
+        try
+        {
+            using var key = SigningKey.Load(Path.Combine(workingDirectory, keyArg));
+            var envelope = ReviewerRegistry.Sign(reviewers, key, now, expires);
+            if (File.Exists(pinPath))
+            {
+                if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(ReviewerRegistry.ReadRootKey(pinPath), key.PublicKey))
+                {
+                    await stderr.WriteLineAsync($"fieri: sign-reviewers refused: the reviewers root '{rootDirectory}' pins a different root key; it is never re-pinned.");
+                    return 1;
+                }
+            }
+            Directory.CreateDirectory(rootDirectory);
+            if (!File.Exists(pinPath)) File.WriteAllText(pinPath, key.PublicKeyBase64 + "\n");
+            var temp = envelopePath + ".tmp";
+            File.WriteAllText(temp, envelope.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n");
+            File.Move(temp, envelopePath, overwrite: true);
+            await stdout.WriteLineAsync(new JsonObject
+            {
+                ["format"] = ReviewerRegistry.Format,
+                ["root"] = envelope["root"]!.GetValue<string>(),
+                ["reviewersRoot"] = rootDirectory,
+                ["envelope"] = envelopePath,
+                ["issuedAt"] = envelope["issuedAt"]!.GetValue<string>(),
+                ["expires"] = envelope["expires"]!.GetValue<string>(),
+                ["reviewers"] = reviewers.Count,
+            }.ToJsonString(OneLine));
+            return 0;
+        }
+        catch (Exception ex) when (ex is SigningKeyException or ReviewerRegistryException or IOException or UnauthorizedAccessException)
+        {
+            await stderr.WriteLineAsync($"fieri: sign-reviewers refused: {ex.Message}");
+            return 1;
+        }
     }
 }

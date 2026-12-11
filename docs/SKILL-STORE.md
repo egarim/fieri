@@ -17,10 +17,11 @@ existing signing primitives (`EvidenceSigning`, `Ed25519`, `CanonicalJson`); the
 
 ```sh
 fieri skill add <plan.json> [--store store.jsonl]
-fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--reviewers keys.json] [--store store.jsonl]
+fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--reviewers keys.json | --reviewers-root dir] [--store store.jsonl]
 fieri skill revoke <fingerprint> [--reason <text>] [--store store.jsonl]
-fieri skill list [--reviewers keys.json] [--store store.jsonl]
+fieri skill list [--reviewers keys.json | --reviewers-root dir] [--store store.jsonl]
 fieri skill reviewers <keys.json>
+fieri skill reviewers --reviewers-root <dir>
 fieri skill head [--expect <hash>] [--store store.jsonl]
 ```
 
@@ -29,6 +30,8 @@ fieri skill head [--expect <hash>] [--store store.jsonl]
 
 `--reviewers` and `skill reviewers` are the trust anchor from the command line (T-FIE-38); see
 [the trust anchor on the command line](#the-trust-anchor-on-the-command-line-t-fie-38) below.
+`--reviewers-root` takes the same anchor from a signed reviewers file (T-FIE-56); see
+[the signed reviewers root](#the-signed-reviewers-root---reviewers-root-t-fie-56) below.
 
 Without `--store`, the store is `$FIERI_SKILL_STORE` if that variable is set. Otherwise it is
 `fieri/skills.jsonl` in the user's local application data directory (`~/.local/share` on Linux).
@@ -180,6 +183,40 @@ not exist is not created.
 
 `SkillStore.AnchorRefusal(entry)` is the library form of the list check: null when no anchor is set or
 the entry is not approved, otherwise the same reason `Matches` and the replay check would refuse with.
+
+## The signed reviewers root: `--reviewers-root` (T-FIE-56)
+
+`--reviewers-root <dir>` on `skill approve`, `skill list` and `skill reviewers` gives the same anchor as
+`--reviewers`, but read from a **signed** reviewers file. The directory holds:
+
+- `root.pub`: the pinned root public key (one line, base64 Ed25519). It is placed once, by the first
+  `fieri key sign-reviewers` for that directory or by hand, and Fieri never re-pins it.
+- `reviewers.signed.json`: a `fieri-reviewers/1` envelope signed by that root key. Its format, and how
+  `fieri key sign-reviewers` writes it, are in [SIGNED-EVIDENCE.md](SIGNED-EVIDENCE.md) (section
+  "Signed reviewers file").
+
+`ReviewerRegistry.FromRoot(dir)` verifies the envelope and returns its reviewers as a `TrustedKeys`
+list. It refuses (`ReviewerRegistryException`) when either file is missing or malformed, when the
+envelope is **tampered** (its signature does not verify with the pinned key over the canonical JSON of
+every other member), when it is for the **wrong root** (its `root` claim, or its signing key, is not the
+key `root.pub` pins), or when it has **expired** (or is not yet valid). It only reads: it writes,
+repairs and re-pins nothing.
+
+**Refusal before write.** The CLI verifies the root before it opens the store or reads any other
+input. A refused root makes the command print `fieri: skill <verb>: reviewers root refused: <reason>` on
+stderr (the reason names `tampered`, `wrong root` or `expired`) and exit 1, with nothing on stdout. No
+approval is recorded, a store that did not exist is not created, and no file under the reviewers root
+or the working folder is written. When the root verifies:
+
+- `skill approve ... --reviewers-root dir` applies every anchor rule of `--reviewers` with the signed
+  reviewers.
+- `skill list --reviewers-root dir` adds `anchorRefusal` and the anchored `reusable` exactly as with
+  `--reviewers`; the listing names the root as `reviewersRoot` (its full path) instead of `reviewers`.
+- `skill reviewers --reviewers-root dir` prints `{"reviewersRoot", "root", "expires", "keys": [...]}`,
+  the keys as for `skill reviewers <keys.json>`. It never opens a store.
+
+`--reviewers` and `--reviewers-root` together are a usage error (exit 2). Without `--reviewers-root`
+every command behaves as before.
 
 ## The hash chain and head pinning (T-FIE-51)
 

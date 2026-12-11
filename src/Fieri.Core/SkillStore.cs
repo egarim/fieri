@@ -14,6 +14,11 @@ namespace Fieri.Core;
 // T-FIE-37: an optional trust anchor (SkillStore.Reviewers). When it is set, the run key must be listed
 // there, the approving key must be listed with the Reviewer role and belong to a different owner, and
 // matching and replay check the approval against the anchor again. Without an anchor nothing changes.
+// T-FIE-51: a hash chain, opt-in with HashChain. Every chained record carries "prev", the SHA-256 of the record
+// line before it (64 zeros for the first), and every read checks the chain from its first record, so a record
+// removed, edited or moved anywhere but at the end makes the store refuse to load. A store without "prev"
+// records reads as before. Head() is the hash of the last record; pinning it (fieri skill head
+// --expect) also catches a change to the last record or a truncated tail.
 
 /// <summary>Status of a skill store entry.</summary>
 public enum SkillStatus { Pending, Approved, Revoked }
@@ -77,6 +82,14 @@ public abstract class SkillStore
     /// </summary>
     public TrustedKeys? Reviewers { get; set; }
 
+    /// <summary>
+    /// T-FIE-51: the trusted start of the hash chain. False (the default) writes records exactly as before, so a
+    /// store without it reads and writes as it did. When true, every appended record carries <c>prev</c>, the hash
+    /// of the record before it (<see cref="GenesisHash"/> for the first). Once any record carries <c>prev</c>, the
+    /// store is chained: later appends link too, whatever this is set to, and every read checks the chain.
+    /// </summary>
+    public bool HashChain { get; set; }
+
     string? replayRefusal;
 
     /// <summary>
@@ -97,6 +110,31 @@ public abstract class SkillStore
     /// lines it returns, in order; an empty result writes nothing. Existing lines are never rewritten.
     /// </summary>
     protected abstract void AppendRecords(Func<List<string>, IReadOnlyList<string>> decide);
+
+    /// <summary>T-FIE-51: the <c>prev</c> of the first record, and the head of a store with no records.</summary>
+    public const string GenesisHash = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// <summary>
+    /// T-FIE-51: the chain head, the SHA-256 (lower-case hex) of the last record line exactly as stored, or
+    /// <see cref="GenesisHash"/> for a store with no records. Throws <see cref="SkillStoreException"/> when the
+    /// store or its chain is invalid.
+    /// </summary>
+    public string Head() => Load(ReadRecords()).Head;
+
+    /// <summary>
+    /// T-FIE-51: true when <paramref name="head"/> is the hash of a record in this store's valid chain (or
+    /// <see cref="GenesisHash"/>), that is, the store is that pinned state or has only grown from it by
+    /// appending. False for any other hash. Throws <see cref="SkillStoreException"/> when the chain is invalid.
+    /// </summary>
+    public bool ContainsHead(string head)
+    {
+        var value = (head ?? "").Trim().ToLowerInvariant();
+        return value == GenesisHash || Load(ReadRecords()).Hashes.Contains(value, StringComparer.Ordinal);
+    }
+
+    /// <summary>T-FIE-51: the chain hash of one record line: SHA-256 of its UTF-8 bytes, lower-case hex.</summary>
+    public static string RecordHash(string line) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(line ?? throw new ArgumentNullException(nameof(line)))));
 
     /// <summary>The fingerprint of a plan: its canonical plan hash in lower-case hex.</summary>
     public static string FingerprintOf(Plan plan) => PlanFingerprint.Compute(plan).ToLowerInvariant();
@@ -217,11 +255,11 @@ public abstract class SkillStore
     /// The live entries (pending and approved) in the order their candidates were added. A revoked entry is
     /// not listed; <see cref="Find"/> still reports it as Revoked. A store with no records is empty.
     /// </summary>
-    public IReadOnlyList<SkillEntry> List() => [.. Load(ReadRecords()).Values.Where(e => !e.Revoked)];
+    public IReadOnlyList<SkillEntry> List() => [.. Load(ReadRecords()).Entries.Values.Where(e => !e.Revoked)];
 
     /// <summary>The entry for <paramref name="fingerprint"/> in any status (including revoked), or null.</summary>
     public SkillEntry? Find(string fingerprint) =>
-        Load(ReadRecords()).TryGetValue((fingerprint ?? "").Trim().ToLowerInvariant(), out var entry) ? entry : null;
+        Load(ReadRecords()).Entries.TryGetValue((fingerprint ?? "").Trim().ToLowerInvariant(), out var entry) ? entry : null;
 
     /// <summary>
     /// True when a new run of <paramref name="plan"/> is an approved skill: the plan's fingerprint equals
@@ -523,32 +561,83 @@ public abstract class SkillStore
     // Folds and validates the existing records, lets the caller check the new records (false: write
     // nothing), then appends them. The new lines must load exactly as a reader will load them later, or
     // nothing is written. skipFirst, asked after a passing check, drops the first record from the write.
+    // T-FIE-51: when HashChain is on or the store is already chained, each new record gets "prev", the hash
+    // of the line before it, under the same exclusive access that read the existing lines, so concurrent
+    // appends form one chain. Otherwise the records are written exactly as before.
     void Append(IReadOnlyList<JsonObject> records, Func<IReadOnlyDictionary<string, SkillEntry>, bool> check, Func<bool>? skipFirst = null)
     {
+        var chain = HashChain;
         AppendRecords(existing =>
         {
-            var entries = Load(existing);
-            if (!check(entries)) return [];
-            var lines = records.Skip(skipFirst?.Invoke() == true ? 1 : 0).Select(r => r.ToJsonString(LineJson)).ToList();
-            Load(lines, entries);
+            var loaded = Load(existing);
+            if (!check(loaded.Entries)) return [];
+            var link = chain || loaded.Chained;
+            var head = loaded.Head;
+            var lines = new List<string>();
+            foreach (var record in records.Skip(skipFirst?.Invoke() == true ? 1 : 0))
+            {
+                if (link) record["prev"] = head;
+                var line = record.ToJsonString(LineJson);
+                lines.Add(line);
+                head = RecordHash(line);
+            }
+            Load(lines, loaded);
             return lines;
         });
     }
 
-    static Dictionary<string, SkillEntry> Load(List<string> lines, IReadOnlyDictionary<string, SkillEntry>? start = null)
+    // The folded entries, the hash of every record line (oldest first), and whether the chain has started.
+    sealed record Loaded(Dictionary<string, SkillEntry> Entries, List<string> Hashes, bool Chained)
+    {
+        public string Head => Hashes.Count == 0 ? GenesisHash : Hashes[^1];
+    }
+
+    // Folds the lines (continuing from start when given) and checks the hash chain: the first record with a
+    // "prev" starts it, and from there every record's "prev" must be the hash of the record before it (the
+    // genesis hash for the first record). Records before the chain starts are read as before T-FIE-51.
+    // Blank lines are skipped and are not part of the chain.
+    static Loaded Load(List<string> lines, Loaded? start = null)
     {
         // Insertion order of a Dictionary without removals is preserved, so List() keeps add order.
-        var entries = start is null ? new Dictionary<string, SkillEntry>(StringComparer.Ordinal) : new Dictionary<string, SkillEntry>(start, StringComparer.Ordinal);
+        var entries = start is null ? new Dictionary<string, SkillEntry>(StringComparer.Ordinal) : new Dictionary<string, SkillEntry>(start.Entries, StringComparer.Ordinal);
+        var hashes = start is null ? new List<string>() : new List<string>(start.Hashes);
+        var chained = start?.Chained ?? false;
         for (var i = 0; i < lines.Count; i++)
         {
             if (string.IsNullOrWhiteSpace(lines[i])) continue;
+            var expected = hashes.Count == 0 ? GenesisHash : hashes[^1];
+            chained |= CheckLink(lines[i], expected, chained, i + 1);
+            hashes.Add(RecordHash(lines[i]));
             try { Apply(entries, lines[i]); }
             catch (Exception ex) when (ex is SkillStoreException or JsonException or InvalidOperationException or FormatException or ArgumentException)
             {
                 throw new SkillStoreException($"the skill store is invalid at line {i + 1}: {ex.Message}");
             }
         }
-        return entries;
+        return new Loaded(entries, hashes, chained);
+    }
+
+    // T-FIE-51: once the chain has started, the record must have a "prev" equal to the hash of the record before
+    // it. Returns whether the record carries a "prev" (and so is part of the chain).
+    static bool CheckLink(string line, string expected, bool chained, int number)
+    {
+        JsonObject? record;
+        try { record = JsonNode.Parse(line) as JsonObject; }
+        catch (JsonException ex)
+        {
+            throw new SkillStoreException($"the skill store is invalid at line {number}: {ex.Message}");
+        }
+        if (record is null || !record.ContainsKey("prev"))
+        {
+            if (chained)
+                throw new SkillStoreException($"the skill store hash chain is invalid at line {number}: the record has no 'prev' hash.");
+            return false;
+        }
+        var prev = StringField(record, "prev");
+        if (!string.Equals(prev, expected, StringComparison.Ordinal))
+            throw new SkillStoreException(
+                $"the skill store hash chain is invalid at line {number}: its 'prev' is {prev ?? "not a string"} but the record before it hashes to {expected}; a record was removed, edited or reordered.");
+        return true;
     }
 
     static void Apply(Dictionary<string, SkillEntry> entries, string line)
@@ -641,8 +730,28 @@ public sealed class FileSkillStore : SkillStore
     {
         RefuseLink();
         if (!File.Exists(Path)) return [];
-        using var stream = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        return ReadLines(stream);
+        FileStream stream;
+        try { stream = Open(FileMode.Open, FileAccess.Read, FileShare.Read); }
+        catch (FileNotFoundException) { return []; }
+        using (stream) return ReadLines(stream);
+    }
+
+    // T-FIE-51: a writer holds the file exclusively (FileShare.None) and a reader shares it only with other
+    // readers, so a reader never sees half an append and two appends never read the same head. While another
+    // instance or process holds the file, the open is retried for up to LockWait.
+    static readonly TimeSpan LockWait = TimeSpan.FromSeconds(30);
+
+    FileStream Open(FileMode mode, FileAccess access, FileShare share)
+    {
+        var deadline = DateTime.UtcNow + LockWait;
+        for (var attempt = 0; ; attempt++)
+        {
+            try { return new FileStream(Path, mode, access, share); }
+            catch (IOException ex) when (ex is not FileNotFoundException and not DirectoryNotFoundException && DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(Math.Min(50, 1 + attempt));
+            }
+        }
     }
 
     static List<string> ReadLines(Stream stream)
@@ -660,7 +769,7 @@ public sealed class FileSkillStore : SkillStore
         RefuseLink();
         var directory = System.IO.Path.GetDirectoryName(Path);
         if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-        using var stream = new FileStream(Path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+        using var stream = Open(FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         var added = decide(ReadLines(stream));
         if (added.Count == 0) return;
         if (stream.Length > 0)

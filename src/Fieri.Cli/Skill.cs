@@ -10,6 +10,8 @@ namespace Fieri.Cli;
 // command line, and "fieri skill reviewers <keys.json>" checks and prints such a file. A reviewers file that is
 // missing, unreadable or malformed refuses the command before the store is touched. Without --reviewers the
 // commands behave and print exactly as before.
+// T-FIE-51: "fieri skill head [--expect <hash>]" prints the store's hash-chain head; with --expect it exits 1
+// unless the head is exactly that hash, so a pinned head catches any removed, edited or reordered record.
 public static class SkillCommand
 {
     internal const string Usage =
@@ -17,6 +19,7 @@ public static class SkillCommand
         "fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--reviewers keys.json] [--store store.jsonl] | " +
         "fieri skill revoke <fingerprint> [--reason text] [--store store.jsonl] | " +
         "fieri skill list [--reviewers keys.json] [--store store.jsonl] | " +
+        "fieri skill head [--expect hash] [--store store.jsonl] | " +
         "fieri skill reviewers <keys.json>";
 
     static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
@@ -39,12 +42,13 @@ public static class SkillCommand
             "approve" => ["--evidence", "--review", "--reviewers", "--store"],
             "revoke" => ["--reason", "--store"],
             "list" => ["--reviewers", "--store"],
+            "head" => ["--expect", "--store"],
             "reviewers" => [],
             _ => null,
         };
         if (allowed is null || !TryParse(args[2..], allowed, out var positional, out var options)) return await UsageAsync(stderr);
         if (verb == "approve" && (!options.ContainsKey("--evidence") || !options.ContainsKey("--review"))) return await UsageAsync(stderr);
-        if (positional.Count != (verb == "list" ? 0 : 1)) return await UsageAsync(stderr);
+        if (positional.Count != (verb is "list" or "head" ? 0 : 1)) return await UsageAsync(stderr);
         if (store is not null && options.ContainsKey("--store")) return await UsageAsync(stderr);
 
         if (verb == "reviewers") return await ReviewersAsync(Path.Combine(workingDirectory, positional[0]), stdout, stderr);
@@ -68,9 +72,10 @@ public static class SkillCommand
         var callerStore = store;
         try
         {
+            // T-FIE-51: a store file the CLI opens is hash-chained; a store passed in keeps its own setting.
             store ??= new FileSkillStore(options.TryGetValue("--store", out var storePath)
                 ? Path.Combine(workingDirectory, storePath)
-                : FileSkillStore.DefaultPath());
+                : FileSkillStore.DefaultPath()) { HashChain = true };
             if (anchor is not null) store.Reviewers = anchor;
             switch (verb)
             {
@@ -95,6 +100,20 @@ public static class SkillCommand
                         return await WriteAsync(stdout, refused, 1);
                     }
                     return await WriteAsync(stdout, EntryJson(result.Entry!), 0);
+                }
+                case "head":
+                {
+                    var head = store.Head();
+                    var json = new JsonObject { ["store"] = store.Location, ["head"] = head };
+                    if (!options.TryGetValue("--expect", out var expectedText)) return await WriteAsync(stdout, json, 0);
+                    var expected = expectedText.Trim().ToLowerInvariant();
+                    var matches = string.Equals(head, expected, StringComparison.Ordinal);
+                    json["expected"] = expected;
+                    json["matches"] = matches;
+                    // True when the pinned head is an earlier record of this chain: the store has only grown since.
+                    json["containsExpected"] = store.ContainsHead(expected);
+                    if (!matches) await stderr.WriteLineAsync($"fieri: skill head: the store head is {head}, expected {expected}.");
+                    return await WriteAsync(stdout, json, matches ? 0 : 1);
                 }
                 case "revoke":
                 {

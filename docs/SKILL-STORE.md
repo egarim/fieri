@@ -21,7 +21,11 @@ fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <re
 fieri skill revoke <fingerprint> [--reason <text>] [--store store.jsonl]
 fieri skill list [--reviewers keys.json] [--store store.jsonl]
 fieri skill reviewers <keys.json>
+fieri skill head [--expect <hash>] [--store store.jsonl]
 ```
+
+`skill head` prints the store's hash-chain head (T-FIE-51); see
+[the hash chain](#the-hash-chain-and-head-pinning-t-fie-51) below.
 
 `--reviewers` and `skill reviewers` are the trust anchor from the command line (T-FIE-38); see
 [the trust anchor on the command line](#the-trust-anchor-on-the-command-line-t-fie-38) below.
@@ -176,6 +180,61 @@ not exist is not created.
 
 `SkillStore.AnchorRefusal(entry)` is the library form of the list check: null when no anchor is set or
 the entry is not approved, otherwise the same reason `Matches` and the replay check would refuse with.
+
+## The hash chain and head pinning (T-FIE-51)
+
+The fold of the records decides each entry's status, so a record that silently disappears changes the
+store's meaning: deleting a `revoked` line would bring a withdrawn skill back as approved. To make that
+visible, the records form a **hash chain**.
+
+**Opt-in, and old stores unchanged.** The chain has a trusted start only when it is asked for:
+`SkillStore.HashChain` (false by default) turns it on, and every store the CLI opens (`fieri skill ...`) has it
+on. A store with `HashChain` off writes its records exactly as before, and a store whose records carry no
+`prev` reads exactly as before, with nothing to verify. Once any record carries `prev`, the store is chained:
+every later append links too, whatever `HashChain` is set to, and every read checks the chain. Turning the
+chain on for a store that already has older records starts it at the last of them: the first chained
+record's `prev` is the hash of that line.
+
+**Format.** Every chained record has a `prev` member: the SHA-256, in lower-case hex, of the UTF-8 bytes of the
+record line before it, exactly as stored (without the newline). The first record's `prev` is
+`SkillStore.GenesisHash`, 64 zeros. Blank lines are skipped and are not part of the chain. `prev` is set by
+the store when it appends, under the same exclusive access that read the existing lines, so it always
+names the head the new record was written after. `SkillStore.RecordHash(line)` computes the hash.
+
+**Invalid-chain detection.** Every read (`List`, `Find`, `Matches`, the replay check, `Head`, every append)
+walks the records and, from the first record that carries `prev`, checks each record's `prev` against the
+hash of the record before it. A record that is removed, edited or moved anywhere but at the very end breaks the link of the record
+after it, and the read fails with `the skill store hash chain is invalid at line N: ...`, so the
+remaining records are not accepted. After the chain has started, a record without `prev` is refused the same way.
+Records written before the chain started (a store from before T-FIE-51) are not checked; removing the record
+right before the chain start still shows, because the first chained record names it. The CLI exits 1
+with that message, and every match or replay check returns `false`.
+
+**Head pinning.** The chain cannot show a change to the **last** record, or the loss of records at the end,
+because nothing comes after them. The head covers that case. `SkillStore.Head()` is the hash of the last record line
+(the genesis hash for an empty store), for an unchained store too. `SkillStore.ContainsHead(hash)` is true when the hash is the head
+or the hash of any earlier record in the valid chain (or the genesis hash), that is, when the store is at
+that pinned state or has only grown from it by appending. It is false for any other hash. Both throw
+`SkillStoreException` when the chain is invalid.
+
+```sh
+fieri skill head --store skills.jsonl                    # {"store": ..., "head": "<64 hex>"}, exit 0
+fieri skill head --expect <hash> --store skills.jsonl    # exit 0 only when the head is exactly <hash>
+```
+
+With `--expect`, the output adds `expected`, `matches` and `containsExpected` (`ContainsHead` of the
+expected hash). When the head differs, the command prints `the store head is <head>, expected <hash>.`
+on stderr and exits 1, even when the store only grew since the pin (`containsExpected: true`): the pin
+is exact. A store with an invalid chain exits 1 with the chain error. Keep the pinned head somewhere the
+store's writer cannot change, or it proves nothing.
+
+**Concurrency.** `FileSkillStore` opens the file exclusively to append (`FileShare.None`) and shared-read
+to read. On Linux, .NET turns these into `flock` locks. An open that finds the file locked by another
+instance or process is retried for up to 30 seconds. Concurrent appends therefore take turns, and they form one
+chain. `MemorySkillStore` appends under its own lock.
+
+The chain is not a signature: someone who can write the file can rewrite every line and recompute every
+`prev`. Only a head pinned outside the store catches that.
 
 ## Read-only MCP tools (T-FIE-47)
 

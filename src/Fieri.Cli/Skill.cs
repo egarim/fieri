@@ -12,15 +12,19 @@ namespace Fieri.Cli;
 // commands behave and print exactly as before.
 // T-FIE-51: "fieri skill head [--expect <hash>]" prints the store's hash-chain head; with --expect it exits 1
 // unless the head is exactly that hash, so a pinned head catches any removed, edited or reordered record.
+// T-FIE-56: "approve", "list" and "reviewers" also take --reviewers-root <dir>, a signed fieri-reviewers/1
+// envelope pinned by the root's root.pub (ReviewerRegistry). It is verified before the store is opened: a
+// tampered, wrong-root or expired registry refuses the command and nothing is written. --reviewers and
+// --reviewers-root are exclusive.
 public static class SkillCommand
 {
     internal const string Usage =
         "Usage: fieri skill add <plan.json> [--store store.jsonl] | " +
-        "fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--reviewers keys.json] [--store store.jsonl] | " +
+        "fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--reviewers keys.json | --reviewers-root dir] [--store store.jsonl] | " +
         "fieri skill revoke <fingerprint> [--reason text] [--store store.jsonl] | " +
-        "fieri skill list [--reviewers keys.json] [--store store.jsonl] | " +
+        "fieri skill list [--reviewers keys.json | --reviewers-root dir] [--store store.jsonl] | " +
         "fieri skill head [--expect hash] [--store store.jsonl] | " +
-        "fieri skill reviewers <keys.json>";
+        "fieri skill reviewers <keys.json> | fieri skill reviewers --reviewers-root dir";
 
     static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
 
@@ -39,23 +43,45 @@ public static class SkillCommand
         string[]? allowed = verb switch
         {
             "add" => ["--store"],
-            "approve" => ["--evidence", "--review", "--reviewers", "--store"],
+            "approve" => ["--evidence", "--review", "--reviewers", "--reviewers-root", "--store"],
             "revoke" => ["--reason", "--store"],
-            "list" => ["--reviewers", "--store"],
+            "list" => ["--reviewers", "--reviewers-root", "--store"],
             "head" => ["--expect", "--store"],
-            "reviewers" => [],
+            "reviewers" => ["--reviewers-root"],
             _ => null,
         };
         if (allowed is null || !TryParse(args[2..], allowed, out var positional, out var options)) return await UsageAsync(stderr);
         if (verb == "approve" && (!options.ContainsKey("--evidence") || !options.ContainsKey("--review"))) return await UsageAsync(stderr);
-        if (positional.Count != (verb is "list" or "head" ? 0 : 1)) return await UsageAsync(stderr);
+        var hasRoot = options.TryGetValue("--reviewers-root", out var reviewersRoot);
+        if (hasRoot && options.ContainsKey("--reviewers")) return await UsageAsync(stderr);
+        if (positional.Count != (verb is "list" or "head" || (verb == "reviewers" && hasRoot) ? 0 : 1)) return await UsageAsync(stderr);
         if (store is not null && options.ContainsKey("--store")) return await UsageAsync(stderr);
 
-        if (verb == "reviewers") return await ReviewersAsync(Path.Combine(workingDirectory, positional[0]), stdout, stderr);
+        // T-FIE-56: the signed registry is verified first; FromRoot only reads, so a refusal writes nothing.
+        ReviewerRegistry? registry = null;
+        if (hasRoot)
+        {
+            try { registry = ReviewerRegistry.FromRoot(Path.Combine(workingDirectory, reviewersRoot!)); }
+            catch (ReviewerRegistryException ex)
+            {
+                await stderr.WriteLineAsync($"fieri: skill {verb}: reviewers root refused: {ex.Message}");
+                return 1;
+            }
+        }
+
+        if (verb == "reviewers")
+            return registry is not null
+                ? await PrintReviewersAsync(registry.Reviewers, new JsonObject
+                {
+                    ["reviewersRoot"] = registry.RootDirectory,
+                    ["root"] = registry.Root,
+                    ["expires"] = ReviewerRegistry.Timestamp(registry.Expires),
+                }, stdout)
+                : await ReviewersAsync(Path.Combine(workingDirectory, positional[0]), stdout, stderr);
 
         // T-FIE-38: the anchor is loaded before the store is opened, so a bad reviewers file writes nothing.
-        TrustedKeys? anchor = null;
-        string? anchorPath = null;
+        TrustedKeys? anchor = registry?.Reviewers;
+        string? anchorPath = registry?.RootDirectory;
         if (options.TryGetValue("--reviewers", out var reviewersPath))
         {
             anchorPath = Path.GetFullPath(Path.Combine(workingDirectory, reviewersPath));
@@ -137,7 +163,7 @@ public static class SkillCommand
                         skills.Add(json);
                     }
                     var listing = new JsonObject { ["store"] = store.Location, ["skills"] = skills };
-                    if (anchorPath is not null) listing["reviewers"] = anchorPath;
+                    if (anchorPath is not null) listing[registry is null ? "reviewers" : "reviewersRoot"] = anchorPath;
                     return await WriteAsync(stdout, listing, 0);
                 }
             }
@@ -170,6 +196,11 @@ public static class SkillCommand
             await stderr.WriteLineAsync($"fieri: skill reviewers: reviewers refused: {ex.Message}");
             return 1;
         }
+        return await PrintReviewersAsync(keys, new JsonObject { ["reviewers"] = fullPath }, stdout);
+    }
+
+    static async Task<int> PrintReviewersAsync(TrustedKeys keys, JsonObject output, TextWriter stdout)
+    {
         var listed = new JsonArray();
         foreach (var key in keys.Keys)
         {
@@ -185,7 +216,8 @@ public static class SkillCommand
                 ["reviewer"] = key.HasRole(TrustedKeyRole.Reviewer),
             });
         }
-        return await WriteAsync(stdout, new JsonObject { ["reviewers"] = fullPath, ["keys"] = listed }, 0);
+        output["keys"] = listed;
+        return await WriteAsync(stdout, output, 0);
     }
 
     // "reusable" is true only for an approved, unrevoked entry; reuse still needs the replay check

@@ -4,9 +4,10 @@ using Xunit;
 // T-FIE-55: docs/IMPLEMENTATION-STATUS.md keeps a section for each merged slice listed here. Each section
 // records its state, code, test class and a real filtered run; the test file it names must exist; and the
 // two slices that touch isolation (T-FIE-39, T-FIE-42) stay marked unreviewed under R-SEC1 (R-EVID1).
+// T-FIE-57 adds its own section to the list.
 public sealed class ImplementationStatusTests
 {
-    static readonly string[] Slices = { "37", "38", "39", "41", "42", "46", "47", "49", "50", "53" };
+    static readonly string[] Slices = { "37", "38", "39", "41", "42", "46", "47", "49", "50", "53", "57" };
     static readonly string[] Unreviewed = { "39", "42" };
 
     public static TheoryData<string> SliceIds()

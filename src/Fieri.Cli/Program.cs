@@ -131,7 +131,14 @@ public static class Program
         }
         try
         {
-            var report = await Bench.RunAsync(options.Warmup, options.Repeat, options.Extended, Bench.FindRoot(workingDirectory), processes, stderr, token);
+            var root = Bench.FindRoot(workingDirectory);
+            var report = await Bench.RunAsync(options.Warmup, options.Repeat, options.Extended, root, processes, stderr, token);
+            // T-FIE-57: the same self-check commands, run directly, set against the self-check case's median.
+            if (options.Direct)
+            {
+                var selfCheckMedian = report["cases"]!.AsArray().Single(c => c!["name"]!.GetValue<string>() == "self-check")!["medianMs"]!.GetValue<double>();
+                report["overhead"] = await Bench.RunDirectAsync(Bench.SelfCheckPlan(), selfCheckMedian, options.Warmup, options.Repeat, root, stderr, token);
+            }
             if (baseline is null)
             {
                 await stdout.WriteLineAsync(report.ToJsonString(IndentedJson));

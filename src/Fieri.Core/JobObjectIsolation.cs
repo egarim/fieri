@@ -69,7 +69,7 @@ public struct JobObjectExtendedLimitInformation
 /// a process that fails to commit memory past the limit ends the whole job, so the worker is
 /// terminated rather than left running with a failed allocation.
 /// </summary>
-public sealed class JobObject : IDisposable
+public sealed class JobObject : IWorkerJobHandle
 {
     /// <summary>The exit code given to every process in the job when the memory limit ends it.</summary>
     public const uint MemoryLimitExitCode = 0xF1E2_0042;
@@ -266,20 +266,60 @@ public sealed class JobObject : IDisposable
 }
 
 /// <summary>
+/// T-FIE-53: a job the worker is assigned to. <see cref="JobObject"/> is the real one; tests use fakes.
+/// Disposing it ends every process assigned to it.
+/// </summary>
+public interface IWorkerJobHandle : IDisposable
+{
+    /// <summary>Puts a started process in the job. Throws <see cref="Win32Exception"/> if the OS refuses.</summary>
+    void Assign(Process process);
+}
+
+/// <summary>
+/// T-FIE-53: the injectable seam that creates the worker's job. A Win32 or I/O failure here or in
+/// <see cref="IWorkerJobHandle.Assign"/> becomes a jobobject refusal; any other exception propagates.
+/// </summary>
+public interface IWorkerJob
+{
+    IWorkerJobHandle CreateJob(WorkerProcessLimits limits);
+}
+
+/// <summary>The default <see cref="IWorkerJob"/>: <see cref="JobObject.Create"/>.</summary>
+public sealed class WindowsWorkerJob : IWorkerJob
+{
+    public static WindowsWorkerJob Instance { get; } = new();
+    public IWorkerJobHandle CreateJob(WorkerProcessLimits limits) => JobObject.Create(limits);
+}
+
+/// <summary>
 /// T-FIE-42: starts the worker in a <see cref="JobObject"/> on Windows. Off Windows every start is a
 /// refusal with no process started and no fallback. The host check is injectable so the refusal can
 /// be tested on any platform.
+/// T-FIE-53: job creation is injectable through <see cref="IWorkerJob"/> (default
+/// <see cref="WindowsWorkerJob"/>), so a failed create or assign can be tested on any platform.
 /// </summary>
-public sealed class JobObjectIsolation(bool? isWindowsHost = null)
+public sealed class JobObjectIsolation(bool? isWindowsHost = null, IWorkerJob? workerJob = null)
 {
     public bool IsWindowsHost { get; } = isWindowsHost ?? OperatingSystem.IsWindows();
+    public IWorkerJob WorkerJob { get; } = workerJob ?? WindowsWorkerJob.Instance;
 
     /// <summary>The refusal for a non-Windows host; it names jobobject and Windows.</summary>
     public const string NotWindowsRefusal =
         "WorkerIsolation=jobobject refused: the host is not Windows, and a Job Object exists only on Windows. " +
         "The worker was not started and Fieri does not fall back to an unisolated, bwrap or MXC launch.";
 
-    /// <summary>Creates the job, starts the worker, then assigns it. A failed assignment kills the worker and throws.</summary>
+    /// <summary>The refusal for a Job Object that could not be created or could not take the worker.</summary>
+    public static string StartFailedRefusal(Exception error) =>
+        $"WorkerIsolation=jobobject refused: the Job Object start failed ({error.GetType().Name}: {error.Message}). " +
+        "No worker is left running and Fieri does not fall back to an unisolated, bwrap or MXC launch.";
+
+    /// <summary>True for the failures a Job Object start reports as a refusal: Win32 and I/O errors.</summary>
+    public static bool IsStartFailure(Exception error) => error is Win32Exception or IOException;
+
+    /// <summary>
+    /// Creates the job, starts the worker, then assigns it. If creation fails no process is started;
+    /// if assignment fails the worker and the job are ended. Either way the exception is rethrown.
+    /// </summary>
     public IWorkerProcess Start(WorkerPolicy policy, string fileName, IReadOnlyList<string> arguments, WorkerConfiguration configuration)
     {
         ArgumentNullException.ThrowIfNull(policy);
@@ -288,7 +328,7 @@ public sealed class JobObjectIsolation(bool? isWindowsHost = null)
         ArgumentNullException.ThrowIfNull(configuration);
         if (!IsWindowsHost) throw new PlatformNotSupportedException(NotWindowsRefusal);
 
-        var job = JobObject.Create(policy.Limits);
+        var job = WorkerJob.CreateJob(policy.Limits);
         WorkerProcessTree? tree = null;
         try
         {
@@ -299,13 +339,13 @@ public sealed class JobObjectIsolation(bool? isWindowsHost = null)
         }
         catch
         {
-            tree?.Dispose();
-            job.Dispose();
+            try { tree?.Dispose(); }
+            finally { job.Dispose(); }
             throw;
         }
     }
 
-    sealed class JobWorkerProcess(WorkerProcessTree tree, JobObject job) : IWorkerProcess
+    sealed class JobWorkerProcess(WorkerProcessTree tree, IWorkerJobHandle job) : IWorkerProcess
     {
         public Stream Input => tree.Process.StandardInput.BaseStream;
         public Stream Output => tree.Process.StandardOutput.BaseStream;

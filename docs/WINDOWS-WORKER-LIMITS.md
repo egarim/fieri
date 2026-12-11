@@ -39,9 +39,10 @@ No other limit is set. There is no CPU-time, working-set, job-wide memory or I/O
 - `JobObject.ToLimitInformation` maps `WorkerProcessLimits` to the limit structure. It is pure data
   and is tested on every platform.
 - `IsolatedWorkerStarter` checks the platform, builds the worker policy for its limits and timeout,
-  creates the job, starts the worker and assigns it to the job. If the assignment fails, the worker
-  is killed and the start throws. The worker root is validated but **not** enforced: the worker can
-  still read and write anything its user can.
+  creates the job, starts the worker and assigns it to the job. The worker root is validated but
+  **not** enforced: the worker can still read and write anything its user can.
+- The job is created through the injectable `IWorkerJob` seam (`JobObjectIsolation(workerJob: ...)`).
+  The default, `WindowsWorkerJob`, calls `JobObject.Create`; tests inject fakes.
 
 ## Refusal and no fallback
 
@@ -49,13 +50,21 @@ On any host that is not Windows, `WorkerIsolation=jobobject` is refused before a
 starts. The refusal names jobobject and Windows. Fieri does not fall back to the default launcher,
 bwrap or MXC on any platform.
 
+On Windows, a start failure is reported as a jobobject refusal, not thrown (T-FIE-53). If the Job
+Object cannot be created (a `Win32Exception` or `IOException` from `IWorkerJob.CreateJob`), the
+refusal is returned before any worker process starts. If the worker cannot be assigned to the job,
+the worker is ended (killed with its process tree), the job is closed and the refusal is returned.
+In both cases no worker is left running and no fallback is used: no second job, no default launch,
+no bwrap and no MXC. Any other exception is not a refusal and propagates unchanged, after the same
+cleanup.
+
 ## Known limits of the limits
 
 - The worker is started and then assigned to the job. The process runs for a short time before it is
   in the job. Fieri's own worker starts no child processes at startup, but a process started in that
   window would be outside the job.
-- A process that is already in another job that forbids nesting cannot be assigned. The start then
-  fails, and the worker is not left running.
+- A process that is already in another job that forbids nesting cannot be assigned. The start is
+  then a jobobject refusal, and the worker is not left running.
 - The memory limit counts committed memory per process, not the whole job's total.
 
 ## Verification state
@@ -68,3 +77,10 @@ the limits back from the OS, and `LiveCaps_KillWorker_WhenLimitsExceeded` ending
 child under both caps) run only on Windows and are skipped elsewhere with the reason. They have
 not been run on Windows yet. A person has to run them on a Windows machine before Windows is recorded
 as verified in docs/IMPLEMENTATION-STATUS.md or docs/VERIFICATION-MATRIX.md (R-EVID1).
+
+`tests/Fieri.Tests/JobObjectStartRefusalTests.cs` (T-FIE-53) injects a fake `IWorkerJob` and forces
+the Windows host check on, so it runs on every platform with a real shell worker:
+`CreateFails_IsRefusal_NoProcessStarted`, `AssignFails_IsRefusal_WorkerEnded`,
+`AssignSucceeds_ReturnsWorker_DisposeDisposesJob` and `OtherExceptions_AreNotSwallowed`. They check
+the refusal handling, not the kernel32 calls; the real `JobObject.Create` path still needs the
+Windows run above.

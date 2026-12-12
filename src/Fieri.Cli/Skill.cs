@@ -16,12 +16,16 @@ namespace Fieri.Cli;
 // envelope pinned by the root's root.pub (ReviewerRegistry). It is verified before the store is opened: a
 // tampered, wrong-root or expired registry refuses the command and nothing is written. --reviewers and
 // --reviewers-root are exclusive.
+// T-FIE-58: "revoke" takes --key <reviewer key> with --reviewers or --reviewers-root (always together) and writes
+// a revocation signed by that key, recorded as revoked by its listed key id. A key that is not a listed reviewer
+// refuses the command and nothing is written. "revoke" also accepts the "name" label of one live skill in place
+// of its fingerprint.
 public static class SkillCommand
 {
     internal const string Usage =
         "Usage: fieri skill add <plan.json> [--store store.jsonl] | " +
         "fieri skill approve <fingerprint> --evidence <signed-evidence.json> --review <review.json> [--reviewers keys.json | --reviewers-root dir] [--store store.jsonl] | " +
-        "fieri skill revoke <fingerprint> [--reason text] [--store store.jsonl] | " +
+        "fieri skill revoke <fingerprint|name> [--reason text] [--key reviewer.key (--reviewers keys.json | --reviewers-root dir)] [--store store.jsonl] | " +
         "fieri skill list [--reviewers keys.json | --reviewers-root dir] [--store store.jsonl] | " +
         "fieri skill head [--expect hash] [--store store.jsonl] | " +
         "fieri skill reviewers <keys.json> | fieri skill reviewers --reviewers-root dir";
@@ -44,7 +48,7 @@ public static class SkillCommand
         {
             "add" => ["--store"],
             "approve" => ["--evidence", "--review", "--reviewers", "--reviewers-root", "--store"],
-            "revoke" => ["--reason", "--store"],
+            "revoke" => ["--reason", "--key", "--reviewers", "--reviewers-root", "--store"],
             "list" => ["--reviewers", "--reviewers-root", "--store"],
             "head" => ["--expect", "--store"],
             "reviewers" => ["--reviewers-root"],
@@ -54,6 +58,8 @@ public static class SkillCommand
         if (verb == "approve" && (!options.ContainsKey("--evidence") || !options.ContainsKey("--review"))) return await UsageAsync(stderr);
         var hasRoot = options.TryGetValue("--reviewers-root", out var reviewersRoot);
         if (hasRoot && options.ContainsKey("--reviewers")) return await UsageAsync(stderr);
+        // T-FIE-58: a signed revocation needs both the key and the reviewers it must be listed in.
+        if (verb == "revoke" && options.ContainsKey("--key") != (hasRoot || options.ContainsKey("--reviewers"))) return await UsageAsync(stderr);
         if (positional.Count != (verb is "list" or "head" || (verb == "reviewers" && hasRoot) ? 0 : 1)) return await UsageAsync(stderr);
         if (store is not null && options.ContainsKey("--store")) return await UsageAsync(stderr);
 
@@ -142,10 +148,7 @@ public static class SkillCommand
                     return await WriteAsync(stdout, json, matches ? 0 : 1);
                 }
                 case "revoke":
-                {
-                    var entry = store.Revoke(positional[0], options.GetValueOrDefault("--reason"));
-                    return await WriteAsync(stdout, EntryJson(entry), 0);
-                }
+                    return await RevokeAsync(store, anchor, positional[0], options, workingDirectory, stdout, stderr);
                 default:
                 {
                     // Revoked skills are not listed (SkillStore.List).
@@ -182,6 +185,73 @@ public static class SkillCommand
         {
             if (callerStore is not null && anchor is not null) callerStore.Reviewers = previousAnchor;
         }
+    }
+
+    // T-FIE-58: revokes by fingerprint or by the name label of exactly one live skill. With --key the revocation is
+    // signed and the key must be a listed reviewer; a refusal prints {"fingerprint", "revoked": false, "error"}.
+    static async Task<int> RevokeAsync(SkillStore store, TrustedKeys? anchor, string skill, Dictionary<string, string> options,
+        string workingDirectory, TextWriter stdout, TextWriter stderr)
+    {
+        var fingerprint = Resolve(store, skill);
+        var reason = options.GetValueOrDefault("--reason");
+        SkillEntry entry;
+        if (options.TryGetValue("--key", out var keyPath))
+        {
+            SigningKey key;
+            try { key = SigningKey.Load(Path.Combine(workingDirectory, keyPath)); }
+            catch (SigningKeyException ex)
+            {
+                await stderr.WriteLineAsync($"fieri: skill revoke: key refused: {ex.Message}");
+                return 1;
+            }
+            using (key)
+            {
+                var listed = anchor!.Find(key.PublicKey);
+                try
+                {
+                    if (listed is null) throw new SkillStoreException("revocation refused: the key is not a listed reviewer.");
+                    if (!listed.HasRole(TrustedKeyRole.Reviewer)) throw new SkillStoreException($"revocation refused: key '{listed.KeyId}' is not a reviewer.");
+                    entry = store.Revoke(fingerprint, reason, key, listed.KeyId);
+                }
+                catch (SkillStoreException ex)
+                {
+                    await stderr.WriteLineAsync($"fieri: skill revoke: {ex.Message}");
+                    return await WriteAsync(stdout, new JsonObject { ["fingerprint"] = fingerprint, ["revoked"] = false, ["error"] = ex.Message }, 1);
+                }
+            }
+        }
+        else entry = store.Revoke(fingerprint, reason);
+        var json = EntryJson(entry);
+        json["name"] = PlanName(entry);
+        json["revokedBy"] = entry.RevokedBy;
+        json["revokerKey"] = entry.RevokerKey;
+        json["revocationSignature"] = entry.RevocationSignature;
+        return await WriteAsync(stdout, json, 0);
+    }
+
+    // A fingerprint stays as given (the store checks it); anything else must be the name of exactly one live skill.
+    static string Resolve(SkillStore store, string skill)
+    {
+        var value = skill.Trim();
+        if (value.Length == 64 && value.All(Uri.IsHexDigit)) return value;
+        var named = store.List().Where(e => string.Equals(PlanName(e), value, StringComparison.Ordinal)).ToArray();
+        return named.Length switch
+        {
+            1 => named[0].Fingerprint,
+            0 => throw new SkillStoreException($"no live skill is named '{value}'; give its fingerprint."),
+            _ => throw new SkillStoreException($"{named.Length} live skills are named '{value}'; give the fingerprint."),
+        };
+    }
+
+    // The optional "name" label of the stored plan, or null.
+    static string? PlanName(SkillEntry entry)
+    {
+        try
+        {
+            return JsonNode.Parse(entry.Plan) is JsonObject plan && plan["name"] is JsonValue name && name.GetValueKind() == JsonValueKind.String
+                ? name.GetValue<string>() : null;
+        }
+        catch (JsonException) { return null; }
     }
 
     // T-FIE-38: "fieri skill reviewers <keys.json>" loads the file with the same checks approve and list apply

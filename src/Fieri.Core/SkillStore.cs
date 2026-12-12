@@ -19,6 +19,11 @@ namespace Fieri.Core;
 // removed, edited or moved anywhere but at the end makes the store refuse to load. A store without "prev"
 // records reads as before. Head() is the hash of the last record; pinning it (fieri skill head
 // --expect) also catches a change to the last record or a truncated tail.
+// T-FIE-58: signed revocations. A "revoked" record may carry "revokedBy" (the reviewer's key id), "revokerKey"
+// (its base64 Ed25519 public key) and "signature" over the record's canonical JSON without "signature" and
+// "prev". Every read checks it: a signature that does not verify, or (when Reviewers is set) a key that is not
+// a listed reviewer under that key id, does not revoke anything. With RequireSignedRevocations an unsigned
+// revocation does not count either; without it, legacy unsigned revocations load as before.
 
 /// <summary>Status of a skill store entry.</summary>
 public enum SkillStatus { Pending, Approved, Revoked }
@@ -42,8 +47,14 @@ public sealed record SkillEntry(
     string? ApprovingKey = null,
     string? ApprovedAt = null,
     string? RevokedAt = null,
-    string? RevokeReason = null)
+    string? RevokeReason = null,
+    string? RevokedBy = null,
+    string? RevokerKey = null,
+    string? RevocationSignature = null)
 {
+    /// <summary>T-FIE-58: the decoded Ed25519 signature of a signed revocation; null for an unsigned one.</summary>
+    public byte[]? RevocationSignatureBytes => RevocationSignature is null ? null : Convert.FromBase64String(RevocationSignature);
+
     /// <summary>True only while the entry is Approved; a revoked entry is no longer approved.</summary>
     public bool Approved => Status == SkillStatus.Approved;
 
@@ -90,6 +101,15 @@ public abstract class SkillStore
     /// </summary>
     public bool HashChain { get; set; }
 
+    /// <summary>
+    /// T-FIE-58: false (the default) loads a legacy unsigned revocation as before. When true, only a signed
+    /// revocation counts, and only when <see cref="Reviewers"/> is set and lists its key with the Reviewer role
+    /// under its <c>revokedBy</c> key id; any other revocation record is read but revokes nothing, and
+    /// <see cref="Revoke(string, string?)"/> without a key is refused. A signed revocation is checked on every
+    /// read whatever this is set to.
+    /// </summary>
+    public bool RequireSignedRevocations { get; set; }
+
     string? replayRefusal;
 
     /// <summary>
@@ -119,7 +139,7 @@ public abstract class SkillStore
     /// <see cref="GenesisHash"/> for a store with no records. Throws <see cref="SkillStoreException"/> when the
     /// store or its chain is invalid.
     /// </summary>
-    public string Head() => Load(ReadRecords()).Head;
+    public string Head() => Load(ReadRecords(), Rule).Head;
 
     /// <summary>
     /// T-FIE-51: true when <paramref name="head"/> is the hash of a record in this store's valid chain (or
@@ -129,7 +149,7 @@ public abstract class SkillStore
     public bool ContainsHead(string head)
     {
         var value = (head ?? "").Trim().ToLowerInvariant();
-        return value == GenesisHash || Load(ReadRecords()).Hashes.Contains(value, StringComparer.Ordinal);
+        return value == GenesisHash || Load(ReadRecords(), Rule).Hashes.Contains(value, StringComparer.Ordinal);
     }
 
     /// <summary>T-FIE-51: the chain hash of one record line: SHA-256 of its UTF-8 bytes, lower-case hex.</summary>
@@ -233,33 +253,109 @@ public abstract class SkillStore
 
     /// <summary>
     /// Revokes an entry by fingerprint. Its earlier records stay, but it leaves <see cref="List"/> and is
-    /// never matched, replayed or approved again.
+    /// never matched, replayed or approved again. The record is unsigned; with
+    /// <see cref="RequireSignedRevocations"/> set it is refused and nothing is written.
     /// </summary>
-    public SkillEntry Revoke(string fingerprint, string? reason = null)
+    public SkillEntry Revoke(string fingerprint, string? reason = null) => Revoke(RevocationRecord(fingerprint, reason));
+
+    /// <summary>
+    /// T-FIE-58: revokes an entry with a revocation signed by <paramref name="revoker"/>, recorded as revoked by
+    /// <paramref name="revokedBy"/> (the reviewer's key id). When <see cref="Reviewers"/> is set the key must be
+    /// listed there with the Reviewer role under that key id; a refusal writes nothing.
+    /// </summary>
+    public SkillEntry Revoke(string fingerprint, string? reason, SigningKey revoker, string revokedBy)
     {
-        fingerprint = Normalize(fingerprint);
-        var record = new JsonObject { ["kind"] = "revoked", ["fingerprint"] = fingerprint, ["at"] = Now() };
-        if (!string.IsNullOrWhiteSpace(reason)) record["reason"] = reason;
+        ArgumentNullException.ThrowIfNull(revoker);
+        if (string.IsNullOrWhiteSpace(revokedBy)) throw new SkillStoreException("a signed revocation needs the reviewer's key id (revokedBy).");
+        var record = RevocationRecord(fingerprint, reason);
+        record["revokedBy"] = revokedBy;
+        record["revokerKey"] = revoker.PublicKeyBase64;
+        record["signature"] = Convert.ToBase64String(revoker.Sign(RevocationPayload(record)));
+        return Revoke(record);
+    }
+
+    SkillEntry Revoke(JsonObject record)
+    {
+        var fingerprint = StringField(record, "fingerprint")!;
+        var rule = Rule;
         Append([record], entries =>
         {
             if (!entries.TryGetValue(fingerprint, out var entry))
                 throw new SkillStoreException($"skill '{fingerprint}' is not in the store.");
             if (entry.Status == SkillStatus.Revoked)
                 throw new SkillStoreException($"skill '{fingerprint}' is already revoked.");
+            if (RevocationRefusal(record, rule) is { } refused)
+                throw new SkillStoreException($"revocation refused: {refused}");
             return true;
         });
         return Find(fingerprint)!;
+    }
+
+    JsonObject RevocationRecord(string fingerprint, string? reason)
+    {
+        var record = new JsonObject { ["kind"] = "revoked", ["fingerprint"] = Normalize(fingerprint), ["at"] = Now() };
+        if (!string.IsNullOrWhiteSpace(reason)) record["reason"] = reason;
+        return record;
+    }
+
+    /// <summary>
+    /// T-FIE-58: the bytes a revocation signature covers: the canonical JSON (<see cref="CanonicalJson"/>) of the
+    /// record without its <c>signature</c> and <c>prev</c> members.
+    /// </summary>
+    public static byte[] RevocationPayload(JsonObject record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        var payload = record.DeepClone().AsObject();
+        payload.Remove("signature");
+        payload.Remove("prev");
+        return CanonicalJson.Utf8(payload);
+    }
+
+    // ---- T-FIE-58: revocation check, shared by Revoke and by every load ----
+
+    // The reviewers and the flag a read applies to revocation records.
+    sealed record RevocationRule(TrustedKeys? Anchor, bool RequireSigned);
+
+    RevocationRule Rule => new(Reviewers, RequireSignedRevocations);
+
+    // Null when the revocation record counts under rule; otherwise why it revokes nothing.
+    static string? RevocationRefusal(JsonObject record, RevocationRule rule)
+    {
+        if (!record.ContainsKey("signature") && !record.ContainsKey("revokedBy") && !record.ContainsKey("revokerKey"))
+            return rule.RequireSigned ? "the revocation is not signed and signed revocations are required." : null;
+        var revokedBy = StringField(record, "revokedBy");
+        if (string.IsNullOrWhiteSpace(revokedBy)) return "the signed revocation does not name who revoked (revokedBy).";
+        byte[] key, signature;
+        try
+        {
+            key = Convert.FromBase64String(StringField(record, "revokerKey") ?? "");
+            signature = Convert.FromBase64String(StringField(record, "signature") ?? "");
+        }
+        catch (FormatException) { return "the revocation does not carry a base64 key and signature."; }
+        if (key.Length != Ed25519.PublicKeySize || signature.Length != Ed25519.SignatureSize)
+            return "the revocation key or signature has the wrong length.";
+        if (!Ed25519.Verify(RevocationPayload(record), signature, key))
+            return "the revocation's Ed25519 signature does not verify.";
+        if (rule.Anchor is null)
+            return rule.RequireSigned ? "no reviewers are set, so no revoking key is listed." : null;
+        var listed = rule.Anchor.Find(key);
+        if (listed is null) return "the revoking key is not a listed reviewer.";
+        if (!listed.HasRole(TrustedKeyRole.Reviewer))
+            return $"key '{listed.KeyId}' is not a reviewer (it holds only the {listed.Roles} role).";
+        if (!string.Equals(listed.KeyId, revokedBy, StringComparison.Ordinal))
+            return $"the revocation names '{revokedBy}' but its key is listed as '{listed.KeyId}'.";
+        return null;
     }
 
     /// <summary>
     /// The live entries (pending and approved) in the order their candidates were added. A revoked entry is
     /// not listed; <see cref="Find"/> still reports it as Revoked. A store with no records is empty.
     /// </summary>
-    public IReadOnlyList<SkillEntry> List() => [.. Load(ReadRecords()).Entries.Values.Where(e => !e.Revoked)];
+    public IReadOnlyList<SkillEntry> List() => [.. Load(ReadRecords(), Rule).Entries.Values.Where(e => !e.Revoked)];
 
     /// <summary>The entry for <paramref name="fingerprint"/> in any status (including revoked), or null.</summary>
     public SkillEntry? Find(string fingerprint) =>
-        Load(ReadRecords()).Entries.TryGetValue((fingerprint ?? "").Trim().ToLowerInvariant(), out var entry) ? entry : null;
+        Load(ReadRecords(), Rule).Entries.TryGetValue((fingerprint ?? "").Trim().ToLowerInvariant(), out var entry) ? entry : null;
 
     /// <summary>
     /// True when a new run of <paramref name="plan"/> is an approved skill: the plan's fingerprint equals
@@ -567,9 +663,10 @@ public abstract class SkillStore
     void Append(IReadOnlyList<JsonObject> records, Func<IReadOnlyDictionary<string, SkillEntry>, bool> check, Func<bool>? skipFirst = null)
     {
         var chain = HashChain;
+        var rule = Rule;
         AppendRecords(existing =>
         {
-            var loaded = Load(existing);
+            var loaded = Load(existing, rule);
             if (!check(loaded.Entries)) return [];
             var link = chain || loaded.Chained;
             var head = loaded.Head;
@@ -581,7 +678,7 @@ public abstract class SkillStore
                 lines.Add(line);
                 head = RecordHash(line);
             }
-            Load(lines, loaded);
+            Load(lines, rule, loaded);
             return lines;
         });
     }
@@ -595,8 +692,8 @@ public abstract class SkillStore
     // Folds the lines (continuing from start when given) and checks the hash chain: the first record with a
     // "prev" starts it, and from there every record's "prev" must be the hash of the record before it (the
     // genesis hash for the first record). Records before the chain starts are read as before T-FIE-51.
-    // Blank lines are skipped and are not part of the chain.
-    static Loaded Load(List<string> lines, Loaded? start = null)
+    // Blank lines are skipped and are not part of the chain. T-FIE-58: rule decides which revocations count.
+    static Loaded Load(List<string> lines, RevocationRule rule, Loaded? start = null)
     {
         // Insertion order of a Dictionary without removals is preserved, so List() keeps add order.
         var entries = start is null ? new Dictionary<string, SkillEntry>(StringComparer.Ordinal) : new Dictionary<string, SkillEntry>(start.Entries, StringComparer.Ordinal);
@@ -608,7 +705,7 @@ public abstract class SkillStore
             var expected = hashes.Count == 0 ? GenesisHash : hashes[^1];
             chained |= CheckLink(lines[i], expected, chained, i + 1);
             hashes.Add(RecordHash(lines[i]));
-            try { Apply(entries, lines[i]); }
+            try { Apply(entries, lines[i], rule); }
             catch (Exception ex) when (ex is SkillStoreException or JsonException or InvalidOperationException or FormatException or ArgumentException)
             {
                 throw new SkillStoreException($"the skill store is invalid at line {i + 1}: {ex.Message}");
@@ -640,7 +737,7 @@ public abstract class SkillStore
         return true;
     }
 
-    static void Apply(Dictionary<string, SkillEntry> entries, string line)
+    static void Apply(Dictionary<string, SkillEntry> entries, string line, RevocationRule? rule = null)
     {
         if (JsonNode.Parse(line) is not JsonObject record) throw new SkillStoreException("a record must be a JSON object.");
         var kind = StringField(record, "kind");
@@ -676,8 +773,18 @@ public abstract class SkillStore
             case "revoked":
             {
                 if (!entries.TryGetValue(fingerprint, out var entry)) throw new SkillStoreException($"skill '{fingerprint}' is revoked before it is added.");
-                if (entry.Status == SkillStatus.Revoked) throw new SkillStoreException($"skill '{fingerprint}' is revoked twice.");
-                entries[fingerprint] = entry with { Status = SkillStatus.Revoked, RevokedAt = at, RevokeReason = StringField(record, "reason") };
+                // T-FIE-58: a revocation that does not count under the rule revokes nothing; once an entry is
+                // revoked, a later revocation record leaves the first one in place.
+                if (RevocationRefusal(record, rule ?? new RevocationRule(null, false)) is not null || entry.Status == SkillStatus.Revoked) break;
+                entries[fingerprint] = entry with
+                {
+                    Status = SkillStatus.Revoked,
+                    RevokedAt = at,
+                    RevokeReason = StringField(record, "reason"),
+                    RevokedBy = StringField(record, "revokedBy"),
+                    RevokerKey = StringField(record, "revokerKey"),
+                    RevocationSignature = StringField(record, "signature"),
+                };
                 break;
             }
             default:

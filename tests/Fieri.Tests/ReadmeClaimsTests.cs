@@ -102,6 +102,28 @@ public sealed class ReadmeClaimsTests
         Assert.True(gap > missing && (nextHeading < 0 || gap < nextHeading), "README.md does not list the bench --direct gap under 'What is still missing:'");
     }
 
+    // T-FIE-61: the README describes the paired direct bench (overhead.paired, noiseMs and the four verdicts) and
+    // no longer offers the T-FIE-57 single unpaired sample, or overheadMs alone, as the overhead.
+    [Fact]
+    public void ReadmeDescribesPairedDirectBench()
+    {
+        var readme = Read("README.md");
+        Assert.Contains("--direct", readme, StringComparison.Ordinal);
+        Assert.Contains("overhead.paired", readme, StringComparison.Ordinal);
+        Assert.Contains("noiseMs", readme, StringComparison.Ordinal);
+        foreach (var verdict in new[] { "too-few-samples", "within-noise", "overhead", "faster" })
+            Assert.Contains($"`{verdict}`", readme, StringComparison.Ordinal);
+        Assert.Contains("alternating", readme, StringComparison.OrdinalIgnoreCase);
+        // The T-FIE-57 sentence that called the self-check median minus the unpaired direct median the overhead.
+        Assert.DoesNotContain("and the self-check median minus the direct median.", readme, StringComparison.Ordinal);
+        // The single unpaired T-FIE-57 sample (1239.421 ms, ratio 1.034) is not quoted as an overhead figure.
+        Assert.DoesNotContain("1239.421", readme, StringComparison.Ordinal);
+        Assert.DoesNotContain("1.034", readme, StringComparison.Ordinal);
+        // Where the README names overheadMs, it says that it is not the paired figure.
+        foreach (Match match in Regex.Matches(readme, @"[^\n]*`overheadMs`[^\n]*"))
+            Assert.Contains("not paired", match.Value, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AuditAndRoadmapStateOptInUnreviewed()
     {

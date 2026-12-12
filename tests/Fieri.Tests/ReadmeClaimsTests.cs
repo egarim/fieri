@@ -124,6 +124,20 @@ public sealed class ReadmeClaimsTests
             Assert.Contains("not paired", match.Value, StringComparison.Ordinal);
     }
 
+    // T-FIE-62: README, AUDIT and ROADMAP name `fieri bench-summary` as read-only, and the README lists the overall
+    // verdicts it prints. The bench --direct gap stays stated (ReadmeAuditAndRoadmapStateBenchDirectGap).
+    [Fact]
+    public void ReadmeDescribesBenchSummary()
+    {
+        var readme = Read("README.md");
+        Assert.Contains("fieri bench-summary", readme, StringComparison.Ordinal);
+        Assert.Contains("read-only", readme, StringComparison.Ordinal);
+        foreach (var word in new[] { "`mixed`", "`single-machine`", "`within-noise`", "`overhead`", "`faster`" })
+            Assert.Contains(word, readme, StringComparison.Ordinal);
+        foreach (var relative in new[] { Path.Combine("docs", "AUDIT.md"), Path.Combine("docs", "ROADMAP.md"), Path.Combine("docs", "PERFORMANCE.md") })
+            Assert.Contains("bench-summary", Read(relative), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AuditAndRoadmapStateOptInUnreviewed()
     {

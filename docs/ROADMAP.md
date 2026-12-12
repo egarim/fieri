@@ -12,6 +12,7 @@
 - M6: reproducible comparative benchmarks and independently evaluated analyzer improvement.
   - Exists now: `fieri bench --direct` (T-FIE-57) runs the self-check plan's commands directly and sets their median against the self-check case's median.
   - Exists now: since T-FIE-61 `bench --direct` times alternating Fieri/direct pairs with the TRX logger on both sides and reports `overhead.paired` with `noiseMs` and a verdict (`too-few-samples`, `within-noise`, `overhead`, `faster`). One real paired run (5 pairs, one machine) gave `within-noise`.
+  - Exists now: `fieri bench-summary` (T-FIE-62) summarises saved paired runs per `sdk`/`os`/`arch`/`machine` group and overall (`mixed` when groups disagree). It is read-only and runs nothing; summarising more than one real machine waits for those runs.
   - Still open, a known gap: a `bench --direct` overhead measurement on more than one machine, with enough pairs to set an overhead figure smaller than the build-and-test noise. Until then no overhead figure is a performance claim.
 
 No release or production claim until relevant gates pass. No arbitrary script execution in the trusted host.

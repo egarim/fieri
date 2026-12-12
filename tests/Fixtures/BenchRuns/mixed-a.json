@@ -1,0 +1,15 @@
+{
+  "note": "Synthetic test fixture for BenchSummaryTests, not a measurement.",
+  "commit": null,
+  "sdk": "10.0.116",
+  "os": "Fixture OS 1",
+  "arch": "X64",
+  "machine": "fixture-machine-a",
+  "overhead": {
+    "paired": {
+      "pairs": 5,
+      "diffSamplesMs": [10, -10, 5, -5, 0],
+      "verdict": "within-noise"
+    }
+  }
+}

@@ -566,3 +566,24 @@ test file that does not exist, or (for T-FIE-39 and T-FIE-42) stops saying unrev
 | T-FIE-61 | docs (README, AUDIT, ROADMAP, PERFORMANCE, HANDOVER, this section) | implemented, tested |
 
 - Not done: paired runs on more than one machine; an overhead figure below the build-and-test noise (about 3.7 s, 2 × `noiseMs`, on this machine). `ImplementationStatusTests` does not list T-FIE-61: that test file is outside this task's paths.
+
+## T-FIE-62: `fieri bench-summary`, one verdict per machine and overall
+
+- State: implemented and tested. `fieri bench-summary run.json...` reads saved paired `bench --direct` JSON files, groups the runs by `sdk`, `os`, `arch` and `machine`, pools each group's `overhead.paired.diffSamplesMs` and judges them with `OverheadVerdict` (`too-few-samples`, `within-noise`, `overhead`, `faster`). It prints one `machine …: <verdict>` line per group, `overall: <verdict>` (the common verdict, or `mixed` when groups disagree) and `scope: single-machine` or `scope: multi-machine`. It is read-only: no benchmark, process, C# or network. A missing, unreadable, malformed or non-paired file, no arguments or an unknown option exit 2 with a diagnostic on stderr. `src/Fieri.Cli/Bench.cs` and `src/Fieri.Core` are unchanged, and so is the bench JSON. The only real input is the T-FIE-61 run, embedded as JSON in `docs/PERFORMANCE.md`; it gives `overall: within-noise`, `scope: single-machine`. No new benchmark was run, so this entry claims no benchmark state.
+- Code: `src/Fieri.Cli/BenchSummary.cs` (`BenchSummary.RunAsync`, `Load`, `Parse`, `Summarize`, `Lines`, `BenchSummaryException`); `src/Fieri.Cli/Program.cs` (the `bench-summary` case and usage); fixtures `tests/Fixtures/BenchRuns/` (`docs-paired-run.json` and `single-within-noise.json`, the documented T-FIE-61 run; `mixed-a.json` and `mixed-b.json`, synthetic and marked with a `note`); `README.md`, `docs/AUDIT.md`, `docs/ROADMAP.md`, `docs/PERFORMANCE.md`, `docs/HANDOVER-T-FIE-62.md`.
+- Tests: `BenchSummaryTests` (`tests/Fieri.Tests/BenchSummaryTests.cs`, 9 methods, 15 test cases), `ReadmeClaimsTests.ReadmeDescribesBenchSummary`.
+- Evidence (.NET SDK 10.0.116, Linux aarch64, Ubuntu 24.04.1 LTS, container `9e63e5cd43a8`), from the repository root:
+  - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
+  - Run: `dotnet test Fieri.slnx -c Release`: Passed: 669, Failed: 0, Skipped: 8, Total: 677.
+  - Run: `dotnet test Fieri.slnx -c Release --filter .ReadmeClaimsTests.`: Passed: 8, Failed: 0, Skipped: 0, Total: 8.
+  - Run: `... --filter "FullyQualifiedName~BenchSummaryTests"`: Passed: 15, Failed: 0, Skipped: 0, Total: 15.
+  - Run: `... --filter "FullyQualifiedName~ImplementationStatusTests"`: Passed: 24, Failed: 0, Skipped: 0, Total: 24.
+  - `fieri bench-summary tests/Fixtures/BenchRuns/docs-paired-run.json`: exit 0, `overall: within-noise`, `scope: single-machine`. With `mixed-a.json mixed-b.json`: exit 0, `within-noise` and `overhead` lines, `overall: mixed`.
+
+| Slice | Part | State |
+|---|---|---|
+| T-FIE-62 | CLI `bench-summary` (`BenchSummary`, `Program.RunAsync`) | implemented, tested |
+| T-FIE-62 | `BenchSummaryTests` (15 cases), `ReadmeClaimsTests` (+1) | implemented, tested |
+| T-FIE-62 | docs (README, AUDIT, ROADMAP, PERFORMANCE, HANDOVER, this section) | implemented, tested |
+
+- Not done: a real paired run from a second machine to summarise; until then the overall verdict is `single-machine` in scope and sets no overhead figure. `ImplementationStatusTests` does not list T-FIE-62: that test file is outside this task's paths.

@@ -230,3 +230,79 @@ Run on 12 December 2026 at commit `8ff3118ccc8c72c7f3cc5d556a28cb34260c4dba` (th
 The commands all exited 0. The same run's `self-check` case had a median of 36337.013 ms over 5 samples. The unpaired T-FIE-57 keys gave `overheadMs` -2515.208 and `overheadRatio` 0.935. That figure says Fieri was 2.5 s faster, which only shows how far an unpaired comparison can move: the self-check case ran minutes before the direct runs.
 
 What this shows, for this run only: on this machine, with the TRX logger on both sides, the difference between running the self-check plan through Fieri and running its commands directly was within the pair-to-pair noise. The median difference was -0.65 s against a noise of 1.87 s, and the differences ranged from -2.5 s to +2.5 s, with Fieri slower in 2 of the 5 pairs. What it does not show: an overhead figure below about 3.7 s (2 × `noiseMs`) on this machine, any other machine, or the executor's cost on plans other than the self-check. Five pairs are few; a larger `--repeat` narrows `noiseMs` only if the build and test times themselves are steady.
+
+## Summarising saved paired runs: `fieri bench-summary` (T-FIE-62)
+
+```sh
+dotnet src/Fieri.Cli/bin/Release/net10.0/Fieri.Cli.dll bench --direct > run-$(hostname).json   # on each machine
+dotnet src/Fieri.Cli/bin/Release/net10.0/Fieri.Cli.dll bench-summary run-*.json                # anywhere
+```
+
+`fieri bench-summary run.json...` reads saved `bench --direct` JSON files, one printed run per file, and prints a verdict per machine and one overall. It is read-only: it runs no benchmark, starts no process, runs no C# and uses no network. It reads only the files it is given, and it uses the same rule as `bench --direct`.
+
+- Each file must be a JSON object with `sdk`, `os`, `arch` and `machine` (each a string or null) and a non-empty `overhead.paired.diffSamplesMs` of finite numbers. Other fields are ignored. A file that is missing, unreadable, not JSON, or not a paired run (T-FIE-61 or later) stops the command with exit code 2 and a `fieri bench-summary: <path>: …` line on stderr. No arguments, or an unknown option, also exit 2. A printed summary exits 0, whatever the verdicts are.
+- Runs are grouped by the environment fingerprint `sdk`, `os`, `arch` and `machine`, the same four fields `--compare` uses. Within a group, the per-pair differences (Fieri minus direct) of all its runs are pooled and judged with `OverheadVerdict`: `too-few-samples` under 3 pairs, `within-noise` when |median difference| ≤ 2 × the MAD of the differences, otherwise `overhead` or `faster`. Runs from different groups are never pooled.
+- Output: a header line, then one line per group, `machine <machine> (sdk …, os …, arch …): runs N, pairs N, diff median X ms, noise Y ms: <verdict>`, then `overall: <verdict>` and `scope: single-machine` or `scope: multi-machine`.
+- The overall verdict is the groups' common verdict when they all agree, and `mixed` when they do not. With one group it is that group's verdict, and the `scope: single-machine` line says that the verdict comes from one machine and says nothing about any other.
+
+### The T-FIE-61 paired run as JSON
+
+The full JSON the T-FIE-61 run printed was not kept. The block below holds every field of that run that this page records above (its `cases` array and the TRX `reason` were not kept), in the shape `bench --direct` prints. `directMedianMs` is the documented `medians.directMs`. `order`, `minPairs` and `noiseFactor` are the T-FIE-61 constants. The fixture `tests/Fixtures/BenchRuns/docs-paired-run.json` is this JSON, and `BenchSummaryTests.DocsFixtureMatchesPerformanceDoc` checks that the two stay equal.
+
+<!-- bench-summary-docs-run -->
+```json
+{
+  "commit": "8ff3118ccc8c72c7f3cc5d556a28cb34260c4dba",
+  "sdk": "10.0.116",
+  "os": "Ubuntu 24.04.4 LTS",
+  "arch": "X64",
+  "machine": "00db33fec74e",
+  "overhead": {
+    "commandCount": 3,
+    "commands": [
+      { "step": "restore", "argv": ["dotnet", "restore", "Fieri.slnx"], "exitCode": 0 },
+      { "step": "build", "argv": ["dotnet", "build", "Fieri.slnx", "-c", "Release"], "exitCode": 0 },
+      { "step": "test", "argv": ["dotnet", "test", "Fieri.slnx", "-c", "Release"], "exitCode": 0 }
+    ],
+    "warmup": 1,
+    "repeat": 5,
+    "directMedianMs": 38852.221,
+    "directSamplesMs": [37003.711, 35334.603, 38852.221, 39666.12, 39770.638],
+    "throughFieriMedianMs": 36337.013,
+    "overheadMs": -2515.208,
+    "overheadRatio": 0.935,
+    "paired": {
+      "pairs": 5,
+      "warmup": 1,
+      "order": "fieri-direct on even pairs, direct-fieri on odd pairs",
+      "fieriSamplesMs": [38354.454, 37811.952, 36334.114, 37523.448, 39120.979],
+      "directSamplesMs": [37003.711, 35334.603, 38852.221, 39666.12, 39770.638],
+      "diffSamplesMs": [1350.743, 2477.349, -2518.107, -2142.672, -649.659],
+      "medians": { "fieriMs": 37811.952, "directMs": 38852.221, "diffMs": -649.659 },
+      "diffMin": -2518.107,
+      "diffMax": 2477.349,
+      "noiseMs": 1868.448,
+      "minPairs": 3,
+      "noiseFactor": 2,
+      "verdict": "within-noise",
+      "directTrx": {
+        "status": "read",
+        "summary": { "total": 661, "passed": 653, "failed": 0, "skipped": 8 },
+        "counted": { "total": 661, "passed": 653, "failed": 0, "skipped": 8 },
+        "totalsMismatch": false
+      }
+    }
+  }
+}
+```
+
+`fieri bench-summary tests/Fixtures/BenchRuns/docs-paired-run.json` prints:
+
+```text
+fieri bench-summary: 1 run, 1 machine group
+machine 00db33fec74e (sdk 10.0.116, os Ubuntu 24.04.4 LTS, arch X64): runs 1, pairs 5, diff median -649.659 ms, noise 1868.448 ms: within-noise
+overall: within-noise
+scope: single-machine
+```
+
+The documented overall verdict for this run is `overall: within-noise`, the same verdict the run itself printed. It is one run on one machine, so it is still not an overhead figure: a `bench --direct` overhead measurement across machines remains a known gap until paired runs from more than one machine are summarised. The other fixtures in `tests/Fixtures/BenchRuns` (`mixed-a.json`, `mixed-b.json`) are synthetic test inputs, marked with a `note`, and are not measurements.

@@ -1,0 +1,43 @@
+{
+  "commit": "8ff3118ccc8c72c7f3cc5d556a28cb34260c4dba",
+  "sdk": "10.0.116",
+  "os": "Ubuntu 24.04.4 LTS",
+  "arch": "X64",
+  "machine": "00db33fec74e",
+  "overhead": {
+    "commandCount": 3,
+    "commands": [
+      { "step": "restore", "argv": ["dotnet", "restore", "Fieri.slnx"], "exitCode": 0 },
+      { "step": "build", "argv": ["dotnet", "build", "Fieri.slnx", "-c", "Release"], "exitCode": 0 },
+      { "step": "test", "argv": ["dotnet", "test", "Fieri.slnx", "-c", "Release"], "exitCode": 0 }
+    ],
+    "warmup": 1,
+    "repeat": 5,
+    "directMedianMs": 38852.221,
+    "directSamplesMs": [37003.711, 35334.603, 38852.221, 39666.12, 39770.638],
+    "throughFieriMedianMs": 36337.013,
+    "overheadMs": -2515.208,
+    "overheadRatio": 0.935,
+    "paired": {
+      "pairs": 5,
+      "warmup": 1,
+      "order": "fieri-direct on even pairs, direct-fieri on odd pairs",
+      "fieriSamplesMs": [38354.454, 37811.952, 36334.114, 37523.448, 39120.979],
+      "directSamplesMs": [37003.711, 35334.603, 38852.221, 39666.12, 39770.638],
+      "diffSamplesMs": [1350.743, 2477.349, -2518.107, -2142.672, -649.659],
+      "medians": { "fieriMs": 37811.952, "directMs": 38852.221, "diffMs": -649.659 },
+      "diffMin": -2518.107,
+      "diffMax": 2477.349,
+      "noiseMs": 1868.448,
+      "minPairs": 3,
+      "noiseFactor": 2,
+      "verdict": "within-noise",
+      "directTrx": {
+        "status": "read",
+        "summary": { "total": 661, "passed": 653, "failed": 0, "skipped": 8 },
+        "counted": { "total": 661, "passed": 653, "failed": 0, "skipped": 8 },
+        "totalsMismatch": false
+      }
+    }
+  }
+}

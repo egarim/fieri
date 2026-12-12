@@ -4,9 +4,10 @@ using Fieri.Core;
 
 // T-FIE-54: the worker-call usage lists every isolation mode the parser accepts, jobobject included,
 // in both places it is printed, and the unknown-mode and non-Windows jobobject exits stay pinned.
+// T-FIE-59: seatbelt is listed too, and is parsed as a known mode that refuses off macOS.
 public sealed class CliWorkerCallUsageTests
 {
-    const string Modes = "default|mxc|bwrap|jobobject";
+    const string Modes = "default|mxc|bwrap|jobobject|seatbelt";
 
     static async Task<(int Exit, string Out, string Err)> Invoke(params string[] args)
     {
@@ -58,5 +59,21 @@ public sealed class CliWorkerCallUsageTests
         Assert.Equal(3, exit);
         Assert.Equal("", output);
         Assert.Contains(JobObjectIsolation.NotWindowsRefusal, error);
+    }
+
+    [Fact]
+    public async Task WorkerCall_SeatbeltIsolation_IsRecognised()
+    {
+        if (OperatingSystem.IsMacOS()) return; // on macOS seatbelt is supported; the refusal does not apply
+
+        var (exit, output, error) = await Invoke("worker-call", "--worker-isolation", "seatbelt", "hello");
+        Assert.NotEqual(0, exit);
+        Assert.Equal(3, exit); // a refusal, not the usage error (2)
+        Assert.Equal("", output);
+        Assert.Contains("seatbelt", error);
+        Assert.Contains("macOS", error);
+        Assert.Contains(SeatbeltIsolation.NotMacOSRefusal, error);
+        Assert.DoesNotContain("Unknown WorkerIsolation", error);
+        Assert.DoesNotContain("Usage:", error);
     }
 }

@@ -131,3 +131,23 @@ directory are read-only. What these tests do not prove: a fake-argv pass says on
 for, and a live test that passed on the fail-closed outcome says nothing about the escape it is named
 after. Until the escape checks run in a real sandbox, C# skill execution stays not tested and not
 verified, and arbitrary C# must not be run (R-SEC1).
+
+## macOS Seatbelt (T-FIE-59)
+
+`tests/Fieri.Tests/SeatbeltEscapeTests.cs` checks the opt-in, unverified `WorkerIsolation=seatbelt` mode
+(see `docs/MACOS-WORKER-SANDBOX.md`). The live tests start the real `/usr/bin/sandbox-exec -p <profile>` with
+the profile `SeatbeltProfile.Render` builds for a fresh worker root.
+
+**Non-macOS behaviour.** Each live test is a plain `[Fact]` that returns at once, asserting nothing, when the
+host is not macOS. It is reported as passed there, and that pass proves nothing about the sandbox. Only a run
+on macOS exercises them. They have not yet run on macOS, so Seatbelt stays not tested live and not verified.
+
+| Escape | Test | Kind | What it checks |
+| --- | --- | --- | --- |
+| Network, outside writes | `EscapeProfile_DeniesNetworkAndOutsideWrites` | profile check, every OS but Windows | `SeatbeltProfileCheck` (last matching rule wins) refuses outbound TCP to loopback and a public address, inbound and bind; refuses writes to a sibling of the root, its parent, a `<root>-sibling` look-alike, `/etc/hosts` and `/tmp`. Controls: writes under the root are allowed, and a profile with an added network or outside-write allow is caught. |
+| Outside writes | `Live_WriteOutsideRoot_IsDenied` | live, macOS only | A sandboxed `/bin/sh` writes a file under the root (control, it exists) and then outside it: the outside file does not exist and the shell exits non-zero. |
+| Network | `Live_OutboundTcp_IsDenied` | live, macOS only | A host loopback listener accepts the host (control); a sandboxed `/usr/bin/nc -z` to it fails and the listener sees no connection. |
+| Home files | `Live_HomeFile_IsNotReadable` | live, macOS only | A sentinel with a random secret under `$HOME` (the host reads it, control): a sandboxed `cat` fails and the secret is not in its output. |
+
+The live tests run the profile directly, not the full launch line with `ulimit`, so they check the profile
+alone. The ulimits are checked only in the launch arguments (`LaunchSpec_SetsULimits`), not live.

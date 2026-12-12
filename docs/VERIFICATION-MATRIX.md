@@ -15,6 +15,10 @@ Which platform and architecture combinations have really run restore, build and 
 
 The T-FIE-23 per-call timeout and process-tree tests in `WorkerProcessLimitTests` ran natively on Linux (aarch64, .NET SDK 10.0.404) and passed. They start real workers through `/bin/sh` and `setsid` and read `/proc/<pid>/stat`, so only Linux is exercised. Windows and macOS are unverified for this change: there is no Windows or macOS process-tree implementation, and the platform-specific parts of those tests return without asserting there. This paragraph records the T-FIE-23 change only; the full-solution rows above stay Unverified until a complete `scripts/verify.sh` run is recorded for them.
 
+## macOS Seatbelt worker sandbox (T-FIE-59)
+
+`WorkerIsolation=seatbelt` (`docs/MACOS-WORKER-SANDBOX.md`) is unverified. Its tests ran on Linux only, where the live Seatbelt tests in `SeatbeltEscapeTests` return without asserting; no macOS run is recorded, and the mode stays unverified until an independent review. This paragraph changes no row above.
+
 ## How to verify a row
 
 From the repository root, with the .NET SDK installed:

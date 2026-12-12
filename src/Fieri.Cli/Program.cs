@@ -33,7 +33,7 @@ public static class Program
 
     // T-FIE-54: the one worker-call usage line, shared by the top-level usage and worker-call's own
     // invalid-usage output, so neither can drop an isolation mode the parser accepts.
-    internal const string WorkerCallUsage = "fieri worker-call [--worker-isolation default|mxc|bwrap|jobobject] [--root dir] message";
+    internal const string WorkerCallUsage = "fieri worker-call [--worker-isolation default|mxc|bwrap|jobobject|seatbelt] [--root dir] message";
 
     // T-FIE-09: the checked-in self-check is the same restore/build/test sequence the acceptance gate
     // runs. It is kept in code so the command works in any checkout without an examples/ file.
@@ -201,6 +201,9 @@ public static class Program
     // T-FIE-42: WorkerIsolation=jobobject starts the worker in a Windows Job Object with memory and
     // process limits and refuses, exit code 3 (JobObjectIsolation.NotWindowsRefusal), on a host that
     // is not Windows. Limits, not a sandbox; it has no fallback to another mode.
+    // T-FIE-59: WorkerIsolation=seatbelt starts the worker under the macOS Seatbelt sandbox and
+    // refuses, exit code 3 (SeatbeltIsolation.NotMacOSRefusal), on a host that is not macOS. This CLI's
+    // own echo worker is the only worker it marks trusted. Opt-in, unverified, no fallback.
     static async Task<int> WorkerCallAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
     {
         const string usage = "Usage: " + WorkerCallUsage;
@@ -223,7 +226,8 @@ public static class Program
         var sessionToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         var configuration = new WorkerConfiguration(Enabled: true, Token: sessionToken);
         var starter = new IsolatedWorkerStarter(isolation, new ProcessWorkerLauncher(fileName, arguments), new ExternalMxcLauncherLocator(), fileName, arguments,
-            new BwrapSandbox(readOnlyPaths: OwnWorkerReadOnlyPaths(fileName)));
+            new BwrapSandbox(readOnlyPaths: OwnWorkerReadOnlyPaths(fileName)),
+            seatbeltIsolation: new SeatbeltIsolation(workerTrusted: true, readOnlyPaths: OwnWorkerReadOnlyPaths(fileName)));
         var started = starter.Start(configuration, Path.Combine(workingDirectory, root ?? "."));
         if (!started.Started)
         {

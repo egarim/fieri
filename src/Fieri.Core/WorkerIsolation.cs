@@ -20,6 +20,8 @@ public enum WorkerIsolation
     Bwrap,
     /// <summary>T-FIE-42, opt-in: the worker starts in a Windows Job Object with memory and process limits, or not at all. Limits, not a sandbox.</summary>
     JobObject,
+    /// <summary>T-FIE-59, opt-in and unverified until independent review: the worker starts under the macOS Seatbelt sandbox, or not at all. Trusted workers only.</summary>
+    Seatbelt,
 }
 
 public static class WorkerIsolationSetting
@@ -27,14 +29,15 @@ public static class WorkerIsolationSetting
     /// <summary>The environment variable that selects the mode, as in <c>FIERI_WORKER_ISOLATION=mxc</c>.</summary>
     public const string EnvironmentVariable = "FIERI_WORKER_ISOLATION";
 
-    /// <summary>Unset or empty means <see cref="WorkerIsolation.Default"/>; "default", "mxc", "bwrap" and "jobobject" are accepted; anything else throws.</summary>
+    /// <summary>Unset or empty means <see cref="WorkerIsolation.Default"/>; "default", "mxc", "bwrap", "jobobject" and "seatbelt" are accepted; anything else throws.</summary>
     public static WorkerIsolation Parse(string? value) => value?.Trim().ToLowerInvariant() switch
     {
         null or "" or "default" => WorkerIsolation.Default,
         "mxc" => WorkerIsolation.Mxc,
         "bwrap" => WorkerIsolation.Bwrap,
         "jobobject" => WorkerIsolation.JobObject,
-        _ => throw new ArgumentException($"Unknown WorkerIsolation '{value}'; expected 'default', 'mxc', 'bwrap' or 'jobobject'.", nameof(value)),
+        "seatbelt" => WorkerIsolation.Seatbelt,
+        _ => throw new ArgumentException($"Unknown WorkerIsolation '{value}'; expected 'default', 'mxc', 'bwrap', 'jobobject' or 'seatbelt'.", nameof(value)),
     };
 }
 
@@ -279,6 +282,9 @@ public sealed record WorkerStartResult(IWorkerProcess? Worker, string? Refusal, 
 /// limits, then starts the worker in a Job Object; it never falls back to any other launch.
 /// T-FIE-53: a Win32 or I/O failure creating the job or assigning the worker is a jobobject refusal
 /// with no worker left running; any other exception propagates.
+/// T-FIE-59: Seatbelt mode refuses on a host that is not macOS, then refuses a worker not marked
+/// trusted, then builds the worker policy and starts the worker through sandbox-exec with Fieri's own
+/// SBPL profile and ulimits. No refusal falls back to bwrap, MXC, a Job Object or a plain process.
 /// </summary>
 public sealed class IsolatedWorkerStarter(
     WorkerIsolation isolation,
@@ -287,7 +293,8 @@ public sealed class IsolatedWorkerStarter(
     string workerFileName,
     IReadOnlyList<string> workerArguments,
     BwrapSandbox? bwrapSandbox = null,
-    JobObjectIsolation? jobObjectIsolation = null)
+    JobObjectIsolation? jobObjectIsolation = null,
+    SeatbeltIsolation? seatbeltIsolation = null)
 {
     public WorkerIsolation Isolation { get; } = isolation;
 
@@ -305,6 +312,8 @@ public sealed class IsolatedWorkerStarter(
             return StartBwrap(bwrapSandbox ?? new BwrapSandbox(), configuration, workerRoot, options, limits);
         if (Isolation == WorkerIsolation.JobObject)
             return StartJobObject(jobObjectIsolation ?? new JobObjectIsolation(), configuration, workerRoot, options, limits);
+        if (Isolation == WorkerIsolation.Seatbelt)
+            return StartSeatbelt(seatbeltIsolation ?? new SeatbeltIsolation(), configuration, workerRoot, options, limits);
         if (Isolation != WorkerIsolation.Mxc)
             return new WorkerStartResult(null, $"WorkerIsolation={Isolation} is not a known mode; the worker was not started.", null);
 
@@ -319,6 +328,23 @@ public sealed class IsolatedWorkerStarter(
                 " or put 'mxc' on PATH). The worker was not started and Fieri does not fall back to an unisolated launch.", policy);
 
         return new WorkerStartResult(launcher.Start(MxcPolicy.ToJson(policy), workerFileName, workerArguments, configuration), null, policy);
+    }
+
+    WorkerStartResult StartSeatbelt(SeatbeltIsolation seatbelt, WorkerConfiguration configuration, string workerRoot, WorkerExecutionOptions? options, WorkerProcessLimits? limits)
+    {
+        var decision = seatbelt.Decide();
+        if (!decision.Allowed)
+            return new WorkerStartResult(null, decision.Error, null);
+
+        WorkerPolicy policy;
+        try { policy = WorkerPolicy.Build(workerRoot, options, limits); }
+        catch (WorkerPolicyException ex) { return new WorkerStartResult(null, $"WorkerIsolation=seatbelt refused: {ex.Message} The worker was not started.", null); }
+
+        IReadOnlyList<string> arguments;
+        try { arguments = SeatbeltProfile.ToArguments(policy, workerFileName, workerArguments, seatbelt.ReadOnlyPaths, seatbelt.HomeDirectories); }
+        catch (WorkerPolicyException ex) { return new WorkerStartResult(null, $"WorkerIsolation=seatbelt refused: {ex.Message} The worker was not started.", policy); }
+
+        return new WorkerStartResult(seatbelt.CreateLauncher(arguments).Start(configuration), null, policy);
     }
 
     WorkerStartResult StartJobObject(JobObjectIsolation jobObject, WorkerConfiguration configuration, string workerRoot, WorkerExecutionOptions? options, WorkerProcessLimits? limits)

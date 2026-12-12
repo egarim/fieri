@@ -176,7 +176,7 @@ What it does not show: cross-process cost (no `fieri-mcp` process is started; st
 dotnet src/Fieri.Cli/bin/Release/net10.0/Fieri.Cli.dll bench --direct --warmup 0 --repeat 1
 ```
 
-`--direct` runs the usual three cases (and the extended ones with `--extended`), then takes the command lines from the built-in self-check plan, each step's `command` followed by its `argv` (`dotnet restore Fieri.slnx`, `dotnet build Fieri.slnx -c Release`, `dotnet test Fieri.slnx -c Release`), and runs them directly as OS processes in the repository root, one after the other, with the same `--warmup` and `--repeat`. There is no preflight, executor, TRX logger or evidence, and no shell. Their output is read and dropped, and they get the same `MSBUILDDISABLENODEREUSE`, `DOTNET_CLI_TELEMETRY_OPTOUT` and `DOTNET_NOLOGO` settings the Fieri process runner sets. A command that exits nonzero stops the bench with exit code 1, as a failing case does. Progress for this part is the stderr line `fieri bench: self-check-direct: …`.
+`--direct` runs the usual three cases (and the extended ones with `--extended`), then takes the command lines from the built-in self-check plan, each step's `command` followed by its `argv` (`dotnet restore Fieri.slnx`, `dotnet build Fieri.slnx -c Release`, `dotnet test Fieri.slnx -c Release`), and runs them directly as OS processes in the repository root, one after the other, with the same `--warmup` and `--repeat`. There is no preflight, executor, TRX logger or evidence, and no shell (since T-FIE-61 the direct `dotnet test` does get the TRX logger; see the next section). Their output is read and dropped, and they get the same `MSBUILDDISABLENODEREUSE`, `DOTNET_CLI_TELEMETRY_OPTOUT` and `DOTNET_NOLOGO` settings the Fieri process runner sets. A command that exits nonzero stops the bench with exit code 1, as a failing case does. Progress for this part is the stderr line `fieri bench: self-check-direct: …`.
 
 The JSON gets one more top-level key, `overhead`: `commandCount`, `commands` (`step`, `argv`, `exitCode` of the last timed run), `warmup`, `repeat`, `directMedianMs`, `directP95Ms`, `directSamplesMs`, `throughFieriMedianMs` (the `self-check` case's median), `overheadMs` (that median minus `directMedianMs`) and `overheadRatio` (that median divided by `directMedianMs`).
 
@@ -196,3 +196,37 @@ The command above, run on 11 December 2026 at commit `a059c16494d7cb3da70f767a91
 The default cases in the same run: `echo-10` 35.47 ms, `self-check` 38174.055 ms, `direct-echo-10` 10.187 ms (one cold sample each).
 
 What this shows, for this run only: the self-check plan through Fieri took about 1.2 s (3.4 %) longer than the same three commands started directly. What it does not show: the executor's own cost. This is one cold sample of each side. The through-Fieri side ran first, so it met any cold caches. Its `dotnet test` also writes a TRX file (`--logger trx`), which the direct side does not. The run-to-run spread of `dotnet restore`, `build` and `test` (see the 43.5 s and 48.1 s self-check medians of the same code above) is larger than this difference. A trustworthy overhead figure is still a known gap: it needs warm, repeated samples, `--repeat` above 1, on more than one machine.
+
+## Paired `bench --direct`: alternating pairs, TRX on both sides, a noise verdict (T-FIE-61)
+
+The T-FIE-57 run above compared one cold through-Fieri sample with one direct sample taken after it, and only the Fieri side wrote a TRX file. Since T-FIE-61 `--direct` measures the two sides as pairs:
+
+- After the usual cases, `--warmup` untimed pairs and then `--repeat` timed pairs run. In each pair one side runs the self-check plan through the `PlanExecutor` with `Fieri.Process.Run` (no evidence file), and the other runs the same three commands directly. Pair 1 runs Fieri then direct, pair 2 direct then Fieri, and so on (`Bench.PairOrder`), so each side goes first equally often and drift or warm caches do not favour one side. The stderr progress line is `fieri bench: self-check-paired: …`.
+- The direct `dotnet test` gets the TRX logger and results directory the Fieri process runner adds (`TestResultsLayout.BuildArguments`), under a temporary folder that is removed after each run, and its TRX is read with `TrxParser`. Both sides now do the same work.
+- `overhead.paired` holds `pairs`, `warmup`, `order`, `fieriSamplesMs`, `directSamplesMs`, `diffSamplesMs` (Fieri minus direct, per pair), `medians` (`fieriMs`, `directMs`, `diffMs`), `diffMin`, `diffMax`, `noiseMs` (the median absolute deviation of the differences), `minPairs`, `noiseFactor`, `verdict` and `directTrx` (the TRX status and totals of the last direct run).
+- `verdict` (`OverheadVerdict`): `too-few-samples` below 3 pairs; `within-noise` when |median difference| ≤ 2 × `noiseMs`; otherwise `overhead` (Fieri slower) or `faster` (Fieri faster).
+- The T-FIE-57 keys stay. With pairs, `directMedianMs`, `directP95Ms` and `directSamplesMs` are the direct side of the pairs, and `overheadMs` and `overheadRatio` still use the separate `self-check` case's median, so they are not paired. Read `overhead.paired`.
+
+### One real paired run
+
+```sh
+dotnet src/Fieri.Cli/bin/Release/net10.0/Fieri.Cli.dll bench --direct
+```
+
+Run on 12 December 2026 at commit `8ff3118ccc8c72c7f3cc5d556a28cb34260c4dba` (the T-FIE-61 code, nothing uncommitted), Release build, from the repository root, with the defaults `--warmup 1 --repeat 5`. It exited 0 after 11 min 12 s. Environment: `sdk` `10.0.116`, `os` `Ubuntu 24.04.4 LTS`, `arch` `X64`, `machine` `00db33fec74e` (a container). Values are copied from the printed JSON:
+
+| Field | Value |
+|---|---|
+| `pairs` | 5 (after 1 warm-up pair) |
+| `fieriSamplesMs` | 38354.454, 37811.952, 36334.114, 37523.448, 39120.979 |
+| `directSamplesMs` | 37003.711, 35334.603, 38852.221, 39666.12, 39770.638 |
+| `diffSamplesMs` | 1350.743, 2477.349, -2518.107, -2142.672, -649.659 |
+| `medians` | `fieriMs` 37811.952, `directMs` 38852.221, `diffMs` -649.659 |
+| `diffMin` / `diffMax` | -2518.107 / 2477.349 |
+| `noiseMs` | 1868.448 |
+| `verdict` | `within-noise` |
+| `directTrx` | `read`: 661 total, 653 passed, 0 failed, 8 skipped, no totals mismatch |
+
+The commands all exited 0. The same run's `self-check` case had a median of 36337.013 ms over 5 samples. The unpaired T-FIE-57 keys gave `overheadMs` -2515.208 and `overheadRatio` 0.935. That figure says Fieri was 2.5 s faster, which only shows how far an unpaired comparison can move: the self-check case ran minutes before the direct runs.
+
+What this shows, for this run only: on this machine, with the TRX logger on both sides, the difference between running the self-check plan through Fieri and running its commands directly was within the pair-to-pair noise. The median difference was -0.65 s against a noise of 1.87 s, and the differences ranged from -2.5 s to +2.5 s, with Fieri slower in 2 of the 5 pairs. What it does not show: an overhead figure below about 3.7 s (2 × `noiseMs`) on this machine, any other machine, or the executor's cost on plans other than the self-check. Five pairs are few; a larger `--repeat` narrows `noiseMs` only if the build and test times themselves are steady.

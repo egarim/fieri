@@ -544,3 +544,25 @@ test file that does not exist, or (for T-FIE-39 and T-FIE-42) stops saying unrev
 | T-FIE-57 | docs (README, AUDIT, ROADMAP, PERFORMANCE, this section) and `ReadmeClaimsTests` | implemented, tested |
 
 - Not done: a trustworthy overhead figure. The one run is a single cold sample on one machine, smaller than the run-to-run noise of `dotnet restore`, `build` and `test`, and the Fieri side adds `--logger trx` to the test step. No test runs the real self-check commands directly, because `dotnet test` would then run the suite inside itself.
+
+## T-FIE-61: paired `bench --direct`, TRX on both sides, a noise verdict
+
+- State: implemented and tested. `fieri bench --direct` times `--repeat` alternating pairs after `--warmup` untimed ones: the self-check plan through the `PlanExecutor` and `Fieri.Process.Run`, and the same commands directly, Fieri first in even pairs and direct first in odd pairs. The direct `dotnet test` gets the same TRX logger and results directory as the Fieri side, and its TRX is read. `overhead.paired` adds `pairs`, the per-pair samples, `medians`, `diffMin`, `diffMax`, `noiseMs` (MAD of the Fieri-minus-direct differences), a `verdict` (`too-few-samples`, `within-noise`, `overhead`, `faster`) and `directTrx`. Every T-FIE-57 key is kept with its meaning. `src/Fieri.Cli/Program.cs` and `src/Fieri.Core` are unchanged. One real paired run is recorded in `docs/PERFORMANCE.md` (commit 8ff3118, 5 pairs, `within-noise`). It is from one machine, so this entry claims no benchmark state.
+- Code: `src/Fieri.Cli/Bench.cs` (`Bench.RunDirectAsync`, `Bench.RunPairsAsync`, `Bench.PairOrder`, `Bench.PairedJson`, `Bench.RunDirectSideAsync`, `Bench.SelfCheckPairRunner`, `IBenchPairRunner`, `PairStats`, `OverheadVerdict`); `README.md`, `docs/AUDIT.md`, `docs/ROADMAP.md`, `docs/PERFORMANCE.md`, `docs/HANDOVER-T-FIE-61.md`.
+- Tests: `BenchPairedTests` (`tests/Fieri.Tests/BenchPairedTests.cs`, 6 tests), `BenchDirectTests.LegacyOverheadKeysRemainAlongsidePaired`, `ReadmeClaimsTests.ReadmeDescribesPairedDirectBench`.
+- Evidence (.NET SDK 10.0.116, Linux x86_64, Ubuntu 24.04.4 LTS, container `00db33fec74e`; commit 8ff3118 plus the T-FIE-61 docs), from the repository root:
+  - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
+  - Run: `dotnet test Fieri.slnx -c Release`: Passed: 653, Failed: 0, Skipped: 8, Total: 661. The 8 skipped are the 5 Windows Job Object tests and the 3 live bwrap tests (their own probe-based skips).
+  - Run: `dotnet test tests/Fieri.Tests/Fieri.Tests.csproj -c Release --no-build --filter "FullyQualifiedName~BenchPairedTests"`: Passed: 6, Failed: 0, Skipped: 0, Total: 6.
+  - Run: `... --filter "FullyQualifiedName~BenchDirectTests"`: Passed: 8, Failed: 0, Skipped: 0, Total: 8.
+  - Run: `... --filter "FullyQualifiedName~ReadmeClaimsTests"`: Passed: 7, Failed: 0, Skipped: 0, Total: 7.
+  - Run: `... --filter "FullyQualifiedName~ImplementationStatusTests"`: Passed: 24, Failed: 0, Skipped: 0, Total: 24.
+  - `dotnet src/Fieri.Cli/bin/Release/net10.0/Fieri.Cli.dll bench --direct` at 8ff3118: exit 0. Medians: Fieri 37811.952 ms, direct 38852.221 ms, diff -649.659 ms. `diffMin` -2518.107, `diffMax` 2477.349, `noiseMs` 1868.448, verdict `within-noise`. The direct TRX was `read`: 661 total, 653 passed, 8 skipped.
+
+| Slice | Part | State |
+|---|---|---|
+| T-FIE-61 | paired `bench --direct` (`Bench.RunPairsAsync`, `PairStats`, `OverheadVerdict`, direct-side TRX) | implemented, tested |
+| T-FIE-61 | `BenchPairedTests` (6), `BenchDirectTests` (+1), `ReadmeClaimsTests` (+1) | implemented, tested |
+| T-FIE-61 | docs (README, AUDIT, ROADMAP, PERFORMANCE, HANDOVER, this section) | implemented, tested |
+
+- Not done: paired runs on more than one machine; an overhead figure below the build-and-test noise (about 3.7 s, 2 × `noiseMs`, on this machine). `ImplementationStatusTests` does not list T-FIE-61: that test file is outside this task's paths.

@@ -9,6 +9,7 @@ namespace Fieri.Tests;
 // directly (no Fieri preflight, executor or evidence) and reports an overhead object. The direct runs below
 // start real processes; no test runs the real self-check commands directly, because `dotnet test` would then
 // run this suite inside itself.
+// T-FIE-61: the T-FIE-57 keys stay, with the same values, next to the added `overhead.paired`.
 public sealed class BenchDirectTests : IDisposable
 {
     readonly string directory = Directory.CreateTempSubdirectory("fieri-bench-direct-").FullName;
@@ -107,6 +108,50 @@ public sealed class BenchDirectTests : IDisposable
         var plan = PlanCodec.Parse("""{"steps":[{"id":"e","capability":"echo","arguments":{"message":"x"}}]}""");
         var ex = Assert.Throws<BenchFailedException>(() => Bench.DirectCommands(plan));
         Assert.Contains("Fieri.Process.Run", ex.Message);
+    }
+
+    // T-FIE-61: the T-FIE-57 keys of the overhead object, as T-FIE-57 emitted them.
+    static readonly string[] LegacyOverheadKeys =
+        ["commandCount", "commands", "warmup", "repeat", "directMedianMs", "directP95Ms", "directSamplesMs", "throughFieriMedianMs", "overheadMs", "overheadRatio"];
+
+    // T-FIE-61: every T-FIE-57 key keeps its name and meaning next to `paired`, the one object added, both when the
+    // timed runs are pairs (the self-check plan, here with a recording pair runner) and when they are not (a plan
+    // Fieri.Process.Run refuses, such as echo, is timed directly alone and `paired` is null).
+    [Fact]
+    public async Task LegacyOverheadKeysRemainAlongsidePaired()
+    {
+        const double throughFieri = 100000;
+        var plan = Bench.SelfCheckPlan();
+        var runner = new RecordingPairRunner(3, fieriDelayMs: 2, directDelayMs: 5);
+        var overhead = await Bench.RunDirectAsync(plan, throughFieri, 0, 3, RepoRoot(), runner, TextWriter.Null, CancellationToken.None);
+
+        Assert.Equal([.. LegacyOverheadKeys, "paired"], overhead.Select(p => p.Key).ToArray());
+        Assert.Equal(["paired"], overhead.Where(p => p.Value is JsonObject).Select(p => p.Key).ToArray());
+        Assert.Equal(3, overhead["commandCount"]!.GetValue<int>());
+        var commands = overhead["commands"]!.AsArray();
+        Assert.Equal(["restore", "build", "test"], commands.Select(c => c!["step"]!.GetValue<string>()).ToArray());
+        // argv is the plan's command line, without the TRX logger arguments the direct side adds to dotnet test.
+        Assert.Equal(Bench.DirectCommands(plan).Select(c => string.Join(' ', c.Argv)),
+            commands.Select(c => string.Join(' ', c!["argv"]!.AsArray().Select(a => a!.GetValue<string>()))));
+        Assert.All(commands, c => Assert.Equal(0, c!["exitCode"]!.GetValue<int>()));
+        Assert.Equal(0, overhead["warmup"]!.GetValue<int>());
+        Assert.Equal(3, overhead["repeat"]!.GetValue<int>());
+        var samples = overhead["directSamplesMs"]!.AsArray().Select(s => s!.GetValue<double>()).ToArray();
+        Assert.Equal(3, samples.Length);
+        // The direct samples are the direct side of the pairs.
+        Assert.Equal(samples, overhead["paired"]!["directSamplesMs"]!.AsArray().Select(s => s!.GetValue<double>()).ToArray());
+        var median = overhead["directMedianMs"]!.GetValue<double>();
+        Assert.Equal(Bench.Median(samples), median);
+        Assert.Equal(Bench.Percentile(samples, 95), overhead["directP95Ms"]!.GetValue<double>());
+        Assert.Equal(throughFieri, overhead["throughFieriMedianMs"]!.GetValue<double>());
+        Assert.Equal(Math.Round(throughFieri - median, 3), overhead["overheadMs"]!.GetValue<double>());
+        Assert.Equal(Math.Round(throughFieri / median, 3), overhead["overheadRatio"]!.GetValue<double>());
+
+        var alone = await Bench.RunDirectAsync(ProcessPlan("echo", "direct-bench"), throughFieri, 0, 2, directory, TextWriter.Null, CancellationToken.None);
+        Assert.Equal([.. LegacyOverheadKeys, "paired"], alone.Select(p => p.Key).ToArray());
+        Assert.Null(alone["paired"]);
+        Assert.Equal(2, alone["directSamplesMs"]!.AsArray().Count);
+        Assert.Equal(Math.Round(throughFieri - alone["directMedianMs"]!.GetValue<double>(), 3), alone["overheadMs"]!.GetValue<double>());
     }
 
     [Fact]

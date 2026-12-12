@@ -24,6 +24,9 @@ public sealed record BenchCase(string Name, int Steps, int Warmup, int Repeat, d
 /// <c>result</c> = <c>Passed</c>: a case that fails throws <see cref="BenchFailedException"/> and is never reported.
 /// T-FIE-57: <c>--direct</c> adds an <c>overhead</c> key (see <see cref="RunDirectAsync"/>): the self-check plan's
 /// commands run directly, without Fieri, and their median is set against the <c>self-check</c> case's median.
+/// T-FIE-61: those direct runs are timed as alternating pairs with the plan through Fieri (<see cref="RunPairsAsync"/>),
+/// <c>dotnet test</c> gets the TRX logger on both sides, and <c>overhead.paired</c> carries <see cref="PairStats"/> and an
+/// <see cref="OverheadVerdict"/>.
 /// </summary>
 public static class Bench
 {
@@ -74,7 +77,10 @@ public static class Bench
           --direct     also run the self-check plan's commands (command followed by argv) directly, without
                        Fieri, with the same warm-up and repeat, and add an 'overhead' object: commandCount, each
                        command's argv and exit code, the direct timings, and the self-check median minus the
-                       direct median (overheadMs) and their ratio
+                       direct median (overheadMs) and their ratio. The timed runs are N alternating pairs
+                       (Fieri then direct, direct then Fieri, ...); dotnet test gets a TRX logger on both
+                       sides. 'overhead.paired' holds the per-pair samples, medians, diffMin, diffMax,
+                       noiseMs (MAD of the Fieri-minus-direct differences) and a verdict: {string.Join(", ", OverheadVerdict.All)}
           --help       show this help
         """;
 
@@ -262,17 +268,49 @@ public static class Bench
     /// direct median) and <c>overheadRatio</c>; otherwise those three are null.
     /// The CLI calls this only with the built-in self-check plan; it never runs a plan from a file.
     /// </summary>
-    public static async Task<JsonObject> RunDirectAsync(Plan plan, double? throughFieriMedianMs, int warmup, int repeat, string root, TextWriter log, CancellationToken token)
+    /// <remarks>
+    /// T-FIE-61: when the plan passes the <c>Fieri.Process.Run</c> preflight in <paramref name="root"/> (the CLI's
+    /// self-check plan does), the timed runs are <paramref name="repeat"/> alternating pairs (see <see cref="RunPairsAsync"/>):
+    /// one side runs the plan through the <see cref="PlanExecutor"/> with a <see cref="ProcessToolRunner"/>, the other runs
+    /// the same commands directly; the legacy direct timings are then the direct side of those pairs, and the object gets
+    /// <c>paired</c> (see <see cref="PairedJson"/>). A plan the preflight refuses cannot run through Fieri, so its commands
+    /// are timed alone as before and <c>paired</c> is null.
+    /// </remarks>
+    public static Task<JsonObject> RunDirectAsync(Plan plan, double? throughFieriMedianMs, int warmup, int repeat, string root, TextWriter log, CancellationToken token)
+    {
+        root = Path.GetFullPath(root);
+        var pairs = ProcessCapability.Preflight(plan, root) is null ? new SelfCheckPairRunner(plan, root, new ProcessToolRunner(log)) : null;
+        return RunDirectAsync(plan, throughFieriMedianMs, warmup, repeat, root, pairs, log, token);
+    }
+
+    /// <summary>
+    /// T-FIE-61: as <see cref="RunDirectAsync(Plan, double?, int, int, string, TextWriter, CancellationToken)"/>, with the pair
+    /// runner given. With <paramref name="pairs"/> null the direct commands are timed alone and <c>paired</c> is null.
+    /// Every T-FIE-57 key keeps its name and meaning; <c>paired</c> is the only key added.
+    /// </summary>
+    public static async Task<JsonObject> RunDirectAsync(Plan plan, double? throughFieriMedianMs, int warmup, int repeat, string root, IBenchPairRunner? pairs, TextWriter log, CancellationToken token)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(warmup);
         ArgumentOutOfRangeException.ThrowIfLessThan(repeat, 1);
         root = Path.GetFullPath(root);
         var commands = DirectCommands(plan);
         var exitCodes = new int[commands.Count];
-        var timing = await MeasureAsync(DirectCase, commands.Count, warmup, repeat, log, async () =>
+        BenchCase timing;
+        JsonObject? paired = null;
+        if (pairs is null)
         {
-            for (var i = 0; i < commands.Count; i++) exitCodes[i] = await DirectCommandAsync(commands[i], root, token);
-        }, token);
+            timing = await MeasureAsync(DirectCase, commands.Count, warmup, repeat, log, async () =>
+            {
+                exitCodes = (await RunDirectCommandsAsync(commands, root, token)).ExitCodes;
+            }, token);
+        }
+        else
+        {
+            var run = await RunPairsAsync(pairs, warmup, repeat, log, token);
+            exitCodes = run.LastDirect.ExitCodes;
+            timing = new BenchCase(DirectCase, commands.Count, warmup, repeat, Median(run.DirectMs), Percentile(run.DirectMs, 95), run.DirectMs);
+            paired = PairedJson(run, warmup);
+        }
         double? overhead = throughFieriMedianMs is { } fieri ? Math.Round(fieri - timing.MedianMs, 3) : null;
         double? ratio = throughFieriMedianMs is { } f && timing.MedianMs > 0 ? Math.Round(f / timing.MedianMs, 3) : null;
         return new JsonObject
@@ -282,7 +320,7 @@ public static class Bench
             {
                 ["step"] = c.StepId,
                 ["argv"] = new JsonArray(c.Argv.Select(a => (JsonNode)a!).ToArray()),
-                ["exitCode"] = exitCodes[i],
+                ["exitCode"] = i < exitCodes.Length ? exitCodes[i] : null,
             }).ToArray()),
             ["warmup"] = timing.Warmup,
             ["repeat"] = timing.Repeat,
@@ -292,33 +330,195 @@ public static class Bench
             ["throughFieriMedianMs"] = throughFieriMedianMs,
             ["overheadMs"] = overhead,
             ["overheadRatio"] = ratio,
+            ["paired"] = paired,
         };
     }
 
     public const string DirectCase = "self-check-direct";
 
+    /// <summary>T-FIE-61: the stderr progress name of the paired measurement.</summary>
+    public const string PairedCase = "self-check-paired";
+
     /// <summary>T-FIE-57: the built-in self-check plan (the one <c>fieri self-check</c> runs), parsed; <c>--direct</c> takes its commands from it.</summary>
     public static Plan SelfCheckPlan() => PlanCodec.Parse(Program.SelfCheckPlan);
 
-    static async Task<int> DirectCommandAsync(BenchDirectCommand command, string root, CancellationToken token)
+    /// <summary>
+    /// T-FIE-61: the order of the two sides in pair <paramref name="pairIndex"/> (0-based): Fieri first in even pairs,
+    /// direct first in odd pairs, so four pairs run Fieri, direct, direct, Fieri, Fieri, direct, direct, Fieri. Each side
+    /// goes first equally often, so a warm-cache or drift advantage of the second slot falls on both sides alike.
+    /// </summary>
+    public static BenchSide[] PairOrder(int pairIndex) =>
+        pairIndex % 2 == 0 ? [BenchSide.Fieri, BenchSide.Direct] : [BenchSide.Direct, BenchSide.Fieri];
+
+    /// <summary>
+    /// T-FIE-61: runs <paramref name="warmup"/> untimed pairs and then <paramref name="pairs"/> timed pairs, each in the
+    /// order of <see cref="PairOrder"/>, timing each side with a <see cref="Stopwatch"/>. The samples are kept by pair, so
+    /// <c>FieriMs[i] - DirectMs[i]</c> is the difference of pair i. A side that fails throws, as a failing case does.
+    /// </summary>
+    public static async Task<BenchPairedRun> RunPairsAsync(IBenchPairRunner runner, int warmup, int pairs, TextWriter log, CancellationToken token)
     {
-        var start = new ProcessStartInfo(command.Argv[0])
+        ArgumentNullException.ThrowIfNull(runner);
+        ArgumentOutOfRangeException.ThrowIfNegative(warmup);
+        ArgumentOutOfRangeException.ThrowIfLessThan(pairs, 1);
+        await log.WriteLineAsync($"fieri bench: {PairedCase}: {warmup} warm-up pairs, {pairs} timed pairs, alternating order");
+        var fieri = new double[pairs];
+        var direct = new double[pairs];
+        BenchDirectRun? lastDirect = null;
+        for (var i = 0; i < warmup + pairs; i++)
+        {
+            foreach (var side in PairOrder(i))
+            {
+                token.ThrowIfCancellationRequested();
+                var watch = Stopwatch.StartNew();
+                if (side == BenchSide.Fieri) await runner.RunFieriAsync(token);
+                else lastDirect = await runner.RunDirectAsync(token);
+                var ms = Math.Round(watch.Elapsed.TotalMilliseconds, 3);
+                if (i < warmup) continue;
+                if (side == BenchSide.Fieri) fieri[i - warmup] = ms;
+                else direct[i - warmup] = ms;
+            }
+        }
+        return new BenchPairedRun(fieri, direct, lastDirect!);
+    }
+
+    /// <summary>
+    /// T-FIE-61: the <c>overhead.paired</c> object: <c>pairs</c>, <c>warmup</c>, <c>order</c>, the per-pair
+    /// <c>fieriSamplesMs</c>, <c>directSamplesMs</c> and <c>diffSamplesMs</c> (Fieri minus direct), <c>medians</c>
+    /// (<c>fieriMs</c>, <c>directMs</c>, <c>diffMs</c>), <c>diffMin</c>, <c>diffMax</c>, <c>noiseMs</c>, the verdict rule
+    /// (<c>minPairs</c>, <c>noiseFactor</c>), the <c>verdict</c> and <c>directTrx</c> (what the TRX of the last direct
+    /// side held; null when the plan has no test step or the runner reads none).
+    /// </summary>
+    public static JsonObject PairedJson(BenchPairedRun run, int warmup)
+    {
+        var stats = PairStats.Compute(run.FieriMs, run.DirectMs);
+        return new JsonObject
+        {
+            ["pairs"] = stats.Pairs,
+            ["warmup"] = warmup,
+            ["order"] = PairOrderDescription,
+            ["fieriSamplesMs"] = new JsonArray(run.FieriMs.Select(s => (JsonNode)s).ToArray()),
+            ["directSamplesMs"] = new JsonArray(run.DirectMs.Select(s => (JsonNode)s).ToArray()),
+            ["diffSamplesMs"] = new JsonArray(stats.DiffsMs.Select(s => (JsonNode)s).ToArray()),
+            ["medians"] = new JsonObject { ["fieriMs"] = stats.FieriMedianMs, ["directMs"] = stats.DirectMedianMs, ["diffMs"] = stats.DiffMedianMs },
+            ["diffMin"] = stats.DiffMinMs,
+            ["diffMax"] = stats.DiffMaxMs,
+            ["noiseMs"] = stats.NoiseMs,
+            ["minPairs"] = OverheadVerdict.MinPairs,
+            ["noiseFactor"] = OverheadVerdict.NoiseFactor,
+            ["verdict"] = OverheadVerdict.Classify(stats),
+            ["directTrx"] = run.LastDirect.Trx?.StatusJson(),
+        };
+    }
+
+    public const string PairOrderDescription = "fieri-direct on even pairs, direct-fieri on odd pairs";
+
+    /// <summary>
+    /// T-FIE-61: the direct side of one run: the commands, one after the other, as OS processes in <paramref name="root"/>,
+    /// with no preflight, executor or evidence and no shell. A <c>dotnet test</c> command gets the same TRX logger and
+    /// results directory the Fieri process runner adds (<see cref="TestResultsLayout.BuildArguments"/>), under
+    /// <paramref name="outputFolder"/>, and that TRX is read with <see cref="TrxParser.ParseDirectory"/>. The first command
+    /// that exits nonzero ends the run; the result then names it in <see cref="BenchDirectRun.Failure"/>. Nothing throws
+    /// for a nonzero exit; a command that does not start throws <see cref="BenchFailedException"/>.
+    /// </summary>
+    public static async Task<BenchDirectRun> RunDirectSideAsync(IReadOnlyList<BenchDirectCommand> commands, string root, string outputFolder, CancellationToken token)
+    {
+        var exitCodes = new List<int>();
+        var ranTests = false;
+        string? failure = null;
+        foreach (var command in commands)
+        {
+            string[] argv = command.Argv;
+            if (IsDotnetTest(command))
+            {
+                ranTests = true;
+                argv = [command.Argv[0], .. TestResultsLayout.BuildArguments(new ProcessInvocation(command.Argv[0], command.Argv[1..], root), outputFolder)];
+            }
+            var (exitCode, errorText) = await DirectCommandAsync(command, argv, root, token);
+            exitCodes.Add(exitCode);
+            if (exitCode != 0)
+            {
+                failure = $"step '{command.StepId}': {string.Join(' ', command.Argv)} exited {exitCode}: {errorText}";
+                break;
+            }
+        }
+        var trx = ranTests ? TrxParser.ParseDirectory(TestResultsLayout.ResultsDirectory(outputFolder), root) : null;
+        return new BenchDirectRun([.. exitCodes], trx, failure);
+    }
+
+    // One timed direct run: a fresh output folder only when a test command needs one (as the Fieri runner does),
+    // removed afterwards. A failing command stops the bench.
+    static async Task<BenchDirectRun> RunDirectCommandsAsync(IReadOnlyList<BenchDirectCommand> commands, string root, CancellationToken token)
+    {
+        var outputFolder = commands.Any(IsDotnetTest) ? Directory.CreateTempSubdirectory("fieri-direct-").FullName : null;
+        try
+        {
+            var run = await RunDirectSideAsync(commands, root, outputFolder ?? root, token);
+            if (run.Failure is not null) throw new BenchFailedException(DirectCase, run.Failure);
+            return run;
+        }
+        finally
+        {
+            if (outputFolder is not null) try { Directory.Delete(outputFolder, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    static bool IsDotnetTest(BenchDirectCommand command) =>
+        command.Argv.Length > 1 && command.Argv[1] == "test" &&
+        Path.GetFileNameWithoutExtension(command.Argv[0]).Equals("dotnet", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// T-FIE-61: the pair runner <c>fieri bench --direct</c> uses: the Fieri side executes <paramref name="plan"/> through
+    /// the <see cref="PlanExecutor"/> with <c>Fieri.Process.Run</c> on <paramref name="processes"/> (no evidence file is
+    /// written), the direct side runs the plan's commands directly with a TRX logger on <c>dotnet test</c>.
+    /// </summary>
+    public sealed class SelfCheckPairRunner : IBenchPairRunner
+    {
+        readonly Plan plan;
+        readonly string root;
+        readonly PlanExecutor executor;
+        readonly IReadOnlyList<BenchDirectCommand> commands;
+        readonly EffectRights rights;
+
+        public SelfCheckPairRunner(Plan plan, string root, IProcessRunner processes)
+        {
+            this.plan = plan;
+            this.root = Path.GetFullPath(root);
+            if (ProcessCapability.Preflight(plan, this.root) is { } rejected) throw new BenchFailedException(PairedCase, rejected);
+            commands = DirectCommands(plan);
+            var registry = new CapabilityRegistry();
+            ProcessCapability.Register(registry, processes, this.root);
+            executor = new PlanExecutor(registry);
+            rights = new EffectRights(this.root, false);
+        }
+
+        public async Task RunFieriAsync(CancellationToken token)
+        {
+            var evidence = await executor.ExecuteAsync(plan, null, rights, token);
+            if (!evidence.Succeeded) throw new BenchFailedException(PairedCase, $"Fieri side: {evidence.Status}: {evidence.Error}");
+        }
+
+        public Task<BenchDirectRun> RunDirectAsync(CancellationToken token) => RunDirectCommandsAsync(commands, root, token);
+    }
+
+    static async Task<(int ExitCode, string Error)> DirectCommandAsync(BenchDirectCommand command, string[] argv, string root, CancellationToken token)
+    {
+        var start = new ProcessStartInfo(argv[0])
         {
             WorkingDirectory = root,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
         };
-        foreach (var argument in command.Argv.Skip(1)) start.ArgumentList.Add(argument);
+        foreach (var argument in argv.Skip(1)) start.ArgumentList.Add(argument);
         start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
         start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
         start.Environment["DOTNET_NOLOGO"] = "1";
         Process? process;
         try { process = Process.Start(start); }
-        catch (System.ComponentModel.Win32Exception ex) { throw new BenchFailedException(DirectCase, $"step '{command.StepId}': {command.Argv[0]} did not start: {ex.Message}"); }
+        catch (System.ComponentModel.Win32Exception ex) { throw new BenchFailedException(DirectCase, $"step '{command.StepId}': {argv[0]} did not start: {ex.Message}"); }
         using (process)
         {
-            if (process is null) throw new BenchFailedException(DirectCase, $"step '{command.StepId}': {command.Argv[0]} did not start.");
+            if (process is null) throw new BenchFailedException(DirectCase, $"step '{command.StepId}': {argv[0]} did not start.");
             var output = process.StandardOutput.ReadToEndAsync(token);
             var error = process.StandardError.ReadToEndAsync(token);
             try { await process.WaitForExitAsync(token); }
@@ -328,10 +528,7 @@ public static class Bench
                 throw;
             }
             await output;
-            var errorText = (await error).Trim();
-            if (process.ExitCode != 0)
-                throw new BenchFailedException(DirectCase, $"step '{command.StepId}': {string.Join(' ', command.Argv)} exited {process.ExitCode}: {errorText}");
-            return process.ExitCode;
+            return (process.ExitCode, (await error).Trim());
         }
     }
 
@@ -477,6 +674,80 @@ public sealed record BenchOptions(int Warmup, int Repeat, bool Extended, string?
 
 /// <summary>T-FIE-57: one command line <c>fieri bench --direct</c> runs directly: the plan step it came from and its full argv.</summary>
 public sealed record BenchDirectCommand(string StepId, string[] Argv);
+
+/// <summary>T-FIE-61: one side of a <c>bench --direct</c> pair.</summary>
+public enum BenchSide { Fieri, Direct }
+
+/// <summary>T-FIE-61: runs one side of a pair once; <see cref="Bench.RunPairsAsync"/> decides the order and does the timing.</summary>
+public interface IBenchPairRunner
+{
+    /// <summary>The plan through Fieri. Throws when the run fails.</summary>
+    Task RunFieriAsync(CancellationToken token);
+
+    /// <summary>The same commands directly. Throws when the run fails.</summary>
+    Task<BenchDirectRun> RunDirectAsync(CancellationToken token);
+}
+
+/// <summary>T-FIE-61: one direct run: the exit code of each command started, the TRX it wrote (null without a test command) and the failure, if any.</summary>
+public sealed record BenchDirectRun(int[] ExitCodes, TrxReport? Trx, string? Failure);
+
+/// <summary>T-FIE-61: the timed samples of the pairs, by pair index, and the last direct run.</summary>
+public sealed record BenchPairedRun(double[] FieriMs, double[] DirectMs, BenchDirectRun LastDirect);
+
+/// <summary>
+/// T-FIE-61: paired statistics, pure. Pair i's difference is <c>fieri[i] - direct[i]</c> (positive: Fieri was slower in that
+/// pair). The medians are <see cref="Bench.Median"/> of each side and of the differences; <see cref="NoiseMs"/> is the median
+/// absolute deviation (MAD) of the differences from their median, the pair-to-pair spread.
+/// </summary>
+public sealed record PairStats(int Pairs, double FieriMedianMs, double DirectMedianMs, double DiffMedianMs, double DiffMinMs, double DiffMaxMs, double NoiseMs, double[] DiffsMs)
+{
+    public static PairStats Compute(IReadOnlyList<double> fieriMs, IReadOnlyList<double> directMs)
+    {
+        ArgumentNullException.ThrowIfNull(fieriMs);
+        ArgumentNullException.ThrowIfNull(directMs);
+        if (fieriMs.Count != directMs.Count) throw new ArgumentException("Both sides need one sample per pair.", nameof(directMs));
+        if (fieriMs.Count == 0) throw new ArgumentException("No pairs.", nameof(fieriMs));
+        var diffs = fieriMs.Select((f, i) => Math.Round(f - directMs[i], 3)).ToArray();
+        return new PairStats(diffs.Length, Bench.Median(fieriMs), Bench.Median(directMs), Bench.Median(diffs), diffs.Min(), diffs.Max(), Mad(diffs), diffs);
+    }
+
+    /// <summary>Median absolute deviation: the median of |x - median(x)|.</summary>
+    public static double Mad(IReadOnlyList<double> samples)
+    {
+        var median = Bench.Median(samples);
+        return Bench.Median(samples.Select(s => Math.Abs(s - median)).ToArray());
+    }
+}
+
+/// <summary>
+/// T-FIE-61: the verdict on paired differences. Fewer than <see cref="MinPairs"/> pairs: <c>too-few-samples</c>. Otherwise,
+/// when |median difference| is at most <see cref="NoiseFactor"/> × noiseMs (the MAD): <c>within-noise</c>; above it,
+/// <c>overhead</c> when the median difference is positive (Fieri slower) and <c>faster</c> when it is negative.
+/// </summary>
+public static class OverheadVerdict
+{
+    public const string TooFewSamples = "too-few-samples";
+    public const string WithinNoise = "within-noise";
+    public const string Overhead = "overhead";
+    public const string Faster = "faster";
+    public static readonly string[] All = [TooFewSamples, WithinNoise, Overhead, Faster];
+    public const int MinPairs = 3;
+    public const double NoiseFactor = 2;
+
+    /// <summary>The verdict on per-pair differences (Fieri minus direct, in ms).</summary>
+    public static string Classify(IReadOnlyList<double> diffsMs)
+    {
+        ArgumentNullException.ThrowIfNull(diffsMs);
+        return diffsMs.Count < MinPairs ? TooFewSamples : Classify(diffsMs.Count, Bench.Median(diffsMs), PairStats.Mad(diffsMs));
+    }
+
+    public static string Classify(PairStats stats) => Classify(stats.Pairs, stats.DiffMedianMs, stats.NoiseMs);
+
+    static string Classify(int pairs, double diffMedianMs, double noiseMs) =>
+        pairs < MinPairs ? TooFewSamples
+        : Math.Abs(diffMedianMs) <= NoiseFactor * noiseMs ? WithinNoise
+        : diffMedianMs > 0 ? Overhead : Faster;
+}
 
 /// <summary>T-FIE-46: a baseline that cannot be used (missing, unreadable, or not a bench JSON).</summary>
 public sealed class BenchBaselineException(string message) : Exception(message);

@@ -11,6 +11,7 @@
 - M5: durable candidate memory, approval provenance, revocation, replay validation, MCP adapters and optional ecosystem integrations.
 - M6: reproducible comparative benchmarks and independently evaluated analyzer improvement.
   - Exists now: `fieri bench --direct` (T-FIE-57) runs the self-check plan's commands directly and sets their median against the self-check case's median.
-  - Still open, a known gap: a trustworthy `bench --direct` overhead measurement, with warm, repeated samples on more than one machine and the TRX logger the Fieri side adds to the test step accounted for. Until then the overhead figure is one cold sample and is not a performance claim.
+  - Exists now: since T-FIE-61 `bench --direct` times alternating Fieri/direct pairs with the TRX logger on both sides and reports `overhead.paired` with `noiseMs` and a verdict (`too-few-samples`, `within-noise`, `overhead`, `faster`). One real paired run (5 pairs, one machine) gave `within-noise`.
+  - Still open, a known gap: a `bench --direct` overhead measurement on more than one machine, with enough pairs to set an overhead figure smaller than the build-and-test noise. Until then no overhead figure is a performance claim.
 
 No release or production claim until relevant gates pass. No arbitrary script execution in the trusted host.

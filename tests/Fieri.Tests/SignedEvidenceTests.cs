@@ -18,7 +18,19 @@ using Xunit;
 // AC8  a key file that is not mode 600 is refused before the plan runs.
 public sealed class SignedEvidenceTests : IDisposable
 {
-    readonly DirectoryInfo dir = Directory.CreateTempSubdirectory("fieri-signed-");
+    readonly DirectoryInfo dir = PlatformFacts.CreateTempSubdirectory("fieri-signed-");
+
+    // T-FIE-65: the fixture sits under the realpath-resolved temp root, so paths that production code resolves
+    // (macOS: /var -> /private/var) compare equal to the ones this class builds.
+    [Fact]
+    public void Fixture_is_under_resolved_temp_root()
+    {
+        var fixture = dir.FullName;
+        Assert.StartsWith(PlatformFacts.ResolvedTempRoot, fixture, StringComparison.Ordinal);
+        Assert.Equal(fixture, PlatformFacts.RealPath(fixture));
+        if (OperatingSystem.IsMacOS() && Path.GetTempPath().StartsWith("/var/folders/", StringComparison.Ordinal))
+            Assert.StartsWith("/private/var/folders/", fixture, StringComparison.Ordinal);
+    }
 
     public void Dispose()
     {

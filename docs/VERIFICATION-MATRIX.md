@@ -43,6 +43,22 @@ The eight files covered so far (step 1; details and skip reasons in `docs/HANDOV
 
 Recorded run (T-FIE-64, Linux aarch64, .NET SDK 10.0.116; not a full `scripts/verify.sh` run, so no row above changes): `dotnet test Fieri.slnx -c Release` Passed 675, Failed 0, Skipped 11, Total 686. Of the skips, 3 `[MacFact]` and 5 `[WindowsFact]` are skipped-not-applicable. The other 3 are `[BwrapSandboxFact]`: this host cannot create a bwrap sandbox. macOS and Windows have still not been run.
 
+## Realpath temp roots, step 2 (T-FIE-65)
+
+The seven files below create their fixtures under `PlatformFacts.ResolvedTempRoot`, the realpath-resolved temp directory, instead of the raw `Path.GetTempPath()` (on macOS `/var/folders/...`, where `/var` links to `/private/var`). Each has `Fixture_is_under_resolved_temp_root`, which branches on `OperatingSystem.IsMacOS()`. Details: `docs/TESTING-ON-MACOS.md`, `docs/HANDOVER-OS-TESTS-2.md`. "verified" means the file's tests ran and passed on that platform in the run recorded below. "covered by the updated tests" means the tests carry the macOS temp-root handling and are expected to pass there, but no macOS run is recorded yet; it is not a verified result.
+
+| Test file | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| `CodeApplyTests.cs` | verified | covered by the updated tests | not run |
+| `KeyCommandTests.cs` | verified | covered by the updated tests | not run |
+| `SignCommandTests.cs` | verified | covered by the updated tests | not run |
+| `SignedEvidenceTests.cs` | verified | covered by the updated tests | not run |
+| `SkillStoreTests.cs` | verified | covered by the updated tests | not run |
+| `SymlinkRefusalTests.cs` | verified | covered by the updated tests | not run |
+| `VerifyKnownKeysTests.cs` | verified | covered by the updated tests | not run |
+
+Recorded run (T-FIE-65, Linux aarch64, .NET SDK 10.0.116, where the project's checks run; not a full `scripts/verify.sh` run, so no row in the first table changes): `dotnet test Fieri.slnx -c Release` Passed 687, Failed 0, Skipped 11, Total 698. Per file: `CodeApplyTests` 29, `KeyCommandTests` 5, `SignCommandTests` 16, `SignedEvidenceTests` 10, `SkillStoreTests` 16, `SymlinkRefusalTests` 10, `VerifyKnownKeysTests` 7 passed, 0 failed, 0 skipped. `dotnet test Fieri.slnx -c Release --filter .OsAwareTestsTests.` Passed 12, Failed 0, Total 12. macOS and Windows have still not been run.
+
 ## How to verify a row
 
 From the repository root, with the .NET SDK installed:

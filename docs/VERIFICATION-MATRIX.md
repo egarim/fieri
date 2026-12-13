@@ -7,7 +7,7 @@ Which platform and architecture combinations have really run restore, build and 
 | Windows | x64 | Unverified | Not run | | | | Not yet run. |
 | Windows | ARM64 | Unverified | Not run | | | | Not yet run. |
 | Linux | x64 | Unverified | Not run | | | | Not yet run. |
-| Linux | ARM64 | Unverified | Not confirmed | | | | Not confirmed. A run on this platform was reported during T-FIE-05 but has not been confirmed, so no native result is claimed. |
+| Linux | ARM64 | Unverified | Not confirmed | | | | Not confirmed. A run on this platform was reported during T-FIE-05 but has not been confirmed, so no native result is claimed. T-FIE-67 recorded a passing `scripts/verify.sh` run on Linux aarch64 (see "Rows generated from verify reports" below); this row stays Unverified until that run is independently confirmed. |
 | macOS | x64 | Unverified | Not run | | | | Not yet run. |
 | macOS | ARM64 | Unverified | Not run | | | | Not yet run. |
 
@@ -59,6 +59,43 @@ The seven files below create their fixtures under `PlatformFacts.ResolvedTempRoo
 
 Recorded run (T-FIE-65, Linux aarch64, .NET SDK 10.0.116, where the project's checks run; not a full `scripts/verify.sh` run, so no row in the first table changes): `dotnet test Fieri.slnx -c Release` Passed 687, Failed 0, Skipped 11, Total 698. Per file: `CodeApplyTests` 29, `KeyCommandTests` 5, `SignCommandTests` 16, `SignedEvidenceTests` 10, `SkillStoreTests` 16, `SymlinkRefusalTests` 10, `VerifyKnownKeysTests` 7 passed, 0 failed, 0 skipped. `dotnet test Fieri.slnx -c Release --filter .OsAwareTestsTests.` Passed 12, Failed 0, Total 12. macOS and Windows have still not been run.
 
+## Rows generated from verify reports (T-FIE-67)
+
+Since T-FIE-67, `scripts/verify.sh` and `scripts/verify.ps1` write `artifacts/verify-report.json` whether they pass or fail: `schemaVersion` (1), `platform` (`linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64`, `windows-x64`, `windows-arm64`), `os`, `arch`, `status` (`passed` or `failed`), `sdk`, `commit`, `commands` (each command that ran, with its exit code) and `tests` (`passed`, `failed`, `skipped`, `total`, summed from the summary lines `dotnet test` printed; all null when no summary was printed, for example after a failed restore or build). A run is `passed` only when all three commands exited 0 and the summary was read and shows 0 failed tests. `fieri matrix-row [--header] [report.json]` (default `artifacts/verify-report.json`) reads the report and prints one row of the table below; it runs nothing and only reads the file. Pipes in any field are escaped as `\|` so each stays one cell.
+
+The `linux-arm64` row is the output of `fieri matrix-row artifacts/verify-report.json` for the report below. It came from one `bash scripts/verify.sh` run that exited 0 on Linux aarch64 (Ubuntu 24.04 container, .NET SDK 10.0.116) at commit `df85cb4`, the T-FIE-67 code commit. The 11 skipped tests are the 3 `[MacFact]`, 5 `[WindowsFact]` and 3 `[BwrapSandboxFact]` skips described above (this host cannot create a bwrap sandbox). The other rows were not generated: those platforms were not run in this change, so they are written by hand as `unverified` with no SDK, commit or test counts. They are not passes.
+
+The report that run wrote, copied unchanged. It is kept here rather than in `artifacts/`, because `scripts/pack.sh` (run by `DotnetToolPackagingTests` in every `dotnet test`) deletes `artifacts/`; `verify.sh` writes the report after `dotnet test` has finished, so a fresh run still leaves it in place:
+
+```json
+{
+  "schemaVersion": 1,
+  "platform": "linux-arm64",
+  "os": "Linux",
+  "arch": "aarch64",
+  "status": "passed",
+  "sdk": "10.0.116",
+  "commit": "df85cb4",
+  "commands": [
+    { "command": "dotnet restore Fieri.slnx", "exitCode": 0 },
+    { "command": "dotnet build Fieri.slnx -c Release --no-restore", "exitCode": 0 },
+    { "command": "dotnet test Fieri.slnx -c Release --no-build", "exitCode": 0 }
+  ],
+  "tests": { "passed": 708, "failed": 0, "skipped": 11, "total": 719 }
+}
+```
+
+| Platform | Status | SDK | Commit | Tests |
+| --- | --- | --- | --- | --- |
+| linux-arm64 | passed | 10.0.116 | df85cb4 | 708 passed, 11 skipped, 0 failed |
+| linux-x64 | unverified | | | not run |
+| macos-arm64 | unverified | | | not run |
+| macos-x64 | unverified | | | not run |
+| windows-x64 | unverified | | | not run |
+| windows-arm64 | unverified | | | not run |
+
+A generated `passed` row records what one run on one machine reported; it does not by itself move a row of the first table to **Native**. `scripts/verify.ps1` was not run in this change (no PowerShell on this host), so its report writer is unverified.
+
 ## How to verify a row
 
 From the repository root, with the .NET SDK installed:
@@ -72,5 +109,5 @@ Each script runs, in order and stopping at the first failure:
 2. `dotnet build Fieri.slnx -c Release --no-restore`
 3. `dotnet test Fieri.slnx -c Release --no-build`
 
-and then prints `SDK:`, `OS:`, `Architecture:` and `Commit:` lines. Copy those values and the test summary into the row.
+and then prints `SDK:`, `OS:`, `Architecture:`, `Commit:` and `Tests:` lines and writes `artifacts/verify-report.json`. Copy those values and the test summary into the row, or run `fieri matrix-row artifacts/verify-report.json` (from a checkout: `dotnet run --project src/Fieri.Cli -c Release -- matrix-row artifacts/verify-report.json`) and paste the printed row into the table above.
 

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Fieri.Core;
 using Xunit;
+using static WorkerProcessLimitTests;
 
 // T-FIE-23: per-call timeout for worker calls, and the whole process tree killed on timeout, on a
 // clean exit and on disposal. These are Linux process tests: they start real processes through
@@ -59,7 +60,7 @@ public sealed class WorkerProcessLimitTests
 
     // AC1: the default is 30 seconds; the options value overrides the default and the call value
     // overrides the options value. A real call shows each resolution in the result's Timeout.
-    [Fact]
+    [LinuxFact]
     public async Task DefaultTimeoutIs30SecondsAndPerCallOverrides()
     {
         Assert.Equal(TimeSpan.FromSeconds(30), WorkerExecutionOptions.DefaultCallTimeout);
@@ -71,7 +72,6 @@ public sealed class WorkerProcessLimitTests
         Assert.Equal(TimeSpan.FromMilliseconds(250), WorkerExecutionOptions.ResolveTimeout(null, options));
         Assert.Equal(TimeSpan.FromMilliseconds(50), WorkerExecutionOptions.ResolveTimeout(TimeSpan.FromMilliseconds(50), options));
 
-        if (!OperatingSystem.IsLinux()) return;
 
         // No call timeout: the options value applies to a worker that would sleep for 600 seconds.
         var fromOptions = await ShellRunner("sleep 600", options).CallAsync();
@@ -85,31 +85,12 @@ public sealed class WorkerProcessLimitTests
         Assert.Equal(TimeSpan.FromMilliseconds(50), fromCall.Timeout);
     }
 
-    // AC2: zero or negative timeouts, in the options or per call, throw ArgumentOutOfRangeException
-    // before any process starts. The executable path does not exist, so a process attempt would
-    // fail with a different exception.
-    [Fact]
-    public async Task NonPositiveTimeoutIsRejected()
-    {
-        const string missingExecutable = "/fieri-t-fie-23/does-not-exist";
-
-        Assert.Throws<ArgumentOutOfRangeException>(() =>
-            new WorkerProcessRunner(missingExecutable, [], new WorkerExecutionOptions { CallTimeout = TimeSpan.Zero }));
-        Assert.Throws<ArgumentOutOfRangeException>(() =>
-            new WorkerProcessRunner(missingExecutable, [], new WorkerExecutionOptions { CallTimeout = TimeSpan.FromSeconds(-1) }));
-
-        var runner = new WorkerProcessRunner(missingExecutable, []);
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => runner.CallAsync(timeout: TimeSpan.Zero));
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => runner.CallAsync(timeout: TimeSpan.FromSeconds(-1)));
-    }
-
     // AC3 and AC4: a 1 second timeout against a worker whose child sleeps 600 seconds returns
     // TimedOut within 10 seconds without throwing, and neither the worker nor the child is running
     // afterwards. A zombie counts as not running.
-    [Fact]
+    [LinuxFact]
     public async Task HangingCallKillsWorkerAndChildren()
     {
-        if (!OperatingSystem.IsLinux()) return;
         using var pidFile = new TempFile();
         var clock = Stopwatch.StartNew();
         var result = await ShellRunner("""sleep 600 & echo $! > "$1"; wait""", null, pidFile.Path)
@@ -130,10 +111,9 @@ public sealed class WorkerProcessLimitTests
 
     // AC5: a worker that starts a child and exits cleanly leaves no process behind: the child is
     // not running when the call returns.
-    [Fact]
+    [LinuxFact]
     public async Task CleanExitLeavesNoProcessBehind()
     {
-        if (!OperatingSystem.IsLinux()) return;
         using var pidFile = new TempFile();
         var result = await ShellRunner("""sleep 600 & echo $! > "$1"; exit 0""", null, pidFile.Path)
             .CallAsync(timeout: TimeSpan.FromSeconds(10));
@@ -148,10 +128,9 @@ public sealed class WorkerProcessLimitTests
     }
 
     // AC6: disposing the worker while a child is still running kills that child.
-    [Fact]
+    [LinuxFact]
     public void DisposeKillsRemainingChildren()
     {
-        if (!OperatingSystem.IsLinux()) return;
         using var pidFile = new TempFile();
         var launcher = new ProcessWorkerLauncher(Shell,
             ["-c", """sleep 600 & echo $! > "$1"; wait""", "worker", pidFile.Path]);
@@ -167,5 +146,43 @@ public sealed class WorkerProcessLimitTests
 
         var childPid = WaitForPid(pidFile.Path);
         Assert.True(StopsRunning(childPid), $"Child PID {childPid} survived disposal of the worker.");
+    }
+}
+
+// T-FIE-64: the tests of this file that assert on every OS. They moved here unchanged from the class
+// above, which holds only OS-bound tests ([LinuxFact], [UnixFact], [WindowsFact] or [MacFact]), so they
+// keep running on every host.
+public sealed class WorkerProcessLimitAnyOsTests
+{
+    // AC2: zero or negative timeouts, in the options or per call, throw ArgumentOutOfRangeException
+    // before any process starts. The executable path does not exist, so a process attempt would
+    // fail with a different exception.
+    [Fact]
+    public async Task NonPositiveTimeoutIsRejected()
+    {
+        const string missingExecutable = "/fieri-t-fie-23/does-not-exist";
+
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new WorkerProcessRunner(missingExecutable, [], new WorkerExecutionOptions { CallTimeout = TimeSpan.Zero }));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new WorkerProcessRunner(missingExecutable, [], new WorkerExecutionOptions { CallTimeout = TimeSpan.FromSeconds(-1) }));
+
+        var runner = new WorkerProcessRunner(missingExecutable, []);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => runner.CallAsync(timeout: TimeSpan.Zero));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => runner.CallAsync(timeout: TimeSpan.FromSeconds(-1)));
+    }
+
+    // T-FIE-64: the timeout-resolution checks of DefaultTimeoutIs30SecondsAndPerCallOverrides. That test is
+    // [LinuxFact] now (its real calls need /bin/sh); these pure checks keep running on every OS, as before.
+    [Fact]
+    public void TimeoutResolution_OnEveryOs()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(30), WorkerExecutionOptions.DefaultCallTimeout);
+        Assert.Null(new WorkerExecutionOptions().CallTimeout);
+        Assert.Equal(TimeSpan.FromSeconds(30), WorkerExecutionOptions.ResolveTimeout(null, null));
+        Assert.Equal(TimeSpan.FromSeconds(30), WorkerExecutionOptions.ResolveTimeout(null, new WorkerExecutionOptions()));
+        var options = new WorkerExecutionOptions { CallTimeout = TimeSpan.FromMilliseconds(250) };
+        Assert.Equal(TimeSpan.FromMilliseconds(250), WorkerExecutionOptions.ResolveTimeout(null, options));
+        Assert.Equal(TimeSpan.FromMilliseconds(50), WorkerExecutionOptions.ResolveTimeout(TimeSpan.FromMilliseconds(50), options));
     }
 }

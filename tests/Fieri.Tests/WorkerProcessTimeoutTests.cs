@@ -3,12 +3,13 @@ using System.Text;
 using System.Text.Json;
 using Fieri.Core;
 using Xunit;
+using static WorkerProcessTimeoutTests;
 
 // T-FIE-23: per-call timeout for worker processes, and the whole process tree killed on timeout or
 // on exit. The process tests are Linux tests: they read /proc to decide whether a PID still runs.
 public sealed class WorkerProcessTimeoutTests
 {
-    const string Shell = "/bin/sh";
+    internal const string Shell = "/bin/sh";
 
     static WorkerProcessRunner ShellRunner(string script, WorkerExecutionOptions? options = null, params string[] scriptArguments) =>
         new(Shell, ["-c", script, "worker", .. scriptArguments], options);
@@ -51,7 +52,7 @@ public sealed class WorkerProcessTimeoutTests
     }
 
     // AC1: with no call timeout and no options timeout the effective timeout is 30 seconds.
-    [Fact]
+    [LinuxFact]
     public async Task DefaultTimeoutIsThirtySeconds()
     {
         Assert.Equal(TimeSpan.FromSeconds(30), WorkerExecutionOptions.DefaultCallTimeout);
@@ -59,7 +60,6 @@ public sealed class WorkerProcessTimeoutTests
         Assert.Equal(TimeSpan.FromSeconds(30), WorkerExecutionOptions.ResolveTimeout(null, null));
         Assert.Equal(TimeSpan.FromSeconds(30), WorkerExecutionOptions.ResolveTimeout(null, new WorkerExecutionOptions()));
 
-        if (!OperatingSystem.IsLinux()) return;
         // A real call that gives no timeout anywhere runs under the 30 second default.
         var result = await ShellRunner("exit 0").CallAsync();
         Assert.Equal(WorkerCallStatus.Completed, result.Status);
@@ -68,10 +68,9 @@ public sealed class WorkerProcessTimeoutTests
     }
 
     // AC2: a 100ms call against a worker that sleeps 5 seconds reports a timeout and the worker is gone.
-    [Fact]
+    [LinuxFact]
     public async Task Timeout_ReturnsTimeoutFailure_WhenProcessExceedsLimit()
     {
-        if (!OperatingSystem.IsLinux()) return;
         var clock = Stopwatch.StartNew();
         var result = await ShellRunner("sleep 5").CallAsync(timeout: TimeSpan.FromMilliseconds(100));
         clock.Stop();
@@ -88,10 +87,9 @@ public sealed class WorkerProcessTimeoutTests
 
     // AC3: on timeout the worker's descendants die too. The worker starts a child, records its PID
     // and waits for it; after a 100ms timeout neither the worker nor the child runs.
-    [Fact]
+    [LinuxFact]
     public async Task Timeout_KillsEntireProcessTree_WhenProcessHangs()
     {
-        if (!OperatingSystem.IsLinux()) return;
         using var pidFile = new TempFile();
         var result = await ShellRunner("""sleep 30 & echo $! > "$1"; wait""", null, pidFile.Path)
             .CallAsync(timeout: TimeSpan.FromMilliseconds(100));
@@ -104,10 +102,9 @@ public sealed class WorkerProcessTimeoutTests
     }
 
     // AC4: when the worker exits cleanly (code 0) after starting a child, the orphaned child is killed.
-    [Fact]
+    [LinuxFact]
     public async Task CleanExit_KillsOrphanedChildren()
     {
-        if (!OperatingSystem.IsLinux()) return;
         using var pidFile = new TempFile();
         var result = await ShellRunner("""sleep 30 & echo $! > "$1"; exit 0""", null, pidFile.Path)
             .CallAsync(timeout: TimeSpan.FromSeconds(10));
@@ -121,10 +118,9 @@ public sealed class WorkerProcessTimeoutTests
 
     // AC4, harder case: a child moved into its own process group (job control) is still in the
     // worker's session and is killed after the worker exits cleanly.
-    [Fact]
+    [LinuxFact]
     public async Task CleanExit_KillsOrphanedChildrenInOtherProcessGroups()
     {
-        if (!OperatingSystem.IsLinux()) return;
         using var pidFile = new TempFile();
         var result = await ShellRunner("""set -m; sleep 30 & echo $! > "$1"; exit 0""", null, pidFile.Path)
             .CallAsync(timeout: TimeSpan.FromSeconds(10));
@@ -135,13 +131,12 @@ public sealed class WorkerProcessTimeoutTests
     }
 
     // AC5: a 50ms call timeout wins over a 500ms options timeout; the call fails at about 50ms.
-    [Fact]
+    [LinuxFact]
     public async Task PerCallTimeoutOverridesOptions()
     {
         var options = new WorkerExecutionOptions { CallTimeout = TimeSpan.FromMilliseconds(500) };
         Assert.Equal(TimeSpan.FromMilliseconds(50), WorkerExecutionOptions.ResolveTimeout(TimeSpan.FromMilliseconds(50), options));
 
-        if (!OperatingSystem.IsLinux()) return;
         var result = await ShellRunner("sleep 5", options).CallAsync(timeout: TimeSpan.FromMilliseconds(50));
 
         Assert.Equal(WorkerCallStatus.TimedOut, result.Status);
@@ -152,13 +147,12 @@ public sealed class WorkerProcessTimeoutTests
     }
 
     // AC6: with no call timeout, the 50ms options timeout applies to a worker that sleeps 5 seconds.
-    [Fact]
+    [LinuxFact]
     public async Task OptionsTimeoutAppliesWhenCallHasNoTimeout()
     {
         var options = new WorkerExecutionOptions { CallTimeout = TimeSpan.FromMilliseconds(50) };
         Assert.Equal(TimeSpan.FromMilliseconds(50), WorkerExecutionOptions.ResolveTimeout(null, options));
 
-        if (!OperatingSystem.IsLinux()) return;
         var result = await ShellRunner("sleep 5", options).CallAsync();
 
         Assert.Equal(WorkerCallStatus.TimedOut, result.Status);
@@ -167,20 +161,10 @@ public sealed class WorkerProcessTimeoutTests
         Assert.True(StopsRunning(result.ProcessId));
     }
 
-    [Fact]
-    public void NonPositiveTimeoutsAreRejected()
-    {
-        Assert.Throws<ArgumentOutOfRangeException>(() => WorkerExecutionOptions.ResolveTimeout(TimeSpan.Zero, null));
-        Assert.Throws<ArgumentOutOfRangeException>(() => WorkerExecutionOptions.ResolveTimeout(TimeSpan.FromMilliseconds(-1), null));
-        Assert.Throws<ArgumentOutOfRangeException>(() =>
-            new WorkerProcessRunner(Shell, [], new WorkerExecutionOptions { CallTimeout = TimeSpan.Zero }));
-    }
-
     // Caller cancellation is not reported as a timeout, and it still kills the worker.
-    [Fact]
+    [LinuxFact]
     public async Task CallerCancellation_KillsWorkerAndThrows()
     {
-        if (!OperatingSystem.IsLinux()) return;
         using var pidFile = new TempFile();
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
@@ -190,10 +174,9 @@ public sealed class WorkerProcessTimeoutTests
 
     // The runner speaks the T-FIE-21 protocol: a real `fieri worker` answers one framed echo request
     // within the call timeout and then exits on end of input.
-    [Fact]
+    [LinuxFact]
     public async Task RealWorker_AnswersFramedRequestWithinTimeout()
     {
-        if (!OperatingSystem.IsLinux()) return;
         var cli = Path.Combine(AppContext.BaseDirectory, "Fieri.Cli.dll");
         Assert.True(File.Exists(cli), $"Fieri.Cli.dll not found next to the tests at {cli}.");
         var host = Environment.ProcessPath is { } current && Path.GetFileNameWithoutExtension(current) == "dotnet"
@@ -210,5 +193,36 @@ public sealed class WorkerProcessTimeoutTests
         using var response = JsonDocument.Parse(result.Response!);
         Assert.Equal(7, response.RootElement.GetProperty("id").GetInt32());
         Assert.Equal("in time", response.RootElement.GetProperty("result").GetProperty("message").GetString());
+    }
+}
+
+// T-FIE-64: the tests of this file that assert on every OS. They moved here unchanged from the class
+// above, which holds only OS-bound tests ([LinuxFact], [UnixFact], [WindowsFact] or [MacFact]), so they
+// keep running on every host.
+public sealed class WorkerProcessTimeoutAnyOsTests
+{
+    [Fact]
+    public void NonPositiveTimeoutsAreRejected()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => WorkerExecutionOptions.ResolveTimeout(TimeSpan.Zero, null));
+        Assert.Throws<ArgumentOutOfRangeException>(() => WorkerExecutionOptions.ResolveTimeout(TimeSpan.FromMilliseconds(-1), null));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new WorkerProcessRunner(Shell, [], new WorkerExecutionOptions { CallTimeout = TimeSpan.Zero }));
+    }
+
+    // T-FIE-64: the timeout-resolution checks of DefaultTimeoutIsThirtySeconds, PerCallTimeoutOverridesOptions
+    // and OptionsTimeoutAppliesWhenCallHasNoTimeout. Those tests are [LinuxFact] now (their real calls need
+    // /bin/sh and /proc); these pure checks keep running on every OS, as they did before.
+    [Fact]
+    public void TimeoutResolution_OnEveryOs()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(30), WorkerExecutionOptions.DefaultCallTimeout);
+        Assert.Null(new WorkerExecutionOptions().CallTimeout);
+        Assert.Equal(TimeSpan.FromSeconds(30), WorkerExecutionOptions.ResolveTimeout(null, null));
+        Assert.Equal(TimeSpan.FromSeconds(30), WorkerExecutionOptions.ResolveTimeout(null, new WorkerExecutionOptions()));
+        var options500 = new WorkerExecutionOptions { CallTimeout = TimeSpan.FromMilliseconds(500) };
+        Assert.Equal(TimeSpan.FromMilliseconds(50), WorkerExecutionOptions.ResolveTimeout(TimeSpan.FromMilliseconds(50), options500));
+        var options50 = new WorkerExecutionOptions { CallTimeout = TimeSpan.FromMilliseconds(50) };
+        Assert.Equal(TimeSpan.FromMilliseconds(50), WorkerExecutionOptions.ResolveTimeout(null, options50));
     }
 }

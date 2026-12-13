@@ -70,11 +70,12 @@ cleanup.
 ## Verification state
 
 The parse, refusal, default-path and mapping tests run on every platform in
-`tests/Fieri.Tests/JobObjectWorkerLimitsTests.cs`; `Refuses_JobObject_OnNonWindows` checks that
-no plain, bwrap or MXC launch is attempted and returns without asserting on Windows. The five live
+`tests/Fieri.Tests/JobObjectWorkerLimitsTests.cs` (class `JobObjectWorkerLimitsAnyOsTests` since T-FIE-64);
+`Refuses_JobObject_OnNonWindows` checks that no plain, bwrap or MXC launch is attempted. It is
+`[UnixFact]` and is skipped, not applicable, on Windows. The five live
 tests (process cap, memory termination, kill on close, `JobObject_HasKillOnCloseAndLimits` reading
 the limits back from the OS, and `LiveCaps_KillWorker_WhenLimitsExceeded` ending a worker and its
-child under both caps) run only on Windows and are skipped elsewhere with the reason. They have
+child under both caps) are `[WindowsFact]`: they run only on Windows and are skipped elsewhere with the reason. They have
 not been run on Windows yet. A person has to run them on a Windows machine before Windows is recorded
 as verified in docs/IMPLEMENTATION-STATUS.md or docs/VERIFICATION-MATRIX.md (R-EVID1).
 

@@ -62,7 +62,7 @@ non-macOS host comes before the trust check and before the worker root is looked
   write allow outside the root), the non-macOS refusal without fallback, the untrusted refusal with macOS
   simulated, and the ulimits in the launch arguments. Fakes only; no process starts.
 - `tests/Fieri.Tests/SeatbeltEscapeTests.cs`: the profile check against outbound TCP and outside writes on
-  every OS, and live `sandbox-exec` tests on macOS only. See `docs/SANDBOX-ESCAPE-TESTS.md`.
+  every Unix host (`[UnixFact]`), and live `sandbox-exec` tests on macOS only. See `docs/SANDBOX-ESCAPE-TESTS.md`.
 - `tests/Fieri.Tests/CliWorkerCallUsageTests.cs`: `--worker-isolation seatbelt` is a known mode and, off
   macOS, exits 3 naming seatbelt and macOS rather than printing the unknown-mode usage error.
 
@@ -70,6 +70,7 @@ non-macOS host comes before the trust check and before the worker root is looked
 
 - Whether `sandbox-exec` (deprecated by Apple, still shipped) enforces the profile as written on current
   macOS releases, and whether the .NET worker starts under it at all: the Mach service list is a guess.
-- No live test has run: the tests were run on Linux only, where the live tests return without asserting.
+- No live test has run: the tests were run on Linux only, where the live tests (`[MacFact]` since T-FIE-64) are
+  skipped, not applicable.
 - `SeatbeltProfileCheck` reads Fieri's own profile text with a last-match-wins rule; it is not Seatbelt and
   says nothing about what macOS enforces.

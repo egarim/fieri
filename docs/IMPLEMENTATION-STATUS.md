@@ -587,3 +587,12 @@ test file that does not exist, or (for T-FIE-39 and T-FIE-42) stops saying unrev
 | T-FIE-62 | docs (README, AUDIT, ROADMAP, PERFORMANCE, HANDOVER, this section) | implemented, tested |
 
 - Not done: a real paired run from a second machine to summarise; until then the overall verdict is `single-machine` in scope and sets no overhead figure. `ImplementationStatusTests` does not list T-FIE-62: that test file is outside this task's paths.
+
+## T-FIE-64: tests know their OS, step 1 (platform attributes, eight sandbox/worker test files)
+
+- State: implemented and tested (test-only change; nothing under `src/` changed). `tests/Fieri.Tests/PlatformFacts.cs` adds `[LinuxFact]`, `[UnixFact]`, `[WindowsFact]` and `[MacFact]`. Each skips the test, with a reason naming the OS it needs, on every other OS, and never skips on its own. Every test in `BwrapEscapeTests`, `BwrapWorkerIsolationTests`, `JobObjectWorkerLimitsTests`, `SeatbeltEscapeTests`, `ScriptSkillEscapeTests`, `ScriptSkillExecutionTests`, `WorkerProcessLimitTests` and `WorkerProcessTimeoutTests` carries exactly one of them; early `return`s on the wrong OS became attributes. Tests in those files that assert on every OS moved, unchanged, to `*AnyOsTests` sibling classes and keep running everywhere. One exception: the 14 fake-starter ScriptSkill tests are `[UnixFact]` and so are skipped on Windows (never run there); see `docs/HANDOVER-OS-TESTS-1.md`, "Open point".
+- Tests: `OsAwareTestsTests` (`tests/Fieri.Tests/OsAwareTestsTests.cs`, 7).
+- Evidence (.NET SDK 10.0.116, Linux aarch64), from the repository root:
+  - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
+  - Run: `dotnet test Fieri.slnx -c Release`: Passed: 675, Failed: 0, Skipped: 11, Total: 686. The 3 skips added since T-FIE-62 are the `[MacFact]` live Seatbelt tests, which used to return early and count as passed.
+- Not done: the other test files with OS-dependent early returns (later steps); no macOS or Windows run.

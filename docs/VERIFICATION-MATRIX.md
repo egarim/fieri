@@ -13,11 +13,35 @@ Which platform and architecture combinations have really run restore, build and 
 
 ## Worker process-tree tests (T-FIE-23)
 
-The T-FIE-23 per-call timeout and process-tree tests in `WorkerProcessLimitTests` ran natively on Linux (aarch64, .NET SDK 10.0.404) and passed. They start real workers through `/bin/sh` and `setsid` and read `/proc/<pid>/stat`, so only Linux is exercised. Windows and macOS are unverified for this change: there is no Windows or macOS process-tree implementation, and the platform-specific parts of those tests return without asserting there. This paragraph records the T-FIE-23 change only; the full-solution rows above stay Unverified until a complete `scripts/verify.sh` run is recorded for them.
+The T-FIE-23 per-call timeout and process-tree tests in `WorkerProcessLimitTests` ran natively on Linux (aarch64, .NET SDK 10.0.404) and passed. They start real workers through `/bin/sh` and `setsid` and read `/proc/<pid>/stat`, so only Linux is exercised. Windows and macOS are unverified for this change: there is no Windows or macOS process-tree implementation. Since T-FIE-64 the platform-specific tests are `[LinuxFact]` and are reported there as skipped-not-applicable, not as passed (see below). This paragraph records the T-FIE-23 change only; the full-solution rows above stay Unverified until a complete `scripts/verify.sh` run is recorded for them.
 
 ## macOS Seatbelt worker sandbox (T-FIE-59)
 
-`WorkerIsolation=seatbelt` (`docs/MACOS-WORKER-SANDBOX.md`) is unverified. Its tests ran on Linux only, where the live Seatbelt tests in `SeatbeltEscapeTests` return without asserting; no macOS run is recorded, and the mode stays unverified until an independent review. This paragraph changes no row above.
+`WorkerIsolation=seatbelt` (`docs/MACOS-WORKER-SANDBOX.md`) is unverified. Its tests ran on Linux only, where the live Seatbelt tests in `SeatbeltEscapeTests` assert nothing (since T-FIE-64 they are `[MacFact]` and reported as skipped-not-applicable there); no macOS run is recorded, and the mode stays unverified until an independent review. This paragraph changes no row above.
+
+## Platform-specific tests: skipped-not-applicable off their OS (T-FIE-64)
+
+From T-FIE-64 on, a test that only means something on one OS carries `[LinuxFact]`, `[UnixFact]` (Linux, macOS, FreeBSD), `[WindowsFact]` or `[MacFact]` (`tests/Fieri.Tests/PlatformFacts.cs`). On any other OS it is **skipped-not-applicable**. It is reported as skipped with a reason that names the OS it needs. That is neither a pass nor a fail, and it says nothing about that OS. When a row above is filled in, the skipped count in its test summary includes these tests. A skipped-not-applicable test is not a gap in that row's result. A test that **fails** on its own OS is a failure. Tests in these files that assert on every OS are in the `*AnyOsTests` sibling classes and must pass on every row.
+
+The eight files covered so far (step 1; details and skip reasons in `docs/HANDOVER-OS-TESTS-1.md`). "run" means the test runs and must pass. "skipped-not-applicable" means it is reported as skipped, not as pass or fail:
+
+| Test class | Attribute | Linux | macOS | Windows |
+| --- | --- | --- | --- | --- |
+| `BwrapEscapeTests` | `[LinuxFact]` (`[LinuxBwrapFact]`), 5 | run | skipped-not-applicable | skipped-not-applicable |
+| `BwrapEscapeTests` | `[UnixFact]`, 1 | run | run | skipped-not-applicable |
+| `BwrapWorkerIsolationTests` | `[UnixFact]`, 5 | run | run | skipped-not-applicable |
+| `BwrapWorkerIsolationTests` | `[LinuxFact]` (`[BwrapSandboxFact]`), 3 | run where bwrap can create a sandbox, otherwise skipped with the probe's reason | skipped-not-applicable | skipped-not-applicable |
+| `JobObjectWorkerLimitsTests` | `[WindowsFact]`, 5 | skipped-not-applicable | skipped-not-applicable | run |
+| `JobObjectWorkerLimitsTests` | `[UnixFact]`, 1 | run | run | skipped-not-applicable |
+| `SeatbeltEscapeTests` | `[MacFact]`, 3 | skipped-not-applicable | run | skipped-not-applicable |
+| `SeatbeltEscapeTests` | `[UnixFact]`, 1 | run | run | skipped-not-applicable |
+| `ScriptSkillEscapeTests` | `[LinuxFact]` (`[LinuxBwrapFact]`), 10 | run | skipped-not-applicable | skipped-not-applicable |
+| `ScriptSkillEscapeTests` | `[UnixFact]`, 5 | run | run | skipped-not-applicable |
+| `ScriptSkillExecutionTests` | `[UnixFact]`, 9 | run | run | skipped-not-applicable |
+| `WorkerProcessLimitTests` | `[LinuxFact]`, 4 | run | skipped-not-applicable | skipped-not-applicable |
+| `WorkerProcessTimeoutTests` | `[LinuxFact]`, 9 | run | skipped-not-applicable | skipped-not-applicable |
+
+Recorded run (T-FIE-64, Linux aarch64, .NET SDK 10.0.116; not a full `scripts/verify.sh` run, so no row above changes): `dotnet test Fieri.slnx -c Release` Passed 675, Failed 0, Skipped 11, Total 686. Of the skips, 3 `[MacFact]` and 5 `[WindowsFact]` are skipped-not-applicable. The other 3 are `[BwrapSandboxFact]`: this host cannot create a bwrap sandbox. macOS and Windows have still not been run.
 
 ## How to verify a row
 

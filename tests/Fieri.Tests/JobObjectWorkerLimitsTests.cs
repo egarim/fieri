@@ -1,64 +1,45 @@
 using System.Diagnostics;
 using Fieri.Core;
 using Xunit;
+using static JobObjectWorkerLimitsTests;
 
 // T-FIE-42: the opt-in WorkerIsolation=jobobject mode. The parse, refusal, default-path and mapping
-// tests use fakes or pure data and run on every host (Refuses_JobObject_OnNonWindows returns without
-// asserting on Windows). The five live tests create a real Job Object and run only on Windows; elsewhere they report as skipped with the reason and assert nothing. They
-// need a person to run them on a Windows machine. These are limits, not a sandbox (R-SEC1).
+// tests use fakes or pure data and run on every host; since T-FIE-64 they are in JobObjectWorkerLimitsAnyOsTests
+// at the end of this file. Refuses_JobObject_OnNonWindows is [UnixFact] (skipped, not applicable, on Windows).
+// The five live tests create a real Job Object and are [WindowsFact]; elsewhere they report as skipped with
+// the reason and assert nothing. They need a person to run them on a Windows machine. These are limits, not a sandbox (R-SEC1).
 public sealed class JobObjectWorkerLimitsTests
 {
-    sealed class FakeWorkerProcess : IWorkerProcess
+    internal sealed class FakeWorkerProcess : IWorkerProcess
     {
         public Stream Input { get; } = new MemoryStream();
         public Stream Output { get; } = new MemoryStream();
         public void Dispose() { }
     }
 
-    sealed class CountingLauncher : IWorkerProcessLauncher
+    internal sealed class CountingLauncher : IWorkerProcessLauncher
     {
         public int Calls;
         public IWorkerProcess Start(WorkerConfiguration configuration) { Calls++; return new FakeWorkerProcess(); }
     }
 
-    sealed class CountingMxcLocator : IMxcLauncherLocator
+    internal sealed class CountingMxcLocator : IMxcLauncherLocator
     {
         public int Lookups;
         public IMxcLauncher? Find() { Lookups++; return null; }
     }
 
-    sealed class TempDirectory : IDisposable
+    internal sealed class TempDirectory : IDisposable
     {
         public string Path { get; } = Directory.CreateTempSubdirectory("fieri-t-fie-42-").FullName;
         public void Dispose() { try { Directory.Delete(Path, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }
 
-    static readonly WorkerConfiguration Enabled = new(true, "t-fie-42");
-    const string WorkerFile = "/fieri-t-fie-42/worker";
-    static readonly string[] WorkerArguments = ["worker"];
+    internal static readonly WorkerConfiguration Enabled = new(true, "t-fie-42");
+    internal const string WorkerFile = "/fieri-t-fie-42/worker";
+    internal static readonly string[] WorkerArguments = ["worker"];
 
     // ---- Parsing ----
-
-    [Fact]
-    public void Parse_JobObject_FromString()
-    {
-        Assert.Equal(WorkerIsolation.JobObject, WorkerIsolationSetting.Parse("jobobject"));
-        Assert.Equal(WorkerIsolation.JobObject, WorkerIsolationSetting.Parse(" JobObject "));
-        Assert.Equal(WorkerIsolation.Mxc, WorkerIsolationSetting.Parse("mxc"));
-        Assert.Equal(WorkerIsolation.Bwrap, WorkerIsolationSetting.Parse("bwrap"));
-    }
-
-    [Fact]
-    public void Refuses_Unknown_WorkerIsolation()
-    {
-        foreach (var unknown in new[] { "sandbox", "job", "job-object", "windows", "none" })
-        {
-            WorkerIsolation? selected = null;
-            var error = Assert.Throws<ArgumentException>(() => selected = WorkerIsolationSetting.Parse(unknown));
-            Assert.Contains($"Unknown WorkerIsolation '{unknown}'", error.Message);
-            Assert.Null(selected); // no mode, not even the default, is selected
-        }
-    }
 
     // ---- Refusal off Windows ----
 
@@ -72,10 +53,9 @@ public sealed class JobObjectWorkerLimitsTests
             launcherFactory: (_, _) => { Launches++; return new CountingLauncher(); });
     }
 
-    [Fact]
+    [UnixFact]
     public void Refuses_JobObject_OnNonWindows()
     {
-        if (OperatingSystem.IsWindows()) return; // on Windows jobobject is supported; nothing to assert here
 
         using var root = new TempDirectory();
         var plain = new CountingLauncher();
@@ -97,107 +77,14 @@ public sealed class JobObjectWorkerLimitsTests
         Assert.Equal(0, bwrap.Launches);            // ...nor launched
     }
 
-    [Fact]
-    public void Jobobject_is_refused_off_windows_before_any_process_starts_and_never_falls_back()
-    {
-        using var root = new TempDirectory();
-        var plain = new CountingLauncher();
-        var mxc = new CountingMxcLocator();
-        var hosts = new List<JobObjectIsolation> { new(isWindowsHost: false) };
-        if (!OperatingSystem.IsWindows()) hosts.Add(new JobObjectIsolation()); // the real host check
-
-        foreach (var host in hosts)
-        {
-            Assert.False(host.IsWindowsHost);
-            var result = new IsolatedWorkerStarter(WorkerIsolation.JobObject, plain, mxc, WorkerFile, WorkerArguments, jobObjectIsolation: host)
-                .Start(Enabled, root.Path);
-
-            Assert.False(result.Started);
-            Assert.Null(result.Worker);
-            Assert.NotNull(result.Refusal);
-            Assert.Contains("jobobject", result.Refusal);
-            Assert.Contains("Windows", result.Refusal);
-            Assert.Contains("not fall back", result.Refusal);
-            // Refused before the policy is built, so even a bad root is never consulted.
-            Assert.False(new IsolatedWorkerStarter(WorkerIsolation.JobObject, plain, mxc, WorkerFile, WorkerArguments, jobObjectIsolation: host)
-                .Start(Enabled, "../not-checked").Started);
-            Assert.Throws<PlatformNotSupportedException>(() =>
-                host.Start(WorkerPolicy.Build(root.Path), WorkerFile, WorkerArguments, Enabled));
-        }
-
-        Assert.Equal(0, plain.Calls); // no unisolated fallback
-        Assert.Equal(0, mxc.Lookups); // no MXC fallback
-        if (!OperatingSystem.IsWindows())
-            Assert.Throws<PlatformNotSupportedException>(() => JobObject.Create(WorkerProcessLimits.Default));
-    }
-
     // ---- Default unchanged ----
-
-    [Fact]
-    public void Unset_isolation_is_the_default_and_requests_no_job_object()
-    {
-        Assert.Equal(WorkerIsolation.Default, WorkerIsolationSetting.Parse(null));
-        Assert.Equal(WorkerIsolation.Default, WorkerIsolationSetting.Parse(""));
-        Assert.Equal(WorkerIsolation.Default, default(WorkerIsolation));
-        Assert.NotEqual(WorkerIsolation.JobObject, WorkerIsolationSetting.Parse(null));
-
-        var plain = new CountingLauncher();
-        var mxc = new CountingMxcLocator();
-        // A host that would refuse jobobject: the default path never consults it, nor the root.
-        var starter = new IsolatedWorkerStarter(WorkerIsolationSetting.Parse(null), plain, mxc, WorkerFile, WorkerArguments,
-            jobObjectIsolation: new JobObjectIsolation(isWindowsHost: false));
-        var result = starter.Start(Enabled, "../not-checked");
-
-        Assert.True(result.Started);
-        Assert.Null(result.Refusal);
-        Assert.Null(result.Policy);
-        Assert.IsType<FakeWorkerProcess>(result.Worker);
-        Assert.Equal(1, plain.Calls);
-        Assert.Equal(0, mxc.Lookups);
-    }
 
     // ---- Limit mapping (pure data, any platform) ----
 
-    [Theory]
-    [InlineData(1, 1L)]
-    [InlineData(7, 123_456_789L)]
-    [InlineData(64, 512L * 1024 * 1024)]
-    [InlineData(1000, 6L * 1024 * 1024 * 1024)]
-    public void Limits_map_to_process_memory_active_process_and_kill_on_close(int processes, long memoryBytes)
-    {
-        var info = JobObject.ToLimitInformation(new WorkerProcessLimits(processes, memoryBytes));
-
-        const uint JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008;
-        const uint JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100;
-        const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
-        Assert.Equal(JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            (uint)info.BasicLimitInformation.LimitFlags);
-        Assert.Equal((ulong)memoryBytes, (ulong)info.ProcessMemoryLimit);
-        Assert.Equal((uint)processes, info.BasicLimitInformation.ActiveProcessLimit);
-        // Nothing else is limited.
-        Assert.Equal(0UL, (ulong)info.JobMemoryLimit);
-        Assert.Equal(0L, info.BasicLimitInformation.PerProcessUserTimeLimit);
-        Assert.Equal(0L, info.BasicLimitInformation.PerJobUserTimeLimit);
-    }
-
-    [Fact]
-    public void Mapping_refuses_non_positive_limits()
-    {
-        Assert.Throws<ArgumentOutOfRangeException>(() => JobObject.ToLimitInformation(new WorkerProcessLimits(0, 1024)));
-        Assert.Throws<ArgumentOutOfRangeException>(() => JobObject.ToLimitInformation(new WorkerProcessLimits(1, 0)));
-        Assert.Throws<ArgumentNullException>(() => JobObject.ToLimitInformation(null!));
-    }
-
     // ---- Live caps: Windows only ----
 
-    /// <summary>Runs only on Windows; elsewhere skipped with the reason, asserting nothing.</summary>
-    sealed class WindowsFactAttribute : FactAttribute
-    {
-        public WindowsFactAttribute()
-        {
-            if (!OperatingSystem.IsWindows()) Skip = "Not run: the host is not Windows, so no Job Object can be created. Run on a Windows machine.";
-        }
-    }
+    // The live tests use the shared [WindowsFact] (PlatformFacts.cs, T-FIE-64): off Windows they are
+    // skipped with the reason, asserting nothing, since no Job Object can be created there.
 
     static string Cmd => Path.Combine(Environment.SystemDirectory, "cmd.exe");
 
@@ -399,5 +286,119 @@ public sealed class JobObjectWorkerLimitsTests
             try { if (child is { HasExited: false }) child.Kill(); } catch (InvalidOperationException) { }
             child?.Dispose();
         }
+    }
+}
+
+// T-FIE-64: the tests of this file that assert on every OS. They moved here unchanged from the class
+// above, which holds only OS-bound tests ([LinuxFact], [UnixFact], [WindowsFact] or [MacFact]), so they
+// keep running on every host.
+public sealed class JobObjectWorkerLimitsAnyOsTests
+{
+    [Fact]
+    public void Parse_JobObject_FromString()
+    {
+        Assert.Equal(WorkerIsolation.JobObject, WorkerIsolationSetting.Parse("jobobject"));
+        Assert.Equal(WorkerIsolation.JobObject, WorkerIsolationSetting.Parse(" JobObject "));
+        Assert.Equal(WorkerIsolation.Mxc, WorkerIsolationSetting.Parse("mxc"));
+        Assert.Equal(WorkerIsolation.Bwrap, WorkerIsolationSetting.Parse("bwrap"));
+    }
+
+    [Fact]
+    public void Refuses_Unknown_WorkerIsolation()
+    {
+        foreach (var unknown in new[] { "sandbox", "job", "job-object", "windows", "none" })
+        {
+            WorkerIsolation? selected = null;
+            var error = Assert.Throws<ArgumentException>(() => selected = WorkerIsolationSetting.Parse(unknown));
+            Assert.Contains($"Unknown WorkerIsolation '{unknown}'", error.Message);
+            Assert.Null(selected); // no mode, not even the default, is selected
+        }
+    }
+
+    [Fact]
+    public void Jobobject_is_refused_off_windows_before_any_process_starts_and_never_falls_back()
+    {
+        using var root = new TempDirectory();
+        var plain = new CountingLauncher();
+        var mxc = new CountingMxcLocator();
+        var hosts = new List<JobObjectIsolation> { new(isWindowsHost: false) };
+        if (!OperatingSystem.IsWindows()) hosts.Add(new JobObjectIsolation()); // the real host check
+
+        foreach (var host in hosts)
+        {
+            Assert.False(host.IsWindowsHost);
+            var result = new IsolatedWorkerStarter(WorkerIsolation.JobObject, plain, mxc, WorkerFile, WorkerArguments, jobObjectIsolation: host)
+                .Start(Enabled, root.Path);
+
+            Assert.False(result.Started);
+            Assert.Null(result.Worker);
+            Assert.NotNull(result.Refusal);
+            Assert.Contains("jobobject", result.Refusal);
+            Assert.Contains("Windows", result.Refusal);
+            Assert.Contains("not fall back", result.Refusal);
+            // Refused before the policy is built, so even a bad root is never consulted.
+            Assert.False(new IsolatedWorkerStarter(WorkerIsolation.JobObject, plain, mxc, WorkerFile, WorkerArguments, jobObjectIsolation: host)
+                .Start(Enabled, "../not-checked").Started);
+            Assert.Throws<PlatformNotSupportedException>(() =>
+                host.Start(WorkerPolicy.Build(root.Path), WorkerFile, WorkerArguments, Enabled));
+        }
+
+        Assert.Equal(0, plain.Calls); // no unisolated fallback
+        Assert.Equal(0, mxc.Lookups); // no MXC fallback
+        if (!OperatingSystem.IsWindows())
+            Assert.Throws<PlatformNotSupportedException>(() => JobObject.Create(WorkerProcessLimits.Default));
+    }
+
+    [Fact]
+    public void Unset_isolation_is_the_default_and_requests_no_job_object()
+    {
+        Assert.Equal(WorkerIsolation.Default, WorkerIsolationSetting.Parse(null));
+        Assert.Equal(WorkerIsolation.Default, WorkerIsolationSetting.Parse(""));
+        Assert.Equal(WorkerIsolation.Default, default(WorkerIsolation));
+        Assert.NotEqual(WorkerIsolation.JobObject, WorkerIsolationSetting.Parse(null));
+
+        var plain = new CountingLauncher();
+        var mxc = new CountingMxcLocator();
+        // A host that would refuse jobobject: the default path never consults it, nor the root.
+        var starter = new IsolatedWorkerStarter(WorkerIsolationSetting.Parse(null), plain, mxc, WorkerFile, WorkerArguments,
+            jobObjectIsolation: new JobObjectIsolation(isWindowsHost: false));
+        var result = starter.Start(Enabled, "../not-checked");
+
+        Assert.True(result.Started);
+        Assert.Null(result.Refusal);
+        Assert.Null(result.Policy);
+        Assert.IsType<FakeWorkerProcess>(result.Worker);
+        Assert.Equal(1, plain.Calls);
+        Assert.Equal(0, mxc.Lookups);
+    }
+
+    [Theory]
+    [InlineData(1, 1L)]
+    [InlineData(7, 123_456_789L)]
+    [InlineData(64, 512L * 1024 * 1024)]
+    [InlineData(1000, 6L * 1024 * 1024 * 1024)]
+    public void Limits_map_to_process_memory_active_process_and_kill_on_close(int processes, long memoryBytes)
+    {
+        var info = JobObject.ToLimitInformation(new WorkerProcessLimits(processes, memoryBytes));
+
+        const uint JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008;
+        const uint JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100;
+        const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+        Assert.Equal(JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            (uint)info.BasicLimitInformation.LimitFlags);
+        Assert.Equal((ulong)memoryBytes, (ulong)info.ProcessMemoryLimit);
+        Assert.Equal((uint)processes, info.BasicLimitInformation.ActiveProcessLimit);
+        // Nothing else is limited.
+        Assert.Equal(0UL, (ulong)info.JobMemoryLimit);
+        Assert.Equal(0L, info.BasicLimitInformation.PerProcessUserTimeLimit);
+        Assert.Equal(0L, info.BasicLimitInformation.PerJobUserTimeLimit);
+    }
+
+    [Fact]
+    public void Mapping_refuses_non_positive_limits()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => JobObject.ToLimitInformation(new WorkerProcessLimits(0, 1024)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => JobObject.ToLimitInformation(new WorkerProcessLimits(1, 0)));
+        Assert.Throws<ArgumentNullException>(() => JobObject.ToLimitInformation(null!));
     }
 }

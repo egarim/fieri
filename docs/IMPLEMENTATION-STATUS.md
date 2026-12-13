@@ -596,3 +596,13 @@ test file that does not exist, or (for T-FIE-39 and T-FIE-42) stops saying unrev
   - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
   - Run: `dotnet test Fieri.slnx -c Release`: Passed: 675, Failed: 0, Skipped: 11, Total: 686. The 3 skips added since T-FIE-62 are the `[MacFact]` live Seatbelt tests, which used to return early and count as passed.
 - Not done: the other test files with OS-dependent early returns (later steps); no macOS or Windows run.
+
+## T-FIE-65: tests know their OS, step 2 (realpath temp roots, seven files, TESTING-ON-MACOS)
+
+- State: implemented and tested (test-only change; nothing under `src/` changed). `PlatformFacts.ResolvedTempRoot` (`tests/Fieri.Tests/PlatformFacts.cs`) is the realpath-resolved temp directory; `CodeApplyTests`, `KeyCommandTests`, `SignCommandTests`, `SignedEvidenceTests`, `SkillStoreTests`, `SymlinkRefusalTests` and `VerifyKnownKeysTests` create their fixtures under it, and each has `Fixture_is_under_resolved_temp_root`, which branches on `OperatingSystem.IsMacOS()`. `OsAwareTestsTests` moved into `namespace Fieri.Tests` so `--filter .OsAwareTestsTests.` matches it. See `docs/TESTING-ON-MACOS.md`, `docs/HANDOVER-OS-TESTS-2.md`.
+- Tests: `OsAwareTestsTests` (+5, 12 in all), `Fixture_is_under_resolved_temp_root` in each of the seven files (7).
+- Evidence (.NET SDK 10.0.116, Linux aarch64), from the repository root:
+  - `dotnet build Fieri.slnx -c Release`: 0 warnings, 0 errors.
+  - Run: `dotnet test Fieri.slnx -c Release`: Passed: 687, Failed: 0, Skipped: 11, Total: 698.
+  - Run: `dotnet test Fieri.slnx -c Release --filter .OsAwareTestsTests.`: Passed: 12, Failed: 0, Skipped: 0, Total: 12.
+- Not done: no macOS run, so the macOS branches have not been taken anywhere; the spec's `ResolveLinkTarget` expression is asserted only where no temp-path component is a link (see the handover's open point).

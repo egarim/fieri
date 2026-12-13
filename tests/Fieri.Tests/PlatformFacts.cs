@@ -62,3 +62,71 @@ public sealed class MacFactAttribute : FactAttribute
         if (!hostIsMacOS) Skip = NotMacReason;
     }
 }
+
+// T-FIE-65: realpath-resolved temporary roots. On macOS Path.GetTempPath() is /var/folders/.../T/, and /var is a
+// symbolic link to /private/var, so a fixture created there has a path that production code (which resolves links,
+// e.g. ProcessPolicy.ResolveLinks, git rev-parse) reports differently. Fixtures created under ResolvedTempRoot have
+// no linked component, so their paths compare equal on every OS. See docs/TESTING-ON-MACOS.md.
+
+/// <summary>Temp-root facts for the current OS.</summary>
+public static class PlatformFacts
+{
+    const int MaxLinkHops = 40;
+
+    /// <summary>
+    /// Path.GetTempPath() with every symbolic link resolved, component by component, ending in a directory
+    /// separator like Path.GetTempPath(). On Linux usually "/tmp/"; on macOS "/private/var/folders/.../T/".
+    /// </summary>
+    public static string ResolvedTempRoot { get; } = WithTrailingSeparator(RealPath(Path.GetTempPath()));
+
+    /// <summary>A new, empty directory under <see cref="ResolvedTempRoot"/>, like Directory.CreateTempSubdirectory.</summary>
+    public static DirectoryInfo CreateTempSubdirectory(string prefix) =>
+        Directory.CreateDirectory(Path.Combine(ResolvedTempRoot, prefix + Guid.NewGuid().ToString("N")));
+
+    /// <summary>True when any component of <paramref name="path"/> (or the path itself) is a symbolic link.</summary>
+    public static bool HasLinkedComponent(string path)
+    {
+        var full = Path.GetFullPath(path);
+        for (var current = Path.TrimEndingDirectorySeparator(full); !string.IsNullOrEmpty(current); current = Path.GetDirectoryName(current))
+            if (LinkTargetOf(current) is not null) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// The full path with every symbolic link resolved (like realpath(3), but the last components may be missing).
+    /// Written here, independent of the production resolver, so tests do not check src/ against itself.
+    /// </summary>
+    public static string RealPath(string path)
+    {
+        var hops = 0;
+        return Resolve(Path.GetFullPath(path), ref hops);
+    }
+
+    static string Resolve(string path, ref int hops)
+    {
+        var root = Path.GetPathRoot(path);
+        if (string.IsNullOrEmpty(root)) root = Path.DirectorySeparatorChar.ToString();
+        var current = root;
+        foreach (var part in path[root.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (part == ".") continue;
+            if (part == "..") { current = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(current)) ?? root; continue; }
+            var next = Path.Combine(current, part);
+            var target = LinkTargetOf(next);
+            if (target is null) { current = next; continue; }
+            if (++hops > MaxLinkHops) throw new IOException($"Too many symbolic links while resolving '{path}'.");
+            current = Resolve(Path.IsPathRooted(target) ? target : Path.Combine(current, target), ref hops);
+        }
+        return current;
+    }
+
+    static string? LinkTargetOf(string path)
+    {
+        try { return (Directory.Exists(path) ? new DirectoryInfo(path) : (FileSystemInfo)new FileInfo(path)).LinkTarget; }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
+
+    static string WithTrailingSeparator(string path) =>
+        Path.EndsInDirectorySeparator(path) ? path : path + Path.DirectorySeparatorChar;
+}

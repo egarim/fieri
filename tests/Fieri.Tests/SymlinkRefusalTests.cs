@@ -12,7 +12,7 @@ public sealed class SymlinkRefusalTests
 {
     sealed class TempDirectory : IDisposable
     {
-        public string Path { get; } = Directory.CreateTempSubdirectory("fieri-symlink-test-").FullName;
+        public string Path { get; } = PlatformFacts.CreateTempSubdirectory("fieri-symlink-test-").FullName;
 
         public void Dispose()
         {
@@ -22,6 +22,19 @@ public sealed class SymlinkRefusalTests
         }
     }
 
+    // T-FIE-65: the fixture sits under the realpath-resolved temp root, so paths that production code resolves
+    // (macOS: /var -> /private/var) compare equal to the ones this class builds.
+    [Fact]
+    public void Fixture_is_under_resolved_temp_root()
+    {
+        using var work = new TempDirectory();
+        var fixture = work.Path;
+        Assert.StartsWith(PlatformFacts.ResolvedTempRoot, fixture, StringComparison.Ordinal);
+        Assert.Equal(fixture, PlatformFacts.RealPath(fixture));
+        if (OperatingSystem.IsMacOS() && Path.GetTempPath().StartsWith("/var/folders/", StringComparison.Ordinal))
+            Assert.StartsWith("/private/var/folders/", fixture, StringComparison.Ordinal);
+    }
+
     static class SymlinkSupport
     {
         public static bool Available { get; }
@@ -29,7 +42,7 @@ public sealed class SymlinkRefusalTests
 
         static SymlinkSupport()
         {
-            var directory = Directory.CreateTempSubdirectory("fieri-symlink-probe-");
+            var directory = PlatformFacts.CreateTempSubdirectory("fieri-symlink-probe-");
             var target = System.IO.Path.Combine(directory.FullName, "target.txt");
             var link = System.IO.Path.Combine(directory.FullName, "link.txt");
             File.WriteAllText(target, "probe");
@@ -86,7 +99,7 @@ public sealed class SymlinkRefusalTests
     {
         using var work = new TempDirectory();
         var evidenceDirectory = Directory.CreateDirectory(Path.Combine(work.Path, "docs")).FullName;
-        var target = Path.Combine(Path.GetTempPath(), "fieri-evidence-target-" + Guid.NewGuid().ToString("N") + ".json");
+        var target = Path.Combine(PlatformFacts.ResolvedTempRoot, "fieri-evidence-target-" + Guid.NewGuid().ToString("N") + ".json");
         File.WriteAllText(target, "");
         try
         {

@@ -14,7 +14,19 @@ using Xunit;
 // AC6  public-key on a missing file or a file with no key refuses and prints no key material.
 public sealed class VerifyKnownKeysTests : IDisposable
 {
-    readonly DirectoryInfo dir = Directory.CreateTempSubdirectory("fieri-known-keys-");
+    readonly DirectoryInfo dir = PlatformFacts.CreateTempSubdirectory("fieri-known-keys-");
+
+    // T-FIE-65: the fixture sits under the realpath-resolved temp root, so paths that production code resolves
+    // (macOS: /var -> /private/var) compare equal to the ones this class builds.
+    [Fact]
+    public void Fixture_is_under_resolved_temp_root()
+    {
+        var fixture = dir.FullName;
+        Assert.StartsWith(PlatformFacts.ResolvedTempRoot, fixture, StringComparison.Ordinal);
+        Assert.Equal(fixture, PlatformFacts.RealPath(fixture));
+        if (OperatingSystem.IsMacOS() && Path.GetTempPath().StartsWith("/var/folders/", StringComparison.Ordinal))
+            Assert.StartsWith("/private/var/folders/", fixture, StringComparison.Ordinal);
+    }
 
     public void Dispose()
     {

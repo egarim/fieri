@@ -6,7 +6,8 @@ using Xunit;
 
 // T-FIE-39: the opt-in ScriptSkillRunner. Every test uses a counting process starter in place of bwrap, so
 // the checks, the refusals and the bwrap argument list are shown without starting a real sandbox. Nothing
-// here runs the skill; the real bwrap sandbox is not exercised by these tests (R-SEC1).
+// here runs the skill; the real bwrap sandbox is not exercised by these tests (R-SEC1). T-FIE-64: the
+// fixture writes POSIX '#!/bin/sh' stand-ins for a Linux host, so every test here is [UnixFact].
 public sealed class ScriptSkillExecutionTests : IDisposable
 {
     sealed class CountingStarter : IScriptSkillProcessStarter
@@ -95,7 +96,7 @@ public sealed class ScriptSkillExecutionTests : IDisposable
 
     // ---- acceptance criteria ----
 
-    [Fact]
+    [UnixFact]
     public async Task OffByDefaultStartsNothing()
     {
         var skill = Skill();
@@ -116,7 +117,7 @@ public sealed class ScriptSkillExecutionTests : IDisposable
         Assert.Equal(ScriptSkillOutcome.Ran, (await enabled.RunAsync(skill, ScriptSkillApproval.Sign(skill, reviewer), GoodInput)).Outcome);
     }
 
-    [Fact]
+    [UnixFact]
     public async Task NoTrustAnchorRefused()
     {
         var skill = Skill();
@@ -133,7 +134,7 @@ public sealed class ScriptSkillExecutionTests : IDisposable
         Assert.Empty(Directory.GetFileSystemEntries(workRoot));
     }
 
-    [Fact]
+    [UnixFact]
     public async Task TamperedRecordRefused()
     {
         var skill = Skill();
@@ -176,7 +177,7 @@ public sealed class ScriptSkillExecutionTests : IDisposable
         Assert.Equal(1, starter.Calls);
     }
 
-    [Fact]
+    [UnixFact]
     public async Task InputSchemaMismatchRefused()
     {
         var skill = Skill();
@@ -209,7 +210,7 @@ public sealed class ScriptSkillExecutionTests : IDisposable
         Assert.Null(ScriptSkillInputSchema.Check(GoodInput, skill.InputSchema));
     }
 
-    [Fact]
+    [UnixFact]
     public async Task NonLinuxRefusedNoFallback()
     {
         var skill = Skill();
@@ -232,7 +233,7 @@ public sealed class ScriptSkillExecutionTests : IDisposable
         Assert.Empty(Directory.GetFileSystemEntries(workRoot));
     }
 
-    [Fact]
+    [UnixFact]
     public async Task SandboxArgsDenyNetwork()
     {
         var policy = WorkerPolicy.Build(workRoot);
@@ -258,7 +259,7 @@ public sealed class ScriptSkillExecutionTests : IDisposable
         }
     }
 
-    [Fact]
+    [UnixFact]
     public async Task NoScriptAssemblyInHost()
     {
         var skill = Skill();
@@ -284,7 +285,7 @@ public sealed class ScriptSkillExecutionTests : IDisposable
 
     // ---- supporting checks ----
 
-    [Fact]
+    [UnixFact]
     public async Task UncompilableSkillIsRefusedAndStartsNothing()
     {
         var skill = Skill() with { Source = "this is not C#" };
@@ -295,7 +296,7 @@ public sealed class ScriptSkillExecutionTests : IDisposable
         Assert.Equal(0, starter.Calls);
     }
 
-    [Fact]
+    [UnixFact]
     public void UnsupportedSchemaKeywordFailsClosed()
     {
         var schema = JsonNode.Parse("""{"type":"object","properties":{"a":{"type":"string","pattern":"^x"}}}""")!.AsObject();

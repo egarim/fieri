@@ -8,13 +8,15 @@ and `BwrapPolicy` exactly as Fieri builds it, and checks what the worker could r
 ## Two kinds of test
 
 - **Fake argv** tests build the bwrap argument list and check it. They start no sandbox and run on
-  every OS in the normal `dotnet test Fieri.slnx -c Release`.
+  every OS in the normal `dotnet test Fieri.slnx -c Release` (since T-FIE-64 in `BwrapEscapeAnyOsTests`,
+  at the end of `BwrapEscapeTests.cs`).
 - **Live** tests start real `bwrap` (and `prlimit` inside it) and run a worker. They all use the one
   shared `[LinuxBwrapFact]` attribute, defined once in `BwrapEscapeTests.cs`. It skips a test only
   when the host is not Linux, with the reason "Skipped: the host is not Linux. Live bubblewrap (bwrap)
   sandbox tests run only on Linux." On Linux it never skips, so it cannot be used to disable the live
   tests there. The fake test `LinuxBwrapFact_SkipsOnlyOffLinux` checks this on every OS, and that each
-  of the five live tests carries this attribute and no other.
+  of the five live tests carries this attribute and no other. Since T-FIE-64 `[LinuxBwrapFact]` derives
+  from the shared `[LinuxFact]` (`tests/Fieri.Tests/PlatformFacts.cs`, `docs/HANDOVER-OS-TESTS-1.md`).
 
 **What a live test does on Linux.** Each live script first creates a marker file in the worker root
 (bound into the sandbox at the same path) and prints `SANDBOX-STARTED`. Then:
@@ -124,7 +126,9 @@ sandbox. See `docs/IMPLEMENTATION-STATUS.md`, T-FIE-44.
 | Argv | `FakeArgvHasNetworkUnshared` | plain | `--unshare-net` is a bwrap option and `--share-net` appears nowhere. |
 | Argv | `FakeArgvIgnoresInput` | plain | Hostile argv-like input (`--share-net`, `--bind / /`, `$(id)`, …) goes to stdin only; the argv is the same as for a benign input. |
 
-The plain tests use an in-process starter in place of bwrap and run on every OS; their assertions are
+The plain tests use an in-process starter in place of bwrap. They run on every Unix host and, since T-FIE-64,
+are `[UnixFact]`, because their fixture writes `#!/bin/sh` stand-ins: on Windows they are skipped, not
+applicable. Their assertions are
 on argv elements, not on a formatted string. The bind shape they and the live tests pin is the accepted
 one: the skill's own run directory (its `HOME` and `TMPDIR`) is writable, system tools and the dotnet
 directory are read-only. What these tests do not prove: a fake-argv pass says only what Fieri asks bwrap
@@ -138,13 +142,13 @@ verified, and arbitrary C# must not be run (R-SEC1).
 (see `docs/MACOS-WORKER-SANDBOX.md`). The live tests start the real `/usr/bin/sandbox-exec -p <profile>` with
 the profile `SeatbeltProfile.Render` builds for a fresh worker root.
 
-**Non-macOS behaviour.** Each live test is a plain `[Fact]` that returns at once, asserting nothing, when the
-host is not macOS. It is reported as passed there, and that pass proves nothing about the sandbox. Only a run
-on macOS exercises them. They have not yet run on macOS, so Seatbelt stays not tested live and not verified.
+**Non-macOS behaviour.** Each live test is a `[MacFact]` (T-FIE-64). When the host is not macOS, it is
+reported as skipped, not applicable, with a reason naming macOS, and asserts nothing. Before T-FIE-64 it
+returned at once and was reported as passed. Only a run on macOS exercises them. They have not yet run on macOS, so Seatbelt stays not tested live and not verified.
 
 | Escape | Test | Kind | What it checks |
 | --- | --- | --- | --- |
-| Network, outside writes | `EscapeProfile_DeniesNetworkAndOutsideWrites` | profile check, every OS but Windows | `SeatbeltProfileCheck` (last matching rule wins) refuses outbound TCP to loopback and a public address, inbound and bind; refuses writes to a sibling of the root, its parent, a `<root>-sibling` look-alike, `/etc/hosts` and `/tmp`. Controls: writes under the root are allowed, and a profile with an added network or outside-write allow is caught. |
+| Network, outside writes | `EscapeProfile_DeniesNetworkAndOutsideWrites` | profile check, `[UnixFact]` (every OS but Windows) | `SeatbeltProfileCheck` (last matching rule wins) refuses outbound TCP to loopback and a public address, inbound and bind; refuses writes to a sibling of the root, its parent, a `<root>-sibling` look-alike, `/etc/hosts` and `/tmp`. Controls: writes under the root are allowed, and a profile with an added network or outside-write allow is caught. |
 | Outside writes | `Live_WriteOutsideRoot_IsDenied` | live, macOS only | A sandboxed `/bin/sh` writes a file under the root (control, it exists) and then outside it: the outside file does not exist and the shell exits non-zero. |
 | Network | `Live_OutboundTcp_IsDenied` | live, macOS only | A host loopback listener accepts the host (control); a sandboxed `/usr/bin/nc -z` to it fails and the listener sees no connection. |
 | Home files | `Live_HomeFile_IsNotReadable` | live, macOS only | A sentinel with a random secret under `$HOME` (the host reads it, control): a sandboxed `cat` fails and the secret is not in its output. |

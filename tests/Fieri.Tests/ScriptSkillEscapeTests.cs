@@ -21,7 +21,8 @@ namespace Fieri.Tests;
 // on the host. Anything else fails. Every live run also records the argv the runner gave bwrap and checks
 // that the run directory is the only writable bind and every other bind is read-only. Five plain tests use
 // an in-process starter in place of bwrap: they pin the fail-closed refusal (bwrap denied, bwrap missing)
-// and the argv the runner builds. They check only the cases listed here. See docs/SANDBOX-ESCAPE-TESTS.md.
+// and the argv the runner builds; their fixture writes POSIX '#!/bin/sh' stand-ins, so since T-FIE-64 they are
+// [UnixFact]. They check only the cases listed here. See docs/SANDBOX-ESCAPE-TESTS.md.
 public sealed class ScriptSkillEscapeTests : IDisposable
 {
     const string Started = "SKILL-STARTED";
@@ -705,11 +706,11 @@ public sealed class ScriptSkillEscapeTests : IDisposable
         Console.Write((string)input["text"]!);
         """, ("text", "string"));
 
-    // Fail-closed, bwrap cannot create namespaces, on every OS: the runner refuses with a structured error
+    // Fail-closed, bwrap cannot create namespaces, on every Unix host: the runner refuses with a structured error
     // (SandboxUnavailable, "isolation could not be established", bwrap's error kept), the only process it
     // asked for is bwrap itself (no fallback, no direct dotnet start), the sandboxed skill process was never
     // started, and the skill's marker file is absent on the host.
-    [Fact]
+    [UnixFact]
     public async Task FakeBwrapNamespaceDenied_FailsClosed()
     {
         var (runner, starter) = FakeRunner(namespacesAllowed: false);
@@ -736,7 +737,7 @@ public sealed class ScriptSkillEscapeTests : IDisposable
 
     // Fail-closed, bwrap is not on PATH: the run is refused naming bwrap, nothing is started at all and the
     // skill's marker file is absent on the host.
-    [Fact]
+    [UnixFact]
     public async Task FailClosedBwrapMissing()
     {
         var (runner, starter) = FakeRunner(withBwrap: false);
@@ -760,7 +761,7 @@ public sealed class ScriptSkillEscapeTests : IDisposable
     // the skill's run directory (holding the compiled skill) is the only writable bind; every other bind is
     // read-only and is a system path or the dotnet directory; nothing binds '/' or $HOME, and no argument is
     // or lies under $HOME. Checked element by element, never on a formatted string.
-    [Fact]
+    [UnixFact]
     public async Task FakeArgvIsClosed()
     {
         var (runner, starter) = FakeRunner();
@@ -784,7 +785,7 @@ public sealed class ScriptSkillEscapeTests : IDisposable
 
     // The argv unshares the network: --unshare-net is a bwrap option (before the first "--"), and nothing
     // shares it back.
-    [Fact]
+    [UnixFact]
     public async Task FakeArgvHasNetworkUnshared()
     {
         var (runner, starter) = FakeRunner();
@@ -802,7 +803,7 @@ public sealed class ScriptSkillEscapeTests : IDisposable
     // Hostile, argv-like input (bwrap flags, shell syntax) goes to the skill on stdin only: the argv is the
     // same as for a benign input, apart from the run directory, and still unshares the network and clears
     // the environment.
-    [Fact]
+    [UnixFact]
     public async Task FakeArgvIgnoresInput()
     {
         var (runner, starter) = FakeRunner();

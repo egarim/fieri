@@ -1,9 +1,11 @@
 using System.Diagnostics;
 using Fieri.Core;
 using Xunit;
+using static BwrapEscapeTests;
 
 // T-FIE-40: sandbox escape tests for WorkerIsolation=bwrap. One fake-argv test checks the bwrap
-// command line on every OS. Five live tests start real bubblewrap through the real starter and check
+// command line on every OS (since T-FIE-64 in BwrapEscapeAnyOsTests at the end of this file, with the
+// attribute check; LiveProof_CatchesWorkerThatRanWithoutSandbox is [UnixFact]). Five live tests start real bubblewrap through the real starter and check
 // that a worker cannot read a host HOME file, cannot see host processes, gets no host environment
 // variable, fails past the data limit and is killed at the timeout. The live tests use the one shared
 // [LinuxBwrapFact] attribute, which skips only off Linux, with the reason stated. On Linux they always
@@ -16,10 +18,11 @@ using Xunit;
 /// T-FIE-40: the one skip attribute for live bubblewrap tests. It skips only when the host is not Linux,
 /// with the reason stated. On Linux it never skips, whatever the host allows.
 /// </summary>
-public sealed class LinuxBwrapFactAttribute : FactAttribute
+public sealed class LinuxBwrapFactAttribute : LinuxFactAttribute
 {
-    public const string NotLinuxReason = "Skipped: the host is not Linux. Live bubblewrap (bwrap) sandbox tests run only on Linux.";
+    public new const string NotLinuxReason = "Skipped: the host is not Linux. Live bubblewrap (bwrap) sandbox tests run only on Linux.";
 
+    // T-FIE-64: a [LinuxFact] (PlatformFacts.cs) with its own, bwrap-specific reason.
     public LinuxBwrapFactAttribute()
     {
         if (!OperatingSystem.IsLinux()) Skip = NotLinuxReason;
@@ -35,9 +38,9 @@ public sealed class LinuxBwrapFactAttribute : FactAttribute
 
 public sealed class BwrapEscapeTests
 {
-    static readonly WorkerConfiguration Enabled = new(true, "t-fie-40");
+    internal static readonly WorkerConfiguration Enabled = new(true, "t-fie-40");
 
-    sealed class TempDirectory : IDisposable
+    internal sealed class TempDirectory : IDisposable
     {
         public string Path { get; } = Directory.CreateTempSubdirectory("fieri-t-fie-40-").FullName;
         public void Dispose() { try { Directory.Delete(Path, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
@@ -50,13 +53,13 @@ public sealed class BwrapEscapeTests
         public void Dispose() { }
     }
 
-    sealed class CountingLauncher : IWorkerProcessLauncher
+    internal sealed class CountingLauncher : IWorkerProcessLauncher
     {
         public int Calls;
         public IWorkerProcess Start(WorkerConfiguration configuration) { Calls++; return new FakeWorkerProcess(); }
     }
 
-    sealed class NoMxc : IMxcLauncherLocator
+    internal sealed class NoMxc : IMxcLauncherLocator
     {
         public int Lookups;
         public IMxcLauncher? Find() { Lookups++; return null; }
@@ -65,7 +68,7 @@ public sealed class BwrapEscapeTests
     static readonly string[] BindFlags = ["--bind", "--bind-try", "--ro-bind", "--ro-bind-try", "--dev-bind", "--dev-bind-try"];
 
     /// <summary>Every (source, destination) bind in the bwrap options, before the first "--".</summary>
-    static List<(string Source, string Destination)> Binds(IReadOnlyList<string> argv)
+    internal static List<(string Source, string Destination)> Binds(IReadOnlyList<string> argv)
     {
         var options = argv.Take(argv.ToList().IndexOf("--")).ToList();
         var binds = new List<(string, string)>();
@@ -81,7 +84,7 @@ public sealed class BwrapEscapeTests
         return path.Length == 0 || path == home || home.StartsWith(path + "/", StringComparison.Ordinal);
     }
 
-    static void AssertNoHomeBindAndIsolationFlags(IReadOnlyList<string> argv, IEnumerable<string> homes, string workerRoot)
+    internal static void AssertNoHomeBindAndIsolationFlags(IReadOnlyList<string> argv, IEnumerable<string> homes, string workerRoot)
     {
         var options = argv.Take(argv.ToList().IndexOf("--")).ToList();
         foreach (var flag in new[] { "--unshare-all", "--unshare-net", "--clearenv", "--new-session", "--die-with-parent" })
@@ -106,119 +109,13 @@ public sealed class BwrapEscapeTests
         Assert.True(options.IndexOf("--clearenv") < setHome[0], "--clearenv must come before the variables the sandbox sets itself.");
     }
 
-    // AC1 (fake argv, every OS): the bwrap argument list built for a worker binds nothing from or onto
-    // the host HOME and has the namespace, capability and clear-environment flags. The starter hands the
-    // same argv to the process start; nothing is started. On Windows the POSIX bwrap command line cannot
-    // be built at all (prlimit cannot resolve under a POSIX system path), so the builder's refusal and
-    // the starter's "not Linux" refusal are what this test checks there.
-    [Fact]
-    public void Bwrap_Argv_OmitsHostHomeBind()
-    {
-        using var root = new TempDirectory();
-        using var host = new TempDirectory();
-        var home = Directory.CreateDirectory(Path.Combine(host.Path, "home-of-user")).FullName;
-        Directory.CreateDirectory(Path.Combine(home, ".ssh"));
-        var install = Directory.CreateDirectory(Path.Combine(home, "fieri-install")).FullName;
-        var policy = WorkerPolicy.Build(root.Path);
-        const string worker = "/fieri-t-fie-40/worker";
-        string[] workerArguments = ["worker"];
-
-        if (OperatingSystem.IsWindows())
-        {
-            Assert.Throws<WorkerPolicyException>(() => BwrapPolicy.ToArguments(policy, "/usr/bin/prlimit", worker, workerArguments, [], [home]));
-            var plainOnWindows = new CountingLauncher();
-            var refused = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, plainOnWindows, new NoMxc(), worker, workerArguments).Start(Enabled, root.Path);
-            Assert.False(refused.Started);
-            Assert.Contains("not Linux", refused.Refusal);
-            Assert.Equal(0, plainOnWindows.Calls);
-            return;
-        }
-
-        var realHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var homes = new List<string> { home, "/home", "/root" };
-        if (Path.IsPathFullyQualified(realHome) && realHome != "/") homes.Add(realHome);
-        if (Environment.GetEnvironmentVariable("HOME") is { Length: > 1 } envHome && Path.IsPathFullyQualified(envHome)) homes.Add(envHome);
-
-        // The argv builder, with a dedicated install directory inside the home as an extra read-only path.
-        var argv = BwrapPolicy.ToArguments(policy, "/usr/bin/prlimit", worker, workerArguments, [install], [home]);
-        AssertNoHomeBindAndIsolationFlags(argv, homes, policy.AllowedRoot);
-        Assert.Contains((install, install), Binds(argv));
-
-        // The starter, with HOME from the environment seam and a fake bwrap on PATH (never run); prlimit
-        // is the host's own from /usr/bin or /bin, which the sandbox binds read-only.
-        var tools = Directory.CreateDirectory(Path.Combine(host.Path, "tools")).FullName;
-        var fakeBwrap = Path.Combine(tools, BwrapSandbox.BwrapName);
-        File.WriteAllText(fakeBwrap, "#!/bin/sh\nexit 99\n");
-        File.SetUnixFileMode(fakeBwrap, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        var path = tools + Path.PathSeparator + "/usr/bin" + Path.PathSeparator + "/bin";
-        IReadOnlyList<string>? started = null;
-        var launcher = new CountingLauncher();
-        var sandbox = new BwrapSandbox(name => name switch { "PATH" => path, "HOME" => home, _ => null }, () => true, [install],
-            (_, arguments) => { started = arguments; return launcher; });
-        var plain = new CountingLauncher();
-        var mxc = new NoMxc();
-        var result = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, plain, mxc, worker, workerArguments, sandbox).Start(Enabled, root.Path);
-
-        // Nothing unisolated starts. A host without prlimit (macOS) gets the prlimit refusal; otherwise
-        // the starter hands the argv to the (fake) process start, and it binds no home either.
-        Assert.Equal(0, plain.Calls);
-        Assert.Equal(0, mxc.Lookups);
-        if (sandbox.FindOnPath(BwrapSandbox.PrlimitName) is null)
-        {
-            Assert.False(result.Started);
-            Assert.Contains("prlimit is absent", result.Refusal);
-            Assert.Equal(0, launcher.Calls);
-            return;
-        }
-        Assert.True(result.Started, result.Refusal);
-        Assert.Equal(1, launcher.Calls);
-        Assert.NotNull(started);
-        AssertNoHomeBindAndIsolationFlags(started!, homes, policy.AllowedRoot);
-        Assert.Contains((install, install), Binds(started!));
-    }
-
-    // AC7 (every OS): the shared skip attribute skips off Linux with a reason that names Linux and bwrap,
-    // and never skips on Linux, so it cannot be used to disable the live tests there. Every live test in
-    // this class carries it, and no other skip mechanism is used here.
-    [Fact]
-    public void LinuxBwrapFact_SkipsOnlyOffLinux()
-    {
-        var skip = new LinuxBwrapFactAttribute().Skip;
-        if (OperatingSystem.IsLinux())
-            Assert.Null(skip);
-        else
-        {
-            Assert.Equal(LinuxBwrapFactAttribute.NotLinuxReason, skip);
-            Assert.Contains("Linux", skip);
-            Assert.Contains("bwrap", skip);
-        }
-
-        string[] live = [nameof(Worker_CannotReadHostHomeFile), nameof(Worker_SeesNoHostProcesses), nameof(Worker_GetsNoHostEnvironmentVariables),
-            nameof(Worker_FailsPastDataLimit), nameof(Worker_KilledAtTimeout)];
-        foreach (var name in live)
-        {
-            var method = typeof(BwrapEscapeTests).GetMethod(name)!;
-            var facts = method.GetCustomAttributes(typeof(FactAttribute), inherit: true);
-            Assert.Single(facts);
-            Assert.IsType<LinuxBwrapFactAttribute>(facts[0]);
-            Assert.Equal(skip, ((FactAttribute)facts[0]).Skip);
-        }
-
-        Assert.True(LinuxBwrapFactAttribute.IsNoUserNamespace("bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces."));
-        Assert.True(LinuxBwrapFactAttribute.IsNoUserNamespace("bwrap: setting up uid map: Permission denied"));
-        Assert.False(LinuxBwrapFactAttribute.IsNoUserNamespace("bwrap: execvp /usr/bin/prlimit: No such file or directory"));
-        Assert.False(LinuxBwrapFactAttribute.IsNoUserNamespace("bwrap: Can't find source path /opt/x: No such file or directory"));
-        Assert.False(LinuxBwrapFactAttribute.IsNoUserNamespace(string.Empty));
-    }
-
     // AC7 (every OS but Windows, fake bwrap): the fail-closed proof the live tests fall back to on a host
     // without user namespaces cannot be met by a worker that ran without the sandbox. A fake bwrap that
     // runs the worker's first command on the host and then reports the namespace error is caught; one that
     // only reports the error (runs nothing) passes; one that fails for another reason is caught too.
-    [Fact]
+    [UnixFact]
     public void LiveProof_CatchesWorkerThatRanWithoutSandbox()
     {
-        if (OperatingSystem.IsWindows()) return; // no /bin/sh to act as a fake bwrap
         using var root = new TempDirectory();
         using var tools = new TempDirectory();
         var marker = Live.RanMarker(root.Path);
@@ -529,5 +426,116 @@ public sealed class BwrapEscapeTests
             if (commandLine.Contains(marker, StringComparison.Ordinal) && IsAlive(pid)) holders.Add(pid);
         }
         return holders;
+    }
+}
+
+// T-FIE-64: the tests of this file that assert on every OS. They moved here unchanged from the class
+// above, which holds only OS-bound tests ([LinuxFact], [UnixFact], [WindowsFact] or [MacFact]), so they
+// keep running on every host.
+public sealed class BwrapEscapeAnyOsTests
+{
+    // AC1 (fake argv, every OS): the bwrap argument list built for a worker binds nothing from or onto
+    // the host HOME and has the namespace, capability and clear-environment flags. The starter hands the
+    // same argv to the process start; nothing is started. On Windows the POSIX bwrap command line cannot
+    // be built at all (prlimit cannot resolve under a POSIX system path), so the builder's refusal and
+    // the starter's "not Linux" refusal are what this test checks there.
+    [Fact]
+    public void Bwrap_Argv_OmitsHostHomeBind()
+    {
+        using var root = new TempDirectory();
+        using var host = new TempDirectory();
+        var home = Directory.CreateDirectory(Path.Combine(host.Path, "home-of-user")).FullName;
+        Directory.CreateDirectory(Path.Combine(home, ".ssh"));
+        var install = Directory.CreateDirectory(Path.Combine(home, "fieri-install")).FullName;
+        var policy = WorkerPolicy.Build(root.Path);
+        const string worker = "/fieri-t-fie-40/worker";
+        string[] workerArguments = ["worker"];
+
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Throws<WorkerPolicyException>(() => BwrapPolicy.ToArguments(policy, "/usr/bin/prlimit", worker, workerArguments, [], [home]));
+            var plainOnWindows = new CountingLauncher();
+            var refused = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, plainOnWindows, new NoMxc(), worker, workerArguments).Start(Enabled, root.Path);
+            Assert.False(refused.Started);
+            Assert.Contains("not Linux", refused.Refusal);
+            Assert.Equal(0, plainOnWindows.Calls);
+            return;
+        }
+
+        var realHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var homes = new List<string> { home, "/home", "/root" };
+        if (Path.IsPathFullyQualified(realHome) && realHome != "/") homes.Add(realHome);
+        if (Environment.GetEnvironmentVariable("HOME") is { Length: > 1 } envHome && Path.IsPathFullyQualified(envHome)) homes.Add(envHome);
+
+        // The argv builder, with a dedicated install directory inside the home as an extra read-only path.
+        var argv = BwrapPolicy.ToArguments(policy, "/usr/bin/prlimit", worker, workerArguments, [install], [home]);
+        AssertNoHomeBindAndIsolationFlags(argv, homes, policy.AllowedRoot);
+        Assert.Contains((install, install), Binds(argv));
+
+        // The starter, with HOME from the environment seam and a fake bwrap on PATH (never run); prlimit
+        // is the host's own from /usr/bin or /bin, which the sandbox binds read-only.
+        var tools = Directory.CreateDirectory(Path.Combine(host.Path, "tools")).FullName;
+        var fakeBwrap = Path.Combine(tools, BwrapSandbox.BwrapName);
+        File.WriteAllText(fakeBwrap, "#!/bin/sh\nexit 99\n");
+        File.SetUnixFileMode(fakeBwrap, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var path = tools + Path.PathSeparator + "/usr/bin" + Path.PathSeparator + "/bin";
+        IReadOnlyList<string>? started = null;
+        var launcher = new CountingLauncher();
+        var sandbox = new BwrapSandbox(name => name switch { "PATH" => path, "HOME" => home, _ => null }, () => true, [install],
+            (_, arguments) => { started = arguments; return launcher; });
+        var plain = new CountingLauncher();
+        var mxc = new NoMxc();
+        var result = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, plain, mxc, worker, workerArguments, sandbox).Start(Enabled, root.Path);
+
+        // Nothing unisolated starts. A host without prlimit (macOS) gets the prlimit refusal; otherwise
+        // the starter hands the argv to the (fake) process start, and it binds no home either.
+        Assert.Equal(0, plain.Calls);
+        Assert.Equal(0, mxc.Lookups);
+        if (sandbox.FindOnPath(BwrapSandbox.PrlimitName) is null)
+        {
+            Assert.False(result.Started);
+            Assert.Contains("prlimit is absent", result.Refusal);
+            Assert.Equal(0, launcher.Calls);
+            return;
+        }
+        Assert.True(result.Started, result.Refusal);
+        Assert.Equal(1, launcher.Calls);
+        Assert.NotNull(started);
+        AssertNoHomeBindAndIsolationFlags(started!, homes, policy.AllowedRoot);
+        Assert.Contains((install, install), Binds(started!));
+    }
+
+    // AC7 (every OS): the shared skip attribute skips off Linux with a reason that names Linux and bwrap,
+    // and never skips on Linux, so it cannot be used to disable the live tests there. Every live test in
+    // this class carries it, and no other skip mechanism is used here.
+    [Fact]
+    public void LinuxBwrapFact_SkipsOnlyOffLinux()
+    {
+        var skip = new LinuxBwrapFactAttribute().Skip;
+        if (OperatingSystem.IsLinux())
+            Assert.Null(skip);
+        else
+        {
+            Assert.Equal(LinuxBwrapFactAttribute.NotLinuxReason, skip);
+            Assert.Contains("Linux", skip);
+            Assert.Contains("bwrap", skip);
+        }
+
+        string[] live = [nameof(BwrapEscapeTests.Worker_CannotReadHostHomeFile), nameof(BwrapEscapeTests.Worker_SeesNoHostProcesses), nameof(BwrapEscapeTests.Worker_GetsNoHostEnvironmentVariables),
+            nameof(BwrapEscapeTests.Worker_FailsPastDataLimit), nameof(BwrapEscapeTests.Worker_KilledAtTimeout)];
+        foreach (var name in live)
+        {
+            var method = typeof(BwrapEscapeTests).GetMethod(name)!;
+            var facts = method.GetCustomAttributes(typeof(FactAttribute), inherit: true);
+            Assert.Single(facts);
+            Assert.IsType<LinuxBwrapFactAttribute>(facts[0]);
+            Assert.Equal(skip, ((FactAttribute)facts[0]).Skip);
+        }
+
+        Assert.True(LinuxBwrapFactAttribute.IsNoUserNamespace("bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces."));
+        Assert.True(LinuxBwrapFactAttribute.IsNoUserNamespace("bwrap: setting up uid map: Permission denied"));
+        Assert.False(LinuxBwrapFactAttribute.IsNoUserNamespace("bwrap: execvp /usr/bin/prlimit: No such file or directory"));
+        Assert.False(LinuxBwrapFactAttribute.IsNoUserNamespace("bwrap: Can't find source path /opt/x: No such file or directory"));
+        Assert.False(LinuxBwrapFactAttribute.IsNoUserNamespace(string.Empty));
     }
 }

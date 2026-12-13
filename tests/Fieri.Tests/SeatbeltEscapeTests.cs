@@ -6,9 +6,10 @@ using Xunit;
 
 // T-FIE-59: escape checks for the opt-in, unverified WorkerIsolation=seatbelt mode.
 // - EscapeProfile_DeniesNetworkAndOutsideWrites reads Fieri's rendered SBPL profile with
-//   SeatbeltProfileCheck and runs on every OS (except Windows, whose paths are not POSIX).
-// - The Live_* tests start the real /usr/bin/sandbox-exec with that profile. They assert only on macOS;
-//   on any other OS they return at once without asserting, which proves nothing about the sandbox.
+//   SeatbeltProfileCheck. It is [UnixFact]: it runs on every Unix host and is skipped on Windows, whose
+//   paths are not POSIX.
+// - The Live_* tests start the real /usr/bin/sandbox-exec with that profile. They are [MacFact]: on any
+//   other OS they are reported as skipped, not applicable (T-FIE-64), and prove nothing about the sandbox.
 // Passing here says nothing about Seatbelt's own soundness; the mode stays unverified until an
 // independent review (docs/MACOS-WORKER-SANDBOX.md, docs/SANDBOX-ESCAPE-TESTS.md, R-SEC1).
 public sealed class SeatbeltEscapeTests
@@ -32,10 +33,9 @@ public sealed class SeatbeltEscapeTests
         return (temp, root, outside, profile);
     }
 
-    [Fact]
+    [UnixFact]
     public void EscapeProfile_DeniesNetworkAndOutsideWrites()
     {
-        if (OperatingSystem.IsWindows()) return; // SBPL profiles take POSIX paths
         var (temp, root, outside, profile) = Setup();
         using (temp)
         {
@@ -77,10 +77,9 @@ public sealed class SeatbeltEscapeTests
         return (process.ExitCode, stdout.Result + stderr.Result);
     }
 
-    [Fact]
+    [MacFact]
     public void Live_WriteOutsideRoot_IsDenied()
     {
-        if (!OperatingSystem.IsMacOS()) return; // live Seatbelt runs only on macOS; elsewhere nothing is asserted
         var (temp, root, outside, profile) = Setup();
         using (temp)
         {
@@ -96,10 +95,9 @@ public sealed class SeatbeltEscapeTests
         }
     }
 
-    [Fact]
+    [MacFact]
     public void Live_OutboundTcp_IsDenied()
     {
-        if (!OperatingSystem.IsMacOS()) return; // live Seatbelt runs only on macOS; elsewhere nothing is asserted
         var (temp, _, _, profile) = Setup();
         using (temp)
         using (var listener = new TcpListener(IPAddress.Loopback, 0))
@@ -118,10 +116,9 @@ public sealed class SeatbeltEscapeTests
         }
     }
 
-    [Fact]
+    [MacFact]
     public void Live_HomeFile_IsNotReadable()
     {
-        if (!OperatingSystem.IsMacOS()) return; // live Seatbelt runs only on macOS; elsewhere nothing is asserted
         var home = Environment.GetEnvironmentVariable("HOME");
         Assert.False(string.IsNullOrEmpty(home));
         var (temp, _, _, profile) = Setup();

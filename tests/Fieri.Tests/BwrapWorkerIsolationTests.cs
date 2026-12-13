@@ -3,9 +3,11 @@ using System.Net;
 using System.Net.Sockets;
 using Fieri.Core;
 using Xunit;
+using static BwrapWorkerIsolationTests;
 
-// T-FIE-32: the opt-in WorkerIsolation=bwrap mode. The argv and refusal tests use fakes and run on
-// every host. The three sandbox tests start real bubblewrap and run only on a Linux host where bwrap
+// T-FIE-32: the opt-in WorkerIsolation=bwrap mode. The argv and refusal tests use fakes. Since T-FIE-64
+// the argv tests, which build POSIX paths, are [UnixFact]; the refusal, default and CLI tests run on every
+// host, in BwrapWorkerIsolationAnyOsTests at the end of this file. The three sandbox tests start real bubblewrap and run only on a Linux host where bwrap
 // can create its namespaces; elsewhere they report as skipped with the reason, and are recorded as not
 // run in docs/IMPLEMENTATION-STATUS.md. The mode is off by default until independent review (R-SEC1).
 public sealed class BwrapWorkerIsolationTests
@@ -17,20 +19,20 @@ public sealed class BwrapWorkerIsolationTests
         public void Dispose() { }
     }
 
-    sealed class CountingLauncher : IWorkerProcessLauncher
+    internal sealed class CountingLauncher : IWorkerProcessLauncher
     {
         public int Calls;
         public IWorkerProcess Start(WorkerConfiguration configuration) { Calls++; return new FakeWorkerProcess(); }
     }
 
-    sealed class CountingMxcLocator : IMxcLauncherLocator
+    internal sealed class CountingMxcLocator : IMxcLauncherLocator
     {
         public int Lookups;
         public IMxcLauncher? Find() { Lookups++; return null; }
     }
 
     /// <summary>Stands in for every process start: it records the bwrap path and argv and starts nothing.</summary>
-    sealed class RecordingFactory
+    internal sealed class RecordingFactory
     {
         public int Calls;
         public CountingLauncher Launcher { get; } = new();
@@ -45,18 +47,18 @@ public sealed class BwrapWorkerIsolationTests
         }
     }
 
-    sealed class TempDirectory : IDisposable
+    internal sealed class TempDirectory : IDisposable
     {
         public string Path { get; } = Directory.CreateTempSubdirectory("fieri-t-fie-32-").FullName;
         public void Dispose() { try { Directory.Delete(Path, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }
 
-    static readonly WorkerConfiguration Enabled = new(true, "t-fie-32");
-    const string WorkerFile = "/fieri-t-fie-32/worker";
-    static readonly string[] WorkerArguments = ["worker"];
+    internal static readonly WorkerConfiguration Enabled = new(true, "t-fie-32");
+    internal const string WorkerFile = "/fieri-t-fie-32/worker";
+    internal static readonly string[] WorkerArguments = ["worker"];
 
     /// <summary>A PATH directory holding executable 'bwrap' and 'prlimit' stand-ins (never run), as asked for.</summary>
-    static string FakeToolDirectory(TempDirectory temp, bool bwrap, bool prlimit)
+    internal static string FakeToolDirectory(TempDirectory temp, bool bwrap, bool prlimit)
     {
         var directory = Directory.CreateDirectory(Path.Combine(temp.Path, "path")).FullName;
         if (bwrap) WriteExecutable(Path.Combine(directory, BwrapSandbox.BwrapName));
@@ -85,10 +87,9 @@ public sealed class BwrapWorkerIsolationTests
 
     // AC1: the argv built from a WorkerPolicy has the no-network flag, read-only binds for the system
     // paths, exactly one writable bind (the worker root) and prlimit limits equal to the policy values.
-    [Fact]
+    [UnixFact]
     public void Bwrap_argv_is_built_from_worker_policy()
     {
-        if (OperatingSystem.IsWindows()) return; // POSIX system paths are the rule here
         using var root = new TempDirectory();
         var limits = new WorkerProcessLimits(7, 123_456_789);
         var policy = WorkerPolicy.Build(root.Path, new WorkerExecutionOptions { CallTimeout = TimeSpan.FromSeconds(9) }, limits);
@@ -154,10 +155,9 @@ public sealed class BwrapWorkerIsolationTests
 
     // AC1 (policy guard): a root of '/' or one containing a system path cannot be the writable bind,
     // and a prlimit outside the read-only system paths (missing inside the sandbox) is refused.
-    [Fact]
+    [UnixFact]
     public void Bwrap_argv_refuses_root_over_system_paths_and_foreign_prlimit()
     {
-        if (OperatingSystem.IsWindows()) return; // POSIX paths are the rule here
         using var root = new TempDirectory();
         var policy = WorkerPolicy.Build(root.Path);
 
@@ -175,10 +175,9 @@ public sealed class BwrapWorkerIsolationTests
     // AC1 (policy guard, security review): a read-only path equal to or under the writable worker root
     // would be writable inside the sandbox (the root's bind comes after it), so it is refused, both by
     // the argv builder and by the starter, which then starts nothing.
-    [Fact]
+    [UnixFact]
     public void Bwrap_argv_refuses_read_only_path_inside_worker_root()
     {
-        if (OperatingSystem.IsWindows()) return; // POSIX paths are the rule here
         using var root = new TempDirectory();
         var policy = WorkerPolicy.Build(root.Path);
         var inside = Path.Combine(policy.AllowedRoot, "install");
@@ -227,10 +226,9 @@ public sealed class BwrapWorkerIsolationTests
     // directory containing it, would let the worker read and return secrets such as ~/.ssh, so it is
     // refused by the argv builder and by the starter, which then starts nothing. /home, /root and any
     // user's home under /home are refused too; a dedicated directory inside the home is accepted.
-    [Fact]
+    [UnixFact]
     public void Bwrap_argv_refuses_read_only_path_equal_to_or_containing_home()
     {
-        if (OperatingSystem.IsWindows()) return; // POSIX paths are the rule here
         using var root = new TempDirectory();
         var policy = WorkerPolicy.Build(root.Path);
         using var host = new TempDirectory();
@@ -288,10 +286,9 @@ public sealed class BwrapWorkerIsolationTests
     // could read, change and return ~/.ssh and similar secrets. Both the argv builder and the starter
     // refuse it, and the starter then starts nothing. A dedicated directory inside the home (~/work)
     // is accepted as the root.
-    [Fact]
+    [UnixFact]
     public void Bwrap_refuses_worker_root_equal_to_or_containing_home()
     {
-        if (OperatingSystem.IsWindows()) return; // POSIX paths are the rule here
         using var host = new TempDirectory();
         var home = Directory.CreateDirectory(Path.Combine(host.Path, "home-of-user")).FullName;
         Directory.CreateDirectory(Path.Combine(home, ".ssh"));
@@ -354,122 +351,11 @@ public sealed class BwrapWorkerIsolationTests
         }
     }
 
-    // AC2: bwrap absent from the probed PATH: a refusal naming bwrap, no worker process started (the
-    // process factory is never called) and no unisolated run (plain launcher 0, MXC never consulted).
-    [Fact]
-    public void Bwrap_mode_refuses_when_bwrap_absent()
-    {
-        using var root = new TempDirectory();
-        using var tools = new TempDirectory();
-        var path = FakeToolDirectory(tools, bwrap: false, prlimit: true);
-        var factory = new RecordingFactory();
-        var sandbox = new BwrapSandbox(name => name == "PATH" ? path : null, () => true, [], factory.Create);
-        Assert.Null(sandbox.FindOnPath(BwrapSandbox.BwrapName));
-
-        var plain = new CountingLauncher();
-        var mxc = new CountingMxcLocator();
-        var result = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, plain, mxc, WorkerFile, WorkerArguments, sandbox).Start(Enabled, root.Path);
-
-        Assert.False(result.Started);
-        Assert.Null(result.Worker);
-        Assert.NotNull(result.Refusal);
-        Assert.Contains("bwrap is absent", result.Refusal);
-        Assert.Contains("does not fall back", result.Refusal);
-        Assert.Equal(0, factory.Calls);
-        Assert.Equal(0, factory.Launcher.Calls);
-        Assert.Equal(0, plain.Calls);
-        Assert.Equal(0, mxc.Lookups);
-
-        // A relative PATH entry holding 'bwrap' is not trusted either.
-        var relative = new BwrapSandbox(name => name == "PATH" ? "." : null, () => true, [], factory.Create);
-        Assert.Null(relative.FindOnPath(BwrapSandbox.BwrapName));
-    }
-
-    // AC3: the platform seam reports non-Linux: refused with an error, nothing probed or started, no
-    // fallback to the plain launcher or MXC.
-    [Fact]
-    public void Bwrap_mode_refuses_on_non_linux_host()
-    {
-        using var root = new TempDirectory();
-        using var tools = new TempDirectory();
-        var path = FakeToolDirectory(tools, bwrap: true, prlimit: true);
-        var probes = 0;
-        var factory = new RecordingFactory();
-        var sandbox = new BwrapSandbox(name => { probes++; return name == "PATH" ? path : null; }, () => false, [], factory.Create);
-
-        var plain = new CountingLauncher();
-        var mxc = new CountingMxcLocator();
-        var result = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, plain, mxc, WorkerFile, WorkerArguments, sandbox).Start(Enabled, root.Path);
-
-        Assert.False(result.Started);
-        Assert.Null(result.Worker);
-        Assert.Contains("not Linux", result.Refusal);
-        Assert.Equal(0, probes);
-        Assert.Equal(0, factory.Calls);
-        Assert.Equal(0, plain.Calls);
-        Assert.Equal(0, mxc.Lookups);
-    }
-
-    // AC4: the default WorkerIsolation is not bwrap, and default mode never touches the bwrap seams.
-    // WorkerProcessLimitTests and WorkerProcessTimeoutTests run unmodified in the same suite.
-    [Fact]
-    public void Default_isolation_is_not_bwrap()
-    {
-        Assert.NotEqual(WorkerIsolation.Bwrap, default(WorkerIsolation));
-        Assert.NotEqual(WorkerIsolation.Bwrap, WorkerIsolationSetting.Parse(null));
-        Assert.NotEqual(WorkerIsolation.Bwrap, WorkerIsolationSetting.Parse(""));
-        Assert.Equal(WorkerIsolation.Bwrap, WorkerIsolationSetting.Parse("bwrap"));
-
-        var probes = 0;
-        var factory = new RecordingFactory();
-        var sandbox = new BwrapSandbox(_ => { probes++; return null; }, () => { probes++; return true; }, [], factory.Create);
-        var plain = new CountingLauncher();
-        var result = new IsolatedWorkerStarter(WorkerIsolationSetting.Parse(null), plain, new CountingMxcLocator(), WorkerFile, WorkerArguments, sandbox)
-            .Start(Enabled, "../not-checked");
-
-        Assert.True(result.Started);
-        Assert.Equal(1, plain.Calls);
-        Assert.Equal(0, probes);
-        Assert.Equal(0, factory.Calls);
-    }
-
-    // AC2 through the real CLI: FIERI_WORKER_ISOLATION=bwrap with a PATH that holds no bwrap exits 3
-    // with the refusal on stderr, prints nothing on stdout and no unhandled exception.
-    [Fact]
-    public async Task Cli_bwrap_without_bwrap_exits_nonzero()
-    {
-        using var root = new TempDirectory();
-        var cli = Path.Combine(AppContext.BaseDirectory, "Fieri.Cli.dll");
-        Assert.True(File.Exists(cli), $"Fieri.Cli.dll not found next to the tests at {cli}.");
-        var host = Environment.ProcessPath is { } current && Path.GetFileNameWithoutExtension(current) == "dotnet"
-            ? current
-            : Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } dotnet && File.Exists(dotnet) ? dotnet : "dotnet";
-
-        var start = new ProcessStartInfo(host) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, WorkingDirectory = root.Path };
-        foreach (var argument in new[] { cli, "worker-call", "--root", root.Path, "hello" }) start.ArgumentList.Add(argument);
-        start.Environment[WorkerIsolationSetting.EnvironmentVariable] = "bwrap";
-        start.Environment["PATH"] = root.Path; // an empty directory: no 'bwrap' anywhere on PATH
-        start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
-        start.Environment["DOTNET_NOLOGO"] = "1";
-
-        using var process = Process.Start(start)!;
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
-        var stderrTask = process.StandardError.ReadToEndAsync();
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        await process.WaitForExitAsync(deadline.Token);
-        var stdout = await stdoutTask;
-        var stderr = await stderrTask;
-
-        Assert.Equal(3, process.ExitCode);
-        Assert.Contains(OperatingSystem.IsLinux() ? "bwrap is absent" : "not Linux", stderr);
-        Assert.DoesNotContain("Unhandled exception", stderr, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal(string.Empty, stdout.Trim());
-    }
-
     // ---- AC5: real bubblewrap. Each runs a shell inside the sandbox through the real starter. ----
 
     /// <summary>Runs only where a real bwrap sandbox can be created; otherwise skipped with the reason.</summary>
-    sealed class BwrapSandboxFactAttribute : FactAttribute
+    /// <remarks>T-FIE-64: a [LinuxFact] (PlatformFacts.cs) that also skips where bwrap cannot create a sandbox.</remarks>
+    sealed class BwrapSandboxFactAttribute : LinuxFactAttribute
     {
         public BwrapSandboxFactAttribute()
         {
@@ -593,5 +479,123 @@ public sealed class BwrapWorkerIsolationTests
         Assert.DoesNotContain("SPAWNED 200", output);
         var spawned = output.Split('\n').Where(l => l.StartsWith("SPAWNED ", StringComparison.Ordinal)).Select(l => int.Parse(l[8..].Trim())).Max();
         Assert.True(spawned <= limits.MaxProcesses, $"{spawned} processes started under a limit of {limits.MaxProcesses}.");
+    }
+}
+
+// T-FIE-64: the tests of this file that assert on every OS. They moved here unchanged from the class
+// above, which holds only OS-bound tests ([LinuxFact], [UnixFact], [WindowsFact] or [MacFact]), so they
+// keep running on every host.
+public sealed class BwrapWorkerIsolationAnyOsTests
+{
+    // AC2: bwrap absent from the probed PATH: a refusal naming bwrap, no worker process started (the
+    // process factory is never called) and no unisolated run (plain launcher 0, MXC never consulted).
+    [Fact]
+    public void Bwrap_mode_refuses_when_bwrap_absent()
+    {
+        using var root = new TempDirectory();
+        using var tools = new TempDirectory();
+        var path = FakeToolDirectory(tools, bwrap: false, prlimit: true);
+        var factory = new RecordingFactory();
+        var sandbox = new BwrapSandbox(name => name == "PATH" ? path : null, () => true, [], factory.Create);
+        Assert.Null(sandbox.FindOnPath(BwrapSandbox.BwrapName));
+
+        var plain = new CountingLauncher();
+        var mxc = new CountingMxcLocator();
+        var result = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, plain, mxc, WorkerFile, WorkerArguments, sandbox).Start(Enabled, root.Path);
+
+        Assert.False(result.Started);
+        Assert.Null(result.Worker);
+        Assert.NotNull(result.Refusal);
+        Assert.Contains("bwrap is absent", result.Refusal);
+        Assert.Contains("does not fall back", result.Refusal);
+        Assert.Equal(0, factory.Calls);
+        Assert.Equal(0, factory.Launcher.Calls);
+        Assert.Equal(0, plain.Calls);
+        Assert.Equal(0, mxc.Lookups);
+
+        // A relative PATH entry holding 'bwrap' is not trusted either.
+        var relative = new BwrapSandbox(name => name == "PATH" ? "." : null, () => true, [], factory.Create);
+        Assert.Null(relative.FindOnPath(BwrapSandbox.BwrapName));
+    }
+
+    // AC3: the platform seam reports non-Linux: refused with an error, nothing probed or started, no
+    // fallback to the plain launcher or MXC.
+    [Fact]
+    public void Bwrap_mode_refuses_on_non_linux_host()
+    {
+        using var root = new TempDirectory();
+        using var tools = new TempDirectory();
+        var path = FakeToolDirectory(tools, bwrap: true, prlimit: true);
+        var probes = 0;
+        var factory = new RecordingFactory();
+        var sandbox = new BwrapSandbox(name => { probes++; return name == "PATH" ? path : null; }, () => false, [], factory.Create);
+
+        var plain = new CountingLauncher();
+        var mxc = new CountingMxcLocator();
+        var result = new IsolatedWorkerStarter(WorkerIsolation.Bwrap, plain, mxc, WorkerFile, WorkerArguments, sandbox).Start(Enabled, root.Path);
+
+        Assert.False(result.Started);
+        Assert.Null(result.Worker);
+        Assert.Contains("not Linux", result.Refusal);
+        Assert.Equal(0, probes);
+        Assert.Equal(0, factory.Calls);
+        Assert.Equal(0, plain.Calls);
+        Assert.Equal(0, mxc.Lookups);
+    }
+
+    // AC4: the default WorkerIsolation is not bwrap, and default mode never touches the bwrap seams.
+    // WorkerProcessLimitTests and WorkerProcessTimeoutTests run unmodified in the same suite.
+    [Fact]
+    public void Default_isolation_is_not_bwrap()
+    {
+        Assert.NotEqual(WorkerIsolation.Bwrap, default(WorkerIsolation));
+        Assert.NotEqual(WorkerIsolation.Bwrap, WorkerIsolationSetting.Parse(null));
+        Assert.NotEqual(WorkerIsolation.Bwrap, WorkerIsolationSetting.Parse(""));
+        Assert.Equal(WorkerIsolation.Bwrap, WorkerIsolationSetting.Parse("bwrap"));
+
+        var probes = 0;
+        var factory = new RecordingFactory();
+        var sandbox = new BwrapSandbox(_ => { probes++; return null; }, () => { probes++; return true; }, [], factory.Create);
+        var plain = new CountingLauncher();
+        var result = new IsolatedWorkerStarter(WorkerIsolationSetting.Parse(null), plain, new CountingMxcLocator(), WorkerFile, WorkerArguments, sandbox)
+            .Start(Enabled, "../not-checked");
+
+        Assert.True(result.Started);
+        Assert.Equal(1, plain.Calls);
+        Assert.Equal(0, probes);
+        Assert.Equal(0, factory.Calls);
+    }
+
+    // AC2 through the real CLI: FIERI_WORKER_ISOLATION=bwrap with a PATH that holds no bwrap exits 3
+    // with the refusal on stderr, prints nothing on stdout and no unhandled exception.
+    [Fact]
+    public async Task Cli_bwrap_without_bwrap_exits_nonzero()
+    {
+        using var root = new TempDirectory();
+        var cli = Path.Combine(AppContext.BaseDirectory, "Fieri.Cli.dll");
+        Assert.True(File.Exists(cli), $"Fieri.Cli.dll not found next to the tests at {cli}.");
+        var host = Environment.ProcessPath is { } current && Path.GetFileNameWithoutExtension(current) == "dotnet"
+            ? current
+            : Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } dotnet && File.Exists(dotnet) ? dotnet : "dotnet";
+
+        var start = new ProcessStartInfo(host) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, WorkingDirectory = root.Path };
+        foreach (var argument in new[] { cli, "worker-call", "--root", root.Path, "hello" }) start.ArgumentList.Add(argument);
+        start.Environment[WorkerIsolationSetting.EnvironmentVariable] = "bwrap";
+        start.Environment["PATH"] = root.Path; // an empty directory: no 'bwrap' anywhere on PATH
+        start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+        start.Environment["DOTNET_NOLOGO"] = "1";
+
+        using var process = Process.Start(start)!;
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await process.WaitForExitAsync(deadline.Token);
+        var stdout = await stdoutTask;
+        var stderr = await stderrTask;
+
+        Assert.Equal(3, process.ExitCode);
+        Assert.Contains(OperatingSystem.IsLinux() ? "bwrap is absent" : "not Linux", stderr);
+        Assert.DoesNotContain("Unhandled exception", stderr, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(string.Empty, stdout.Trim());
     }
 }

@@ -28,7 +28,7 @@ public static class Program
         "fieri key new file | fieri key entry file --key-id id --owner name [--role role] | fieri review evidence.json --key reviewer.key | " +
         "fieri verify-review review.json --evidence evidence.json [--reviewers keys.json] | " +
         "fieri analyze script.csx | fieri self-check | fieri bench [--warmup N] [--repeat N] | " +
-        "fieri bench-summary run.json... | " +
+        "fieri bench-summary run.json... | fieri matrix-row [--header] [report.json] | " +
         "fieri skill add|approve|revoke|list ... | fieri worker --token <token> | " +
         WorkerCallUsage;
 
@@ -103,6 +103,9 @@ public static class Program
                     // T-FIE-62: read-only summary of saved paired bench --direct runs; runs nothing.
                     case "bench-summary":
                         return await BenchSummary.RunAsync(args, stdout, stderr, workingDirectory);
+                    // T-FIE-67: read-only; turns a verify script's JSON report into a VERIFICATION-MATRIX row.
+                    case "matrix-row":
+                        return await MatrixRow.RunAsync(args, stdout, stderr, workingDirectory);
                     case "skill":
                         return await SkillCommand.RunAsync(args, stdout, stderr, workingDirectory, token);
                     case "worker":

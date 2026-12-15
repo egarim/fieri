@@ -22,6 +22,8 @@ public enum WorkerIsolation
     JobObject,
     /// <summary>T-FIE-59, opt-in and unverified until independent review: the worker starts under the macOS Seatbelt sandbox, or not at all. Trusted workers only.</summary>
     Seatbelt,
+    /// <summary>T-FIE-72, opt-in, owner-approved and unreviewed: the trusted worker starts in a Windows AppContainer, or not at all. Not evidence of isolation.</summary>
+    AppContainer,
 }
 
 public static class WorkerIsolationSetting
@@ -29,7 +31,7 @@ public static class WorkerIsolationSetting
     /// <summary>The environment variable that selects the mode, as in <c>FIERI_WORKER_ISOLATION=mxc</c>.</summary>
     public const string EnvironmentVariable = "FIERI_WORKER_ISOLATION";
 
-    /// <summary>Unset or empty means <see cref="WorkerIsolation.Default"/>; "default", "mxc", "bwrap", "jobobject" and "seatbelt" are accepted; anything else throws.</summary>
+    /// <summary>Unset or empty means <see cref="WorkerIsolation.Default"/>; "default", "mxc", "bwrap", "jobobject", "seatbelt" and "appcontainer" are accepted; anything else throws.</summary>
     public static WorkerIsolation Parse(string? value) => value?.Trim().ToLowerInvariant() switch
     {
         null or "" or "default" => WorkerIsolation.Default,
@@ -37,7 +39,8 @@ public static class WorkerIsolationSetting
         "bwrap" => WorkerIsolation.Bwrap,
         "jobobject" => WorkerIsolation.JobObject,
         "seatbelt" => WorkerIsolation.Seatbelt,
-        _ => throw new ArgumentException($"Unknown WorkerIsolation '{value}'; expected 'default', 'mxc', 'bwrap', 'jobobject' or 'seatbelt'.", nameof(value)),
+        "appcontainer" => WorkerIsolation.AppContainer,
+        _ => throw new ArgumentException($"Unknown WorkerIsolation '{value}'; expected 'default', 'mxc', 'bwrap', 'jobobject', 'seatbelt' or 'appcontainer'.", nameof(value)),
     };
 }
 
@@ -285,6 +288,10 @@ public sealed record WorkerStartResult(IWorkerProcess? Worker, string? Refusal, 
 /// T-FIE-59: Seatbelt mode refuses on a host that is not macOS, then refuses a worker not marked
 /// trusted, then builds the worker policy and starts the worker through sandbox-exec with Fieri's own
 /// SBPL profile and ulimits. No refusal falls back to bwrap, MXC, a Job Object or a plain process.
+/// T-FIE-72: AppContainer mode refuses on a host that is not Windows, then refuses a worker not marked
+/// trusted, then builds the worker policy and starts the worker in a fresh AppContainer profile. A
+/// native failure is an appcontainer refusal; any profile it created is deleted, and nothing else is
+/// tried in its place.
 /// </summary>
 public sealed class IsolatedWorkerStarter(
     WorkerIsolation isolation,
@@ -294,7 +301,8 @@ public sealed class IsolatedWorkerStarter(
     IReadOnlyList<string> workerArguments,
     BwrapSandbox? bwrapSandbox = null,
     JobObjectIsolation? jobObjectIsolation = null,
-    SeatbeltIsolation? seatbeltIsolation = null)
+    SeatbeltIsolation? seatbeltIsolation = null,
+    AppContainerIsolation? appContainerIsolation = null)
 {
     public WorkerIsolation Isolation { get; } = isolation;
 
@@ -314,6 +322,8 @@ public sealed class IsolatedWorkerStarter(
             return StartJobObject(jobObjectIsolation ?? new JobObjectIsolation(), configuration, workerRoot, options, limits);
         if (Isolation == WorkerIsolation.Seatbelt)
             return StartSeatbelt(seatbeltIsolation ?? new SeatbeltIsolation(), configuration, workerRoot, options, limits);
+        if (Isolation == WorkerIsolation.AppContainer)
+            return StartAppContainer(appContainerIsolation ?? new AppContainerIsolation(), configuration, workerRoot, options, limits);
         if (Isolation != WorkerIsolation.Mxc)
             return new WorkerStartResult(null, $"WorkerIsolation={Isolation} is not a known mode; the worker was not started.", null);
 
@@ -328,6 +338,26 @@ public sealed class IsolatedWorkerStarter(
                 " or put 'mxc' on PATH). The worker was not started and Fieri does not fall back to an unisolated launch.", policy);
 
         return new WorkerStartResult(launcher.Start(MxcPolicy.ToJson(policy), workerFileName, workerArguments, configuration), null, policy);
+    }
+
+    WorkerStartResult StartAppContainer(AppContainerIsolation appContainer, WorkerConfiguration configuration, string workerRoot, WorkerExecutionOptions? options, WorkerProcessLimits? limits)
+    {
+        if (appContainer.Refusal() is { } refusal)
+            return new WorkerStartResult(null, refusal, null);
+
+        WorkerPolicy policy;
+        try { policy = WorkerPolicy.Build(workerRoot, options, limits); }
+        catch (WorkerPolicyException ex) { return new WorkerStartResult(null, $"WorkerIsolation=appcontainer refused: {ex.Message} The worker was not started.", null); }
+
+        try { return new WorkerStartResult(appContainer.Start(policy, workerFileName, workerArguments, configuration), null, policy); }
+        catch (Exception ex) when (AppContainerIsolation.IsStartFailure(ex))
+        {
+            // A profile created before the failure is deleted now; the refusal still names the start failure.
+            var failure = AppContainerIsolation.StartFailedRefusal(ex);
+            try { appContainer.DeleteProfiles(); }
+            catch (AggregateException deletion) { failure += $" The AppContainer profile could not be deleted: {deletion.InnerExceptions[0].Message}"; }
+            return new WorkerStartResult(null, failure, policy);
+        }
     }
 
     WorkerStartResult StartSeatbelt(SeatbeltIsolation seatbelt, WorkerConfiguration configuration, string workerRoot, WorkerExecutionOptions? options, WorkerProcessLimits? limits)

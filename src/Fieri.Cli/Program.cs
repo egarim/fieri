@@ -34,7 +34,7 @@ public static class Program
 
     // T-FIE-54: the one worker-call usage line, shared by the top-level usage and worker-call's own
     // invalid-usage output, so neither can drop an isolation mode the parser accepts.
-    internal const string WorkerCallUsage = "fieri worker-call [--worker-isolation default|mxc|bwrap|jobobject|seatbelt] [--root dir] message";
+    internal const string WorkerCallUsage = "fieri worker-call [--worker-isolation default|mxc|bwrap|jobobject|seatbelt|appcontainer] [--root dir] message";
 
     // T-FIE-09: the checked-in self-check is the same restore/build/test sequence the acceptance gate
     // runs. It is kept in code so the command works in any checkout without an examples/ file.
@@ -211,13 +211,17 @@ public static class Program
     // T-FIE-59: WorkerIsolation=seatbelt starts the worker under the macOS Seatbelt sandbox and
     // refuses, exit code 3 (SeatbeltIsolation.NotMacOSRefusal), on a host that is not macOS. This CLI's
     // own echo worker is the only worker it marks trusted. Opt-in, unverified, no fallback.
+    // T-FIE-72: WorkerIsolation=appcontainer starts this CLI's own trusted echo worker in a fresh
+    // Windows AppContainer profile, deleted when the worker ends, and refuses, exit code 3
+    // (AppContainerIsolation.NotWindowsRefusal), on a host that is not Windows. "--isolation" is
+    // accepted as another spelling of "--worker-isolation". Opt-in, owner-approved, unreviewed, no fallback.
     static async Task<int> WorkerCallAsync(string[] args, TextWriter stdout, TextWriter stderr, string workingDirectory, CancellationToken token)
     {
         const string usage = "Usage: " + WorkerCallUsage;
         string? isolationText = null, root = null, message = null;
         for (var i = 1; i < args.Length; i++)
         {
-            if (args[i] == "--worker-isolation" && i + 1 < args.Length && isolationText is null) { isolationText = args[++i]; continue; }
+            if (args[i] is "--worker-isolation" or "--isolation" && i + 1 < args.Length && isolationText is null) { isolationText = args[++i]; continue; }
             if (args[i] == "--root" && i + 1 < args.Length && root is null) { root = args[++i]; continue; }
             if (!args[i].StartsWith("--", StringComparison.Ordinal) && message is null) { message = args[i]; continue; }
             await stderr.WriteLineAsync(usage);
@@ -232,9 +236,11 @@ public static class Program
         var (fileName, arguments) = OwnWorkerCommand();
         var sessionToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         var configuration = new WorkerConfiguration(Enabled: true, Token: sessionToken);
+        using var appContainer = new AppContainerIsolation(workerTrusted: true);
         var starter = new IsolatedWorkerStarter(isolation, new ProcessWorkerLauncher(fileName, arguments), new ExternalMxcLauncherLocator(), fileName, arguments,
             new BwrapSandbox(readOnlyPaths: OwnWorkerReadOnlyPaths(fileName)),
-            seatbeltIsolation: new SeatbeltIsolation(workerTrusted: true, readOnlyPaths: OwnWorkerReadOnlyPaths(fileName)));
+            seatbeltIsolation: new SeatbeltIsolation(workerTrusted: true, readOnlyPaths: OwnWorkerReadOnlyPaths(fileName)),
+            appContainerIsolation: appContainer);
         var started = starter.Start(configuration, Path.Combine(workingDirectory, root ?? "."));
         if (!started.Started)
         {

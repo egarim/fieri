@@ -606,3 +606,62 @@ test file that does not exist, or (for T-FIE-39 and T-FIE-42) stops saying unrev
   - Run: `dotnet test Fieri.slnx -c Release`: Passed: 687, Failed: 0, Skipped: 11, Total: 698.
   - Run: `dotnet test Fieri.slnx -c Release --filter .OsAwareTestsTests.`: Passed: 12, Failed: 0, Skipped: 0, Total: 12.
 - Not done: no macOS run, so the macOS branches have not been taken anywhere; the spec's `ResolveLinkTarget` expression is asserted only where no temp-path component is a link (see the handover's open point).
+
+## Merged slices recorded after the fact, second catch-up (T-FIE-70)
+
+The six sections below record slices that were merged into main without an entry here (T-FIE-51, 54, 56,
+58, 59 and 67). As under T-FIE-55, each keeps the state its own evidence supports and no higher; none is
+moved to verified or benchmarked, and T-FIE-59 stays unreviewed under R-SEC1. Every `Run:` line is a
+filtered run made for T-FIE-70 on this host (.NET SDK 10.0.116, Linux aarch64 under WSL2, run as root;
+commit e43d6dd, which T-FIE-70 changes only in docs and in `ImplementationStatusTests`), from the repository
+root, after `dotnet build Fieri.slnx -c Release` (0 errors), with
+`dotnet test Fieri.slnx -c Release --no-build --filter "FullyQualifiedName~<ClassName>"`. See
+`docs/HANDOVER-STATUS-CATCHUP.md`. `tests/Fieri.Tests/ImplementationStatusTests.cs` lists all six.
+
+## T-FIE-51: Skill store hash chain and `fieri skill head`
+
+- State: implemented and tested. With `SkillStore.HashChain` on (every store the CLI opens), each record carries `prev`, the SHA-256 of the record line before it; a removed, edited or reordered record makes the load fail with the line number. `fieri skill head [--expect hash]` prints the head and exits 1 on a mismatch. A store with the chain off reads and writes as before.
+- Code: `src/Fieri.Core/SkillStore.cs` (`HashChain`, `GenesisHash`, `RecordHash`, `Head`, `ContainsHead`), `src/Fieri.Cli/Skill.cs` (`skill head`); `docs/SKILL-STORE.md`, `README.md`, `docs/HANDOVER-T-FIE-51.md`.
+- Tests: `SkillStoreChainTests` (`tests/Fieri.Tests/SkillStoreChainTests.cs`).
+- Run: `FullyQualifiedName~SkillStoreChainTests` Passed: 17, Failed: 0, Skipped: 0, Total: 17.
+- Not done: the head is pinned only when a caller passes `--expect`; nothing stores or publishes the expected head. No host other than this one.
+
+## T-FIE-54: `fieri worker-call` usage lists every isolation mode
+
+- State: tested. The `fieri worker-call` usage line lists every `--worker-isolation` mode, `jobobject` included (and, since T-FIE-59, `seatbelt`), and a test pins the list against the `WorkerIsolation` values.
+- Code: `src/Fieri.Cli/Program.cs` (usage line); `README.md`.
+- Tests: `CliWorkerCallUsageTests` (`tests/Fieri.Tests/CliWorkerCallUsageTests.cs`).
+- Run: `FullyQualifiedName~CliWorkerCallUsageTests` Passed: 4, Failed: 0, Skipped: 0, Total: 4.
+- Not done: nothing beyond the usage text; the isolation modes themselves are recorded under their own slices.
+
+## T-FIE-56: Signed reviewers file pinned by `--reviewers-root`
+
+- State: implemented and tested. A reviewers root (`root.pub` plus `reviewers.signed.json`, format `fieri-reviewers/1`) is checked against the pinned root before use; a tampered, wrong-root or expired envelope is refused and nothing is written. `fieri key sign-reviewers` creates it; `skill approve|list|reviewers` and `verify-review` take `--reviewers-root <dir>`.
+- Code: `src/Fieri.Core/ReviewerRegistry.cs`, `src/Fieri.Cli/KeyCommand.cs`, `src/Fieri.Cli/Skill.cs`, `src/Fieri.Cli/VerifyReviewCommand.cs`; `docs/SIGNED-EVIDENCE.md`, `docs/SKILL-STORE.md`, `docs/HANDOVER-T-FIE-56.md`.
+- Tests: `ReviewerRegistryTests` (`tests/Fieri.Tests/ReviewerRegistryTests.cs`, 4) and `CliReviewerRegistryTests` (`tests/Fieri.Tests/CliReviewerRegistryTests.cs`, 3).
+- Run: `FullyQualifiedName~ReviewerRegistryTests` (matches both classes) Passed: 7, Failed: 0, Skipped: 0, Total: 7. `FullyQualifiedName~CliReviewerRegistryTests` alone: Passed: 3, Failed: 0, Skipped: 0, Total: 3.
+- Not done: the pin is the `root.pub` file next to the envelope, so whoever can write both can substitute a list; no out-of-band pin. The MCP server has no `--reviewers-root`.
+
+## T-FIE-58: Signed skill revocations
+
+- State: implemented and tested. A `revoked` record may carry `revokedBy`, `revokerKey` and an Ed25519 `signature`; a revocation counts only when it is signed by a listed reviewer, or (with `RequireSignedRevocations` false, the default) when it is a legacy unsigned one. `fieri skill revoke --key ... --reviewers|--reviewers-root ...` refuses an unlisted key and writes nothing.
+- Code: `src/Fieri.Core/SkillStore.cs` (`Revoke(fingerprint, reason, signingKey, revokedBy)`, `RevocationPayload`, `RequireSignedRevocations`), `src/Fieri.Cli/Skill.cs`; `docs/SKILL-STORE.md`, `docs/HANDOVER-T-FIE-58.md`.
+- Tests: `SkillStoreSignedRevocationTests` (`tests/Fieri.Tests/SkillStoreSignedRevocationTests.cs`) and `CliSkillRevokeTests` (`tests/Fieri.Tests/CliSkillRevokeTests.cs`).
+- Run: `FullyQualifiedName~SkillStoreSignedRevocationTests` Passed: 6, Failed: 0, Skipped: 0, Total: 6. `FullyQualifiedName~CliSkillRevokeTests` Passed: 6, Failed: 0, Skipped: 0, Total: 6.
+- Not done: the CLI never sets `RequireSignedRevocations`, and the MCP server does not expose it.
+
+## T-FIE-59: macOS Seatbelt worker sandbox, opt-in (`WorkerIsolation=seatbelt`)
+
+- State: implemented and tested on Linux only; **unreviewed under R-SEC1**. The profile and the `sandbox-exec` arguments are rendered and checked as data; off macOS, and for an untrusted worker, the mode refuses with no fallback. The three live Seatbelt tests have never run, and no one has reviewed the profile, so the mode isolates no untrusted code.
+- Code: `src/Fieri.Core/SeatbeltIsolation.cs` (`SeatbeltProfile`, `SeatbeltProfileCheck`, `SeatbeltIsolation`), `src/Fieri.Core/WorkerIsolation.cs`, `src/Fieri.Cli/Program.cs`; `docs/MACOS-WORKER-SANDBOX.md`, `docs/SANDBOX-ESCAPE-TESTS.md`, `docs/HANDOVER-T-FIE-59.md`.
+- Tests: `SeatbeltWorkerIsolationTests` (`tests/Fieri.Tests/SeatbeltWorkerIsolationTests.cs`) and `SeatbeltEscapeTests` (`tests/Fieri.Tests/SeatbeltEscapeTests.cs`).
+- Run: `FullyQualifiedName~SeatbeltWorkerIsolationTests` Passed: 6, Failed: 0, Skipped: 0, Total: 6. `FullyQualifiedName~SeatbeltEscapeTests` Passed: 1, Failed: 0, Skipped: 3, Total: 4. The 3 skipped are the `[MacFact]` live tests, **not run**: this host is not macOS.
+- Not done: an independent review of the profile (R-SEC1); a run of the live tests on macOS; whether the .NET worker starts under the profile at all (the list of Mach services is a guess).
+
+## T-FIE-67: verify scripts write a JSON report; `fieri matrix-row`
+
+- State: implemented and tested. `scripts/verify.sh` and `scripts/verify.ps1` write `artifacts/verify-report.json` (platform, status, SDK, commit, each command's exit code, test counts, `null` when no summary was printed); `fieri matrix-row [--header] [report.json]` renders it as a `docs/VERIFICATION-MATRIX.md` row and rejects a malformed report with exit 2. It runs nothing and starts no process.
+- Code: `src/Fieri.Cli/MatrixRow.cs`, `src/Fieri.Cli/Program.cs`, `scripts/verify.sh`, `scripts/verify.ps1`; `docs/VERIFICATION-MATRIX.md`, `docs/HANDOVER-T-FIE-MATRIX.md`.
+- Tests: `MatrixRowTests` (`tests/Fieri.Tests/MatrixRowTests.cs`).
+- Run: `FullyQualifiedName~MatrixRowTests` Passed: 22, Failed: 0, Skipped: 0, Total: 22.
+- Not done: `scripts/verify.ps1` has never been run (no PowerShell on the hosts used); the one generated matrix row (`linux-arm64`) is a single run by the agent that wrote the change and moves no first-table row. Windows, macOS and Linux x64 stay unconfirmed.

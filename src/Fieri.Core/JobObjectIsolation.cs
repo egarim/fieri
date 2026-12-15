@@ -149,8 +149,15 @@ public sealed class JobObject : IWorkerJobHandle
     public void Assign(Process process)
     {
         ArgumentNullException.ThrowIfNull(process);
+        Assign(process.SafeHandle);
+    }
+
+    /// <summary>T-FIE-72: puts a process started outside <see cref="Process"/> (the AppContainer worker) in the job.</summary>
+    public void Assign(SafeProcessHandle process)
+    {
+        ArgumentNullException.ThrowIfNull(process);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) == 1, this);
-        if (!AssignProcessToJobObject(job, process.SafeHandle))
+        if (!AssignProcessToJobObject(job, process))
             throw new Win32Exception(Marshal.GetLastPInvokeError(), "AssignProcessToJobObject failed.");
     }
 

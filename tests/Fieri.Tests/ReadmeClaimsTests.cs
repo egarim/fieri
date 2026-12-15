@@ -1,4 +1,6 @@
+using System.Reflection;
 using System.Text.RegularExpressions;
+using Fieri.Cli;
 using Xunit;
 
 namespace Fieri.Tests;
@@ -8,6 +10,8 @@ namespace Fieri.Tests;
 // keep the stale "not provided today" claims from coming back.
 // T-FIE-57: `fieri key new` exists, so the README no longer says key generation is not provided, and
 // README, AUDIT and ROADMAP name the bench --direct overhead measurement as a current known gap.
+// T-FIE-69: the README worker-call usage is the CLI's own line, and README, AUDIT and ROADMAP M4 name the
+// seatbelt (T-FIE-59) and jobobject (T-FIE-42) worker modes as opt-in, unreviewed and under R-SEC1.
 public sealed class ReadmeClaimsTests
 {
     static string RepoRoot()
@@ -148,5 +152,72 @@ public sealed class ReadmeClaimsTests
             Assert.Contains("unreviewed", text, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("opt-in", text, StringComparison.OrdinalIgnoreCase);
         }
+    }
+
+    // The CLI's worker-call usage line. It is internal to Fieri.Cli, so it is read by reflection; it is a
+    // const, and its raw value is exactly the text the CLI prints.
+    static string CliWorkerCallUsage()
+    {
+        var field = typeof(Program).GetField("WorkerCallUsage", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static);
+        Assert.NotNull(field);
+        var value = field!.GetRawConstantValue() as string;
+        Assert.False(string.IsNullOrEmpty(value));
+        return value!;
+    }
+
+    // T-FIE-69 AC1: every worker-call usage line in the README (a code span starting "fieri worker-call [")
+    // equals Program.WorkerCallUsage, so it lists the seatbelt mode.
+    [Fact]
+    public void ReadmeWorkerCallUsageMatchesCli()
+    {
+        var usage = CliWorkerCallUsage();
+        Assert.Contains("seatbelt", usage, StringComparison.Ordinal);
+        var spans = Regex.Matches(Read("README.md"), @"`(fieri worker-call \[[^`\n]*)`")
+            .Select(m => m.Groups[1].Value)
+            .ToList();
+        Assert.NotEmpty(spans);
+        foreach (var span in spans)
+            Assert.Equal(usage, span);
+        Assert.Contains(spans, s => s.Contains("seatbelt", StringComparison.Ordinal));
+    }
+
+    static string RoadmapM4()
+    {
+        var roadmap = Read(Path.Combine("docs", "ROADMAP.md"));
+        var start = roadmap.IndexOf("\n- M4:", StringComparison.Ordinal);
+        Assert.True(start >= 0, "docs/ROADMAP.md has no M4 entry");
+        var end = roadmap.IndexOf("\n- M5:", start, StringComparison.Ordinal);
+        return end < 0 ? roadmap[start..] : roadmap[start..end];
+    }
+
+    // T-FIE-69 AC2 and AC3: README, AUDIT and ROADMAP M4 each have a line that names the seatbelt mode with
+    // T-FIE-59, and one that names the jobobject mode with T-FIE-42, each saying opt-in, unreviewed and
+    // R-SEC1. The stale "Independent reviewer authentication" gap is gone from README and AUDIT.
+    [Fact]
+    public void EveryIsolationModeSaysUnreviewed()
+    {
+        var documents = new (string Name, string Text)[]
+        {
+            ("README.md", Read("README.md")),
+            ("docs/AUDIT.md", Read(Path.Combine("docs", "AUDIT.md"))),
+            ("docs/ROADMAP.md M4", RoadmapM4()),
+        };
+        foreach (var (name, text) in documents)
+        {
+            foreach (var (mode, task) in new[] { ("seatbelt", "T-FIE-59"), ("jobobject", "T-FIE-42") })
+            {
+                var lines = text.Split('\n');
+                var found = lines.Any(line =>
+                    line.Contains($"WorkerIsolation={mode}", StringComparison.Ordinal) &&
+                    line.Contains(task, StringComparison.Ordinal) &&
+                    line.Contains("opt-in", StringComparison.OrdinalIgnoreCase) &&
+                    line.Contains("unreviewed", StringComparison.OrdinalIgnoreCase) &&
+                    line.Contains("R-SEC1", StringComparison.Ordinal));
+                Assert.True(found, $"{name} has no line naming `WorkerIsolation={mode}` ({task}) as opt-in, unreviewed and under R-SEC1");
+            }
+        }
+
+        foreach (var relative in new[] { "README.md", Path.Combine("docs", "AUDIT.md") })
+            Assert.DoesNotContain("Independent reviewer authentication", Read(relative), StringComparison.OrdinalIgnoreCase);
     }
 }

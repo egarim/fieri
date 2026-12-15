@@ -665,3 +665,11 @@ root, after `dotnet build Fieri.slnx -c Release` (0 errors), with
 - Tests: `MatrixRowTests` (`tests/Fieri.Tests/MatrixRowTests.cs`).
 - Run: `FullyQualifiedName~MatrixRowTests` Passed: 22, Failed: 0, Skipped: 0, Total: 22.
 - Not done: `scripts/verify.ps1` has never been run (no PowerShell on the hosts used); the one generated matrix row (`linux-arm64`) is a single run by the agent that wrote the change and moves no first-table row. Windows, macOS and Linux x64 stay unconfirmed.
+
+## T-FIE-73: Windows AppContainer escape tests, opt-in mode (`WorkerIsolation=appcontainer`), part 2
+
+- State: tested on Linux only (test and docs change; nothing under `src/` changed); **unreviewed under R-SEC1**. The opt-in, owner-approved AppContainer mode (T-FIE-72) now has four `[WindowsFact]` escape tests (outside-root write, user-profile read, loopback TCP, cleanup with a positive control) and one cross-OS `[Fact]` that shows a fake reporting success while allowing each escape is caught. **The Windows escape tests have not run on Windows**: their result is unverified, and the mode is not evidence of OS-enforced isolation.
+- Code: `src/Fieri.Core/AppContainerIsolation.cs` (T-FIE-72, unchanged here); `docs/WINDOWS-WORKER-SANDBOX.md`, `docs/SANDBOX-ESCAPE-TESTS.md`, `docs/HANDOVER-APPCONTAINER-1.md`, `docs/HANDOVER-T-FIE-73.md`.
+- Tests: `AppContainerEscapeTests` (`tests/Fieri.Tests/AppContainerEscapeTests.cs`) and `ReadmeClaimsTests.ReadmeClaimsAppContainerIsOptInAndUnreviewed` (`tests/Fieri.Tests/ReadmeClaimsTests.cs`).
+- Run (Linux aarch64, .NET SDK 10.0.116): `FullyQualifiedName~AppContainerEscape` Passed: 1, Failed: 0, Skipped: 4, Total: 5. The 4 skipped are the `[WindowsFact]` live tests, **not run**: this host is not Windows. `FullyQualifiedName~ReadmeClaimsTests` Passed: 11, Failed: 0, Skipped: 0, Total: 11. `dotnet test Fieri.slnx -c Release` Passed: 744, Failed: 0, Skipped: 15, Total: 759.
+- Not done: a run of the four live tests on Windows; an independent review of the mode (R-SEC1); probes for named objects, the registry and files readable by `ALL APPLICATION PACKAGES`; a check that Fieri's .NET worker starts inside the container.

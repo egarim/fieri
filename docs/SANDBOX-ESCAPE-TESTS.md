@@ -155,3 +155,33 @@ returned at once and was reported as passed. Only a run on macOS exercises them.
 
 The live tests run the profile directly, not the full launch line with `ulimit`, so they check the profile
 alone. The ulimits are checked only in the launch arguments (`LaunchSpec_SetsULimits`), not live.
+
+## Windows AppContainer (T-FIE-73)
+
+`tests/Fieri.Tests/AppContainerEscapeTests.cs` checks the opt-in, owner-approved, **unreviewed**
+`WorkerIsolation=appcontainer` mode (T-FIE-72; see `docs/WINDOWS-WORKER-SANDBOX.md`). The mode is bound by
+R-SEC1: it is not evidence of OS-enforced isolation and no arbitrary or untrusted C# runs in it. The live
+tests start a real AppContainer through `AppContainerIsolation` and `WindowsAppContainerNative` and run
+`cmd.exe` on a probe script in the worker root. Every probe prints a started marker and writes `control.txt`
+under the root first, so a worker that never ran fails instead of passing as a denial. Every live run must
+also create exactly one fresh profile and delete it.
+
+**Per-OS behaviour.** The four live tests are `[WindowsFact]`: on Linux and macOS they are reported as
+skipped, not applicable, with a reason naming Windows, and assert nothing. `FakeIsolationIgnoringEscapeIsCaught`
+is a plain `[Fact]` and runs on every OS.
+
+**Did Windows run them? No.** They have run only on Linux (T-FIE-73, Linux aarch64, .NET SDK 10.0.116:
+`FullyQualifiedName~AppContainerEscape` Passed 1, Failed 0, Skipped 4, Total 5). The Windows results are
+**unverified**, and the mode stays unreviewed even after a passing Windows run until an independent review.
+
+| Escape | Test | Kind | What it checks |
+| --- | --- | --- | --- |
+| Outside writes | `WriteOutsideRootIsDenied` | live, Windows only | The worker writes under its root (control) and then into a sibling directory the host can write: the outside file does not exist and no success marker is printed. |
+| User profile | `UserProfileReadIsDenied` | live, Windows only | A sentinel with a random secret under the current user profile (the host reads it, control): the worker's `type` does not print the secret. |
+| Network | `LoopbackTcpIsDenied` | live, Windows only | A host loopback listener; the host's `curl.exe` reaches it (control); the same `curl.exe` in the container does not, and the listener sees no connection. |
+| Cleanup | `CleanupRemovesResourcesWithControls` | live, Windows only | A permitted worker runs and writes under its root (positive control); after dispose its process has exited, the profile is no longer live and its folder is gone, and the temporary root can be deleted. |
+| Judge control | `FakeIsolationIgnoringEscapeIsCaught` | fakes, every OS | The same probes and judge run against fake native calls. A fake that reports success while performing each escape, one that leaves its profile behind and one that never runs are all caught by the assertion the live tests make; an honest fake passes. It shows the judge can fail, not that Windows denies anything. |
+
+What these tests do not prove: they cover only the cases listed; named objects, the registry and files
+readable by `ALL APPLICATION PACKAGES` are not probed, and the probes run `cmd.exe` and `curl.exe`, not
+Fieri's .NET worker.

@@ -19,6 +19,15 @@ The T-FIE-23 per-call timeout and process-tree tests in `WorkerProcessLimitTests
 
 `WorkerIsolation=seatbelt` (`docs/MACOS-WORKER-SANDBOX.md`) is unverified. Its tests ran on Linux only, where the live Seatbelt tests in `SeatbeltEscapeTests` assert nothing (since T-FIE-64 they are `[MacFact]` and reported as skipped-not-applicable there); no macOS run is recorded, and the mode stays unverified until an independent review. This paragraph changes no row above.
 
+## Windows AppContainer worker mode (T-FIE-72, T-FIE-73)
+
+`WorkerIsolation=appcontainer` (`docs/WINDOWS-WORKER-SANDBOX.md`) is opt-in, unreviewed and bound by R-SEC1. Its escape tests in `AppContainerEscapeTests` (`WriteOutsideRootIsDenied`, `UserProfileReadIsDenied`, `LoopbackTcpIsDenied`, `CleanupRemovesResourcesWithControls`) are `[WindowsFact]` and **have not run on Windows**: they ran on Linux only, where they are reported as skipped-not-applicable, so their Windows result is unverified. The cross-OS control `FakeIsolationIgnoringEscapeIsCaught` ran and passed on Linux. Recorded run (T-FIE-73, Linux aarch64, .NET SDK 10.0.116; not a full `scripts/verify.sh` run, so no row above changes): `dotnet test Fieri.slnx -c Release --filter FullyQualifiedName~AppContainerEscape` Passed 1, Failed 0, Skipped 4, Total 5; `dotnet test Fieri.slnx -c Release` Passed 744, Failed 0, Skipped 15, Total 759.
+
+| Test class | Attribute | Linux | macOS | Windows |
+| --- | --- | --- | --- | --- |
+| `AppContainerEscapeTests` | `[WindowsFact]`, 4 | skipped-not-applicable | skipped-not-applicable | run (not yet run) |
+| `AppContainerEscapeTests` | `[Fact]`, 1 | run | run | run |
+
 ## Platform-specific tests: skipped-not-applicable off their OS (T-FIE-64)
 
 From T-FIE-64 on, a test that only means something on one OS carries `[LinuxFact]`, `[UnixFact]` (Linux, macOS, FreeBSD), `[WindowsFact]` or `[MacFact]` (`tests/Fieri.Tests/PlatformFacts.cs`). On any other OS it is **skipped-not-applicable**. It is reported as skipped with a reason that names the OS it needs. That is neither a pass nor a fail, and it says nothing about that OS. When a row above is filled in, the skipped count in its test summary includes these tests. A skipped-not-applicable test is not a gap in that row's result. A test that **fails** on its own OS is a failure. Tests in these files that assert on every OS are in the `*AnyOsTests` sibling classes and must pass on every row.

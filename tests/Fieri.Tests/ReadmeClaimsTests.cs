@@ -12,6 +12,8 @@ namespace Fieri.Tests;
 // README, AUDIT and ROADMAP name the bench --direct overhead measurement as a current known gap.
 // T-FIE-69: the README worker-call usage is the CLI's own line, and README, AUDIT and ROADMAP M4 name the
 // seatbelt (T-FIE-59) and jobobject (T-FIE-42) worker modes as opt-in, unreviewed and under R-SEC1.
+// T-FIE-73: the README names the appcontainer mode (T-FIE-72) as opt-in, unreviewed and under R-SEC1, and
+// links docs/WINDOWS-WORKER-SANDBOX.md.
 public sealed class ReadmeClaimsTests
 {
     static string RepoRoot()
@@ -219,5 +221,35 @@ public sealed class ReadmeClaimsTests
 
         foreach (var relative in new[] { "README.md", Path.Combine("docs", "AUDIT.md") })
             Assert.DoesNotContain("Independent reviewer authentication", Read(relative), StringComparison.OrdinalIgnoreCase);
+    }
+
+    // T-FIE-73: one README line names `WorkerIsolation=appcontainer` as opt-in, unreviewed and under R-SEC1 and
+    // links docs/WINDOWS-WORKER-SANDBOX.md, which exists and says the same; the README never calls the mode
+    // reviewed or verified.
+    [Fact]
+    public void ReadmeClaimsAppContainerIsOptInAndUnreviewed()
+    {
+        const string doc = "docs/WINDOWS-WORKER-SANDBOX.md";
+        static bool IsDoc(string target) => target.Replace('\\', '/').TrimStart('.', '/').Equals(doc, StringComparison.Ordinal);
+
+        var readme = Read("README.md");
+        var line = readme.Split('\n').FirstOrDefault(l =>
+            l.Contains("WorkerIsolation=appcontainer", StringComparison.Ordinal) &&
+            l.Contains("opt-in", StringComparison.OrdinalIgnoreCase) &&
+            l.Contains("unreviewed", StringComparison.OrdinalIgnoreCase) &&
+            l.Contains("R-SEC1", StringComparison.Ordinal) &&
+            RelativeLinkTargets(l).Any(IsDoc));
+        Assert.True(line is not null,
+            $"README.md has no line naming `WorkerIsolation=appcontainer` as opt-in, unreviewed and under R-SEC1 with a link to {doc}");
+        Assert.Contains(RelativeLinkTargets(readme), IsDoc);
+
+        var path = Path.Combine(RepoRoot(), "docs", "WINDOWS-WORKER-SANDBOX.md");
+        Assert.True(File.Exists(path), $"{doc} does not exist");
+        var text = File.ReadAllText(path);
+        foreach (var word in new[] { "WorkerIsolation=appcontainer", "opt-in", "unreviewed", "R-SEC1" })
+            Assert.Contains(word, text, StringComparison.Ordinal);
+
+        foreach (var claim in new[] { "AppContainer mode is reviewed", "AppContainer mode is verified", "AppContainer mode has been reviewed", "AppContainer mode has been verified" })
+            Assert.DoesNotContain(claim, readme, StringComparison.OrdinalIgnoreCase);
     }
 }

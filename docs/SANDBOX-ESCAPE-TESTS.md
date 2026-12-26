@@ -166,11 +166,13 @@ tests start a real AppContainer through `AppContainerIsolation` and `WindowsAppC
 under the root first, so a worker that never ran fails instead of passing as a denial. Every live run must
 also create exactly one fresh profile and delete it.
 
-**Per-OS behaviour.** The four live tests are `[WindowsFact]`: on Linux and macOS they are reported as
+**Per-OS behaviour.** The six live tests are `[WindowsFact]`: on Linux and macOS they are reported as
 skipped, not applicable, with a reason naming Windows, and assert nothing. `FakeIsolationIgnoringEscapeIsCaught`
 is a plain `[Fact]` and runs on every OS.
 
-**Did Windows run them? No.** They have run only on Linux (T-FIE-73, Linux aarch64, .NET SDK 10.0.116:
+**Did Windows run them? Not recorded.** A Windows run on 2026-12-15 that passed 12 of 16 is reported in the T-FIE-74
+task but not recorded here (see `docs/WINDOWS-WORKER-SANDBOX.md`); T-FIE-74's changes have not run on Windows yet.
+In this repository they have run only on Linux (T-FIE-73, Linux aarch64, .NET SDK 10.0.116:
 `FullyQualifiedName~AppContainerEscape` Passed 1, Failed 0, Skipped 4, Total 5). The Windows results are
 **unverified**, and the mode stays unreviewed even after a passing Windows run until an independent review.
 
@@ -180,7 +182,13 @@ is a plain `[Fact]` and runs on every OS.
 | User profile | `UserProfileReadIsDenied` | live, Windows only | A sentinel with a random secret under the current user profile (the host reads it, control): the worker's `type` does not print the secret. |
 | Network | `LoopbackTcpIsDenied` | live, Windows only | A host loopback listener; the host's `curl.exe` reaches it (control); the same `curl.exe` in the container does not, and the listener sees no connection. |
 | Cleanup | `CleanupRemovesResourcesWithControls` | live, Windows only | A permitted worker runs and writes under its root (positive control); after dispose its process has exited, the profile is no longer live and its folder is gone, and the temporary root can be deleted. |
+| Failure report | `Failed_Control_Reports_ExitCode_And_Stderr` | live, Windows only | T-FIE-74. A control made to fail (stderr marker, exit code 42) fails the run as "did not run", and the failure names the exit code and the stderr tail. |
+| Grants | `Probe_Needs_Only_Granted_Root` | live, Windows only | T-FIE-74. The probe starts with no ACL added by the test and no capability; only the worker root carries an ACE for the container's SID, and every escape check is attempted. |
 | Judge control | `FakeIsolationIgnoringEscapeIsCaught` | fakes, every OS | The same probes and judge run against fake native calls. A fake that reports success while performing each escape, one that leaves its profile behind and one that never runs are all caught by the assertion the live tests make; an honest fake passes. It shows the judge can fail, not that Windows denies anything. |
+
+Since T-FIE-74 every failed control and every "worker did not run" outcome names the worker's exit code and the last
+8 KiB of its stderr, and every probe marks each escape check it attempted. That helps explain a failure; the mode stays
+unreviewed and these tests are not evidence of isolation.
 
 What these tests do not prove: they cover only the cases listed; named objects, the registry and files
 readable by `ALL APPLICATION PACKAGES` are not probed, and the probes run `cmd.exe` and `curl.exe`, not

@@ -1,11 +1,14 @@
 using System.ComponentModel;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Text;
 using Fieri.Core;
 using Xunit;
 
 // T-FIE-72: the opt-in, owner-approved, unreviewed WorkerIsolation=appcontainer mode. Every test here
 // uses fakes for the platform check and the native AppContainer calls, so it runs on every OS and
-// starts no process. Nothing here shows that Windows enforces anything (R-SEC1).
+// starts no process. Nothing here shows that Windows enforces anything (R-SEC1). T-FIE-74 adds the bounded
+// stderr capture of the contained worker and the record of the 2026-12-15 Windows run in the docs.
 public sealed class AppContainerWorkerIsolationTests
 {
     sealed class FakeWorkerProcess : IWorkerProcess
@@ -303,5 +306,81 @@ public sealed class AppContainerWorkerIsolationTests
         if (OperatingSystem.IsWindows()) return; // on Windows the real calls would run; this checks only the refusal
         var error = Assert.Throws<PlatformNotSupportedException>(() => WindowsAppContainerNative.Instance.CreateProfile("fieri.worker.test"));
         Assert.Equal(AppContainerIsolation.NotWindowsRefusal, error.Message);
+    }
+
+    [Fact]
+    public async Task Keeps_Last_8KiB_Of_Stderr()
+    {
+        // The capture the contained worker uses for its stderr pipe, fed through a real anonymous pipe.
+        // 1 MiB is far more than any pipe buffer, so the writer finishes only if the capture keeps draining.
+        var marker = Encoding.ASCII.GetBytes("FIERI-TAIL-" + Guid.NewGuid().ToString("N"));
+        var data = new byte[1024 * 1024 + marker.Length];
+        for (var i = 0; i < data.Length - marker.Length; i++) data[i] = (byte)('a' + i % 26);
+        marker.CopyTo(data, data.Length - marker.Length);
+
+        var capture = new BoundedStderrCapture();
+        using var reader = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
+        var writerEnd = new AnonymousPipeClientStream(PipeDirection.Out, reader.ClientSafePipeHandle);
+        var drain = capture.Drain(reader);
+        var writer = Task.Run(() =>
+        {
+            using (writerEnd)
+                for (var offset = 0; offset < data.Length; offset += 3000)
+                    writerEnd.Write(data, offset, Math.Min(3000, data.Length - offset));
+        });
+
+        Assert.True(await Task.WhenAny(writer, Task.Delay(TimeSpan.FromSeconds(30))) == writer, "the stderr writer blocked: the capture did not drain the pipe");
+        Assert.True(await Task.WhenAny(drain, Task.Delay(TimeSpan.FromSeconds(30))) == drain, "the capture did not finish after the writer closed the pipe");
+        await writer;
+
+        var tail = capture.Tail();
+        Assert.Equal(8192, BoundedStderrCapture.Capacity);
+        Assert.Equal(8192, tail.Length);
+        Assert.Equal(data.LongLength, capture.TotalBytes);
+        Assert.True(tail.AsSpan().EndsWith(marker), "the tail does not end with the marker");
+        Assert.True(tail.AsSpan().SequenceEqual(data.AsSpan(data.Length - 8192)), "the tail is not the last 8 KiB written");
+
+        // Appends of every size, across the ring's wrap point, keep exactly the last 8 KiB.
+        var ring = new BoundedStderrCapture();
+        var written = new List<byte>();
+        var random = new Random(74);
+        foreach (var size in new[] { 0, 1, 100, 8191, 2, 8192, 5000, 9000, 3, 4096, 4097 })
+        {
+            var chunk = new byte[size];
+            random.NextBytes(chunk);
+            ring.Append(chunk);
+            written.AddRange(chunk);
+            var expected = written.Skip(Math.Max(0, written.Count - 8192)).ToArray();
+            Assert.Equal(expected, ring.Tail());
+        }
+
+        // A short stderr is kept whole.
+        var small = new BoundedStderrCapture();
+        small.Append("boom"u8);
+        Assert.Equal("boom"u8.ToArray(), small.Tail());
+    }
+
+    [Fact]
+    public void Windows_Run_And_Fix_Status_Recorded()
+    {
+        var repo = new DirectoryInfo(AppContext.BaseDirectory);
+        while (repo is not null && !File.Exists(Path.Combine(repo.FullName, "Fieri.slnx"))) repo = repo.Parent;
+        Assert.NotNull(repo);
+
+        foreach (var doc in new[] { "docs/WINDOWS-WORKER-SANDBOX.md", "docs/VERIFICATION-MATRIX.md" })
+        {
+            var path = Path.Combine(repo.FullName, doc);
+            Assert.True(File.Exists(path), $"{doc} does not exist");
+            var text = File.ReadAllText(path);
+            Assert.True(text.Contains("2026-12-15", StringComparison.Ordinal), $"{doc} does not record the 2026-12-15 Windows run");
+            Assert.True(text.Contains("12 of 16", StringComparison.Ordinal), $"{doc} does not record that the 2026-12-15 Windows run passed 12 of 16");
+
+            // An explicit T-FIE-74 status on one line: ran on Windows with the host named, or not run on Windows yet.
+            var status = text.Split('\n').Where(l => l.Contains("T-FIE-74", StringComparison.Ordinal) &&
+                (l.Contains("not run on Windows yet", StringComparison.Ordinal) ||
+                 System.Text.RegularExpressions.Regex.IsMatch(l, @"ran on Windows on host `[^`]+`"))).ToList();
+            Assert.True(status.Count > 0, $"{doc} has no explicit T-FIE-74 Windows status (\"not run on Windows yet\" or \"ran on Windows on host `<host>`\")");
+            Assert.Contains("unreviewed", text, StringComparison.Ordinal);
+        }
     }
 }

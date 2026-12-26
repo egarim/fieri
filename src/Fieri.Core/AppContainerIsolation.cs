@@ -17,6 +17,98 @@ namespace Fieri.Core;
 // Seatbelt, MXC or a bare Job Object. The userenv, advapi32 and kernel32 calls are declared here by
 // P/Invoke; no package is referenced. Nothing here has run on Windows or been reviewed: the mode is
 // not evidence of OS-enforced isolation, and arbitrary or untrusted C# must not run under it (R-SEC1).
+// T-FIE-74: the worker's stderr is no longer discarded. It is drained continuously into a bounded buffer
+// that keeps only the last 8 KiB, and the started worker exposes that tail and its exit code through
+// IWorkerExitReport, so a failed escape-test control can say why the worker did not run. No other
+// worker-isolation mode changes.
+
+/// <summary>
+/// T-FIE-74: what a contained worker reports about how it ended: its exit code, once it has exited, and
+/// at most the last <see cref="BoundedStderrCapture.Capacity"/> bytes it wrote to stderr. Both stay
+/// readable after the worker is disposed, so a failed control can name them.
+/// </summary>
+public interface IWorkerExitReport
+{
+    /// <summary>The exit code, or null while the worker runs or when it had not exited by the time it was disposed.</summary>
+    int? ExitCode { get; }
+
+    /// <summary>A copy of the last bytes of the worker's stderr, never more than <see cref="BoundedStderrCapture.Capacity"/>.</summary>
+    byte[] StderrTail();
+}
+
+/// <summary>
+/// T-FIE-74: keeps the last <see cref="Capacity"/> bytes written to a stream and drops the rest. <see cref="Drain"/>
+/// reads the stream continuously until it ends, so a writer never blocks on a full pipe, and memory stays bounded.
+/// </summary>
+public sealed class BoundedStderrCapture
+{
+    /// <summary>The bytes kept: 8 KiB.</summary>
+    public const int Capacity = 8192;
+
+    readonly Lock gate = new();
+    readonly byte[] ring = new byte[Capacity];
+    int start, count;
+    long total;
+
+    /// <summary>Every byte appended so far, including the ones no longer kept.</summary>
+    public long TotalBytes
+    {
+        get { lock (gate) return total; }
+    }
+
+    /// <summary>Appends <paramref name="data"/>, dropping the oldest bytes beyond <see cref="Capacity"/>.</summary>
+    public void Append(ReadOnlySpan<byte> data)
+    {
+        lock (gate)
+        {
+            total += data.Length;
+            if (data.Length >= Capacity)
+            {
+                data[^Capacity..].CopyTo(ring);
+                start = 0;
+                count = Capacity;
+                return;
+            }
+            var end = (start + count) % Capacity;
+            var first = Math.Min(data.Length, Capacity - end);
+            data[..first].CopyTo(ring.AsSpan(end));
+            data[first..].CopyTo(ring);
+            var overflow = count + data.Length - Capacity;
+            if (overflow > 0) { start = (start + overflow) % Capacity; count = Capacity; }
+            else count += data.Length;
+        }
+    }
+
+    /// <summary>A copy of the bytes kept, oldest first.</summary>
+    public byte[] Tail()
+    {
+        lock (gate)
+        {
+            var tail = new byte[count];
+            var first = Math.Min(count, Capacity - start);
+            ring.AsSpan(start, first).CopyTo(tail);
+            ring.AsSpan(0, count - first).CopyTo(tail.AsSpan(first));
+            return tail;
+        }
+    }
+
+    /// <summary>Reads <paramref name="source"/> on its own thread until it ends or is closed, appending everything read.</summary>
+    public Task Drain(Stream source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        return Task.Factory.StartNew(() =>
+        {
+            var buffer = new byte[4096];
+            try
+            {
+                int read;
+                while ((read = source.Read(buffer, 0, buffer.Length)) > 0) Append(buffer.AsSpan(0, read));
+            }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
+}
 
 /// <summary>T-FIE-72: an AppContainer profile Fieri created: its name, its SID (SDDL string form) and its profile folder.</summary>
 public sealed record AppContainerProfile(string Name, string Sid, string Directory);
@@ -138,10 +230,12 @@ public sealed class AppContainerIsolation(bool workerTrusted = false, Func<bool>
         Native.DeleteProfile(profile, policy);
     }
 
-    sealed class ProfileOwningWorker(IWorkerProcess inner, AppContainerIsolation owner, AppContainerProfile profile) : IWorkerProcess
+    sealed class ProfileOwningWorker(IWorkerProcess inner, AppContainerIsolation owner, AppContainerProfile profile) : IWorkerProcess, IWorkerExitReport
     {
         public Stream Input => inner.Input;
         public Stream Output => inner.Output;
+        public int? ExitCode => (inner as IWorkerExitReport)?.ExitCode;
+        public byte[] StderrTail() => (inner as IWorkerExitReport)?.StderrTail() ?? [];
         public void Dispose()
         {
             try { inner.Dispose(); }
@@ -165,6 +259,7 @@ public sealed class WindowsAppContainerNative : IAppContainerNative
     const uint CreateNoWindow = 0x08000000;
     const int StartfUseStdHandles = 0x00000100;
     const uint WaitTimeoutMs = 2000;
+    const uint WaitObject0 = 0;
     static readonly IntPtr ProcThreadAttributeHandleList = 0x00020002;
     static readonly IntPtr ProcThreadAttributeSecurityCapabilities = 0x00020009;
 
@@ -215,9 +310,11 @@ public sealed class WindowsAppContainerNative : IAppContainerNative
             stdinRead.Dispose();
             stdoutWrite.Dispose();
             stderrWrite.Dispose();
+            // stderr is drained continuously into a bounded buffer (T-FIE-74): only its last 8 KiB are kept.
             var stderrStream = new FileStream(stderrRead, FileAccess.Read, 1);
-            var drain = Task.Run(() => stderrStream.CopyTo(Stream.Null));
-            return new ContainedWorker(process, job, new FileStream(stdinWrite, FileAccess.Write, 1), new FileStream(stdoutRead, FileAccess.Read, 1), stderrStream, drain);
+            var stderrCapture = new BoundedStderrCapture();
+            var drain = stderrCapture.Drain(stderrStream);
+            return new ContainedWorker(process, job, new FileStream(stdinWrite, FileAccess.Write, 1), new FileStream(stdoutRead, FileAccess.Read, 1), stderrStream, stderrCapture, drain);
         }
         catch
         {
@@ -378,16 +475,42 @@ public sealed class WindowsAppContainerNative : IAppContainerNative
         }
     }
 
-    sealed class ContainedWorker(SafeProcessHandle process, JobObject job, Stream input, Stream output, Stream stderr, Task drain) : IWorkerProcess
+    sealed class ContainedWorker(SafeProcessHandle process, JobObject job, Stream input, Stream output, Stream stderr, BoundedStderrCapture stderrCapture, Task drain) : IWorkerProcess, IWorkerExitReport
     {
+        readonly Lock gate = new();
+        int? exitCode;
+        bool disposed;
+
         public Stream Input { get; } = input;
         public Stream Output { get; } = output;
+
+        public int? ExitCode
+        {
+            get
+            {
+                lock (gate)
+                {
+                    if (exitCode is null && !disposed) exitCode = ExitCodeIfExited();
+                    return exitCode;
+                }
+            }
+        }
+
+        public byte[] StderrTail() => stderrCapture.Tail();
+
+        int? ExitCodeIfExited() =>
+            WaitForSingleObject(process, 0) == WaitObject0 && GetExitCodeProcess(process, out var code) ? unchecked((int)code) : null;
 
         public void Dispose()
         {
             // Give the worker a chance to end its session on end of input, then close the job.
             try { Input.Dispose(); } catch (IOException) { }
             WaitForSingleObject(process, WaitTimeoutMs);
+            lock (gate)
+            {
+                exitCode ??= ExitCodeIfExited(); // only a worker that ended by itself reports a code
+                disposed = true;
+            }
             try { job.Dispose(); }
             finally
             {
@@ -510,4 +633,8 @@ public sealed class WindowsAppContainerNative : IAppContainerNative
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern uint WaitForSingleObject(SafeProcessHandle handle, uint milliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetExitCodeProcess(SafeProcessHandle process, out uint exitCode);
 }
